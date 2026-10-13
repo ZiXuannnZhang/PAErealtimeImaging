@@ -2,10 +2,10 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug MC410T_Receiver (MinGW)",
+      "name": "Debug PAimageReceiverDiagnostics (MinGW)",
       "type": "cppdbg",
       "request": "launch",
-      "program": "${workspaceFolder}/MC_410T_MultiCard/delivery/build/mingw_debug/bin/MC410T_Receiver.exe",
+      "program": "${workspaceFolder}/MC_410T_MultiCard/delivery/build/mingw_debug/bin/PAimageReceiverDiagnostics.exe",
       "args": [],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}/MC_410T_MultiCard/delivery/build/mingw_debug/bin",

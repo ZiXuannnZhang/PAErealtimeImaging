@@ -385,7 +385,7 @@ libzmq-v141-mt-4_3_5.dll
 - 若 runtime 与软件回归时不同，必须显式标记；
 - 现场日志、截图、抓包和最终结论必须能回溯到 exact candidate SHA 与该测试包依赖哈希。
 
-当前两个候选分别使用：
+以下两个提交是历史候选的验收追溯点，相关实现已进入 canonical main：
 
 ```text
 Physical round / RoundIdentity:
@@ -395,7 +395,9 @@ START admission:
   6313540f72544c0f68820c4815903abaa0b8c1e1
 ```
 
-若现场运行的实际二进制不是对应 SHA 的可追溯构建，则结果不能直接用于该候选的 hardware acceptance。
+核对历史候选的 hardware acceptance 时，现场二进制必须可追溯到对应 SHA。
+当前正式构建与交付对象按 §2.2 取 latest origin/main，或当前任务明确指定的 reviewed commit；
+必须在该 exact SHA 重新 configure/build，不得将历史候选 SHA 或旧包 BuildIdentity 当作当前交付身份。
 
 Physical-round 验收还有额外证据要求：不能只根据最终图像“看起来正常”判定通过。必须尽量保存能重建 distinct physical trigger count、CountBoundary、TimeoutBoundary、RoundIdentity、ring reset / epoch reset、stale drop 和 next-round clean start 的诊断记录；日志无证据的链路应标记 `UNVERIFIED`。
 

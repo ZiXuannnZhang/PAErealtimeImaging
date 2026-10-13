@@ -45,3 +45,12 @@ MC_410T_MultiCard/delivery/libs/imaging/cufft64_12.dll
 /build/
 /artifacts/
 MC_410T_MultiCard/delivery/tools/__pycache__/
+
+# 本地待审核删除区：避免旧源码进入 Git 状态和默认检索
+/_pending_delete/
+
+# 本机 CMake override（解释器和工具安装路径不随源码发布）
+CMakeUserPresets.json
+
+# VS Code 本机解释器、终端环境与搜索偏好
+/.vscode/settings.json
