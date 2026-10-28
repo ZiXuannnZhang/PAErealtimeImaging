@@ -388,3 +388,14 @@ if(WIN32 AND Python3_Interpreter_FOUND)
         DEPENDS paimage_start_race
         RUN_SERIAL TRUE)
 endif()
+
+# 电机参数联动（LabVIEW -> 本程序）：解析/换算规则/监视器变化检测 + 组包器
+# sectorCcw 顺时针角度镜像（与 ring_block_assembler_test 同口径的内轮断言）。
+add_executable(motor_scan_linkage_test
+    motor_scan_linkage_test.cpp
+    ../src/MotorScanLinkage.cpp ../include/MotorScanLinkage.h
+    ../src/RingBlockAssembler.cpp)
+target_include_directories(motor_scan_linkage_test PRIVATE ../include)
+target_compile_features(motor_scan_linkage_test PRIVATE cxx_std_17)
+target_link_libraries(motor_scan_linkage_test PRIVATE Qt6::Core)
+add_test(NAME motor_scan_linkage_test COMMAND motor_scan_linkage_test)
