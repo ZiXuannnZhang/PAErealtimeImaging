@@ -1,8 +1,9 @@
 #include "PaimageAcquisition/FrameConverter.h"
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 namespace paimage {
-void FrameConverter::tagSaveSession(Frame frame,std::uint64_t generation){
+void FrameConverter::tagSaveSession(Frame frame,std::uint64_t generation,std::string directory){
     if(!generation)return;
     std::lock_guard<std::mutex> lock(mutex_);
     auto& entry=entries_[frame.get()];
@@ -11,6 +12,7 @@ void FrameConverter::tagSaveSession(Frame frame,std::uint64_t generation){
             if(p->second->source.expired())p=entries_.erase(p);else ++p;}
     }
     entry->saveSession=generation;
+    entry->saveDirectory=std::move(directory);
 }
 void FrameConverter::tagNormalization(Frame frame,const PhysicalRoundClassification& classification){
     if(!frame)return;
@@ -37,6 +39,9 @@ void FrameConverter::tagNormalization(Frame frame,const PhysicalRoundClassificat
 TriggerGroupPtr FrameConverter::convert(Frame frame){
     if(!frame)throw std::invalid_argument("null source frame");
     std::shared_ptr<Entry> entry;
+    std::uint64_t saveSession=0;
+    std::string saveDirectory;
+    std::optional<PhysicalRoundClassification> normalization;
     {std::lock_guard<std::mutex> lock(mutex_);
         auto it=entries_.find(frame.get());
         if(it!=entries_.end()&&it->second->source.lock()==frame)entry=it->second;
@@ -45,15 +50,30 @@ TriggerGroupPtr FrameConverter::convert(Frame frame){
             if(++inserted_%64==0)for(auto p=entries_.begin();p!=entries_.end();){
                 if(p->second->source.expired())p=entries_.erase(p);else ++p;}
         }
+        saveSession=entry->saveSession;
+        saveDirectory=entry->saveDirectory;
+        normalization=entry->normalization;
     }
     std::call_once(entry->once,[&]{
         auto group=std::make_shared<TriggerGroup>();group->cardId=frame->card;group->triggerSeq=frame->trigger;
-        group->sessionGen=entry->saveSession;
+        group->sessionGen=saveSession;
+        group->saveDirectory=std::move(saveDirectory);
         group->measurementSession=frame->measurementSession;
         group->isComplete=frame->complete;group->sourceIPv4=frame->sourceIPv4;
+        group->sourcePackets=int(frame->unique);
+        group->expectedSourcePackets=frame->expected;
+        group->sourcePayloadComplete=frame->complete;
+        if(!frame->lengths.empty()){
+            for(std::size_t i=0,at=0;at<frame->bytes.size();++i,at+=UDP_PAYLOAD_BYTES){
+                if(i>=frame->lengths.size() ||
+                   frame->lengths[i]<std::min(std::size_t(UDP_PAYLOAD_BYTES),frame->bytes.size()-at)){
+                    group->sourcePayloadComplete=false;break;
+                }
+            }
+        }
         group->sourceTimedOut=frame->reason==Decision::Timeout;
-        if(entry->normalization){
-            const auto& n=*entry->normalization;
+        if(normalization){
+            const auto& n=*normalization;
             group->normalizationApplied=true;
             group->physicalDecision=n.decision;
             group->roundGeneration=n.roundGeneration;

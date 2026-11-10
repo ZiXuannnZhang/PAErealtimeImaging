@@ -2241,6 +2241,33 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         });
     connect(m_netController, &NetworkController::statusMessage, this, &MainWindow::logMessage);
     connect(m_netController, &NetworkController::errorOccurred, this, &MainWindow::logMessage);
+    connect(m_netController, &NetworkController::savingFailed, this, [this](const QString& reason) {
+        m_autoSaveEnabled=false;
+        m_autoSavePresentation.reset();
+        {
+            std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+            m_ringPresentation.reset();
+        }
+        {
+            QSignalBlocker blocker(ui->chkAutoSave);
+            ui->chkAutoSave->setChecked(false);
+        }
+        m_reconSaveEnabled=false;
+        syncTimeoutPngSettings();
+        setBtnText(ui->btnToggleSave,"开始保存");
+        ui->btnToggleSave->setProperty("state",QVariant());
+        ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
+        ui->btnToggleSave->style()->polish(ui->btnToggleSave);
+        ui->btnToggleSave->setEnabled(m_isListening);
+        ui->edtSaveDir->setEnabled(true);
+        ui->btnSelectDir->setEnabled(true);
+        ui->edtTriggersPerFile->setEnabled(true);
+        ui->edtFileSuffix->setEnabled(true);
+        logMessage(QStringLiteral("保存故障，已停止接收新的保存数据：%1").arg(reason));
+    });
+    connect(m_netController, &NetworkController::savingDrained, this, [this] {
+        logMessage(QStringLiteral("保存队列处理完毕，文件已关闭；若发生保存故障，请以告警与文件索引为准"));
+    });
     connect(m_netController, &NetworkController::fileSaverRollover, this,
             [this](int cardId, const QString& reason,
                    quint64 oldRoundGeneration, quint64 newRoundGeneration,
@@ -2533,7 +2560,7 @@ void MainWindow::onToggleSaveClicked()
         ui->edtFileSuffix->setEnabled(true);
         m_reconSaveEnabled = false;   // 停止保存时同时停止重建图像保存
         syncTimeoutPngSettings();
-        logMessage("停止保存数据");
+        logMessage("已请求停止保存，正在处理已经入队的数据");
     } else {
         // ── 开始保存 ──
         QString saveDir = ui->edtSaveDir->text();
@@ -2719,6 +2746,12 @@ void MainWindow::initAutoSaveSavers()
 void MainWindow::onAutoSaveToggled(bool checked)
 {
     if (checked) {
+        if (m_netController && m_netController->isSaving()) {
+            QSignalBlocker blocker(ui->chkAutoSave);
+            ui->chkAutoSave->setChecked(false);
+            logMessage(QStringLiteral("请先停止手动保存，再开启自动保存。"));
+            return;
+        }
         const QString in = ui->edtSaveDir->text().trimmed();
         const QFileInfo fi(in);
         const QString base = fi.absolutePath();   // 忽略输入路径最后一层
@@ -2761,7 +2794,7 @@ void MainWindow::onAutoSaveToggled(bool checked)
         ui->btnSelectDir->setEnabled(true);
         ui->edtTriggersPerFile->setEnabled(true);
         ui->edtFileSuffix->setEnabled(true);
-        logMessage("自动保存已关闭");
+        logMessage("已请求关闭自动保存，正在处理已经入队的数据");
     }
 }
 

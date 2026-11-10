@@ -12,7 +12,7 @@ class FrameConverter {
 public:
     FrameConverter(int bits,std::uint64_t wallMs,Time monotonic):bits_(bits),wallMs_(wallMs),monotonic_(monotonic){}
     TriggerGroupPtr convert(Frame);
-    void tagSaveSession(Frame,std::uint64_t);
+    void tagSaveSession(Frame,std::uint64_t,std::string directory={});
     void tagNormalization(Frame,const PhysicalRoundClassification&);
     std::uint64_t conversions()const{return conversions_.load();}
 private:
@@ -21,6 +21,7 @@ private:
         std::once_flag once;
         TriggerGroupPtr group;
         std::uint64_t saveSession=0;
+        std::string saveDirectory;
         std::optional<PhysicalRoundClassification> normalization;
     };
     int bits_;std::uint64_t wallMs_;Time monotonic_;

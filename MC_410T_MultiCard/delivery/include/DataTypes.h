@@ -34,6 +34,10 @@ struct TriggerGroup {
     uint32_t sourceIPv4   = 0;        // 数据源 IP（uint32 大端序，比较用）
     uint64_t sessionGen   = 0;        // 自动保存会话代（0=手动/无会话代；DataProcessor 入队前打标）
     uint64_t measurementSession = 0;  // 采集会话令牌；成像旁路用来拒绝旧会话帧
+    std::string saveDirectory;       // UTF-8, resolved before the save FIFO
+    int sourcePackets = -1;
+    int expectedSourcePackets = -1;
+    bool sourcePayloadComplete = true;
 
     // PAimage physical-round normalization metadata.  The source frame is
     // immutable, so FrameConverter copies this decision onto the host group
@@ -130,6 +134,9 @@ struct TriggerGroup {
         timestamp_ms = 0; isComplete = true; sourceIPv4 = 0;
         sessionGen = 0;
         measurementSession = 0;
+        saveDirectory.clear();
+        sourcePackets = expectedSourcePackets = -1;
+        sourcePayloadComplete = true;
         normalizationApplied = false;
         physicalDecision = paimage::PhysicalTriggerDecision::LogicalScan;
         roundGeneration = 0;

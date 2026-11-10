@@ -271,6 +271,7 @@ TriggerGroupPtr makeGroup(std::uint16_t trig, std::uint64_t roundGen, int value,
     g->isComplete = true;
     g->sourceIPv4 = sourceIPv4;
     g->sessionGen = sessionGen;
+    g->measurementSession = 1;
     g->normalizationApplied = true;
     g->physicalDecision = PhysicalTriggerDecision::LogicalScan;
     g->roundGeneration = roundGen;
@@ -636,12 +637,7 @@ int main(int argc, char** argv)
     }
 
     // ── T11: 落盘不变量主契约 —— 同代残留帧不得截断已封存文件 ──────────
-    // 自动保存边界提交成功后 NetworkController 会 requestCloseSavers() →
-    // FileSaver::serviceCloseRequest() 刷盘关文件，但并不推进 m_fileSequence。
-    // 十几分钟后任何仍带同一 sessionGen 的帧到达，就会走"句柄为空 → 重开"
-    // 这条路：历史实现用 QIODevice::WriteOnly 重开同名文件 = 打开即截断，
-    // 把该轮已落盘的数据换成那一小块晚到数据。这就是现场"002 里最后写的 .dat
-    // 被十几分钟后写入的未知来源数据截断重写"的机制。
+    // Late data must never reopen the sealed official directory.
     try {
         QTemporaryDir dir(QDir::currentPath() + "/round-t11-XXXXXX");
         require(dir.isValid(), "T11 temp dir");
@@ -651,20 +647,51 @@ int main(int argc, char** argv)
         saver.startSaving(dir.path(), 100, "t11");
         saver.consumeTriggerGroup(makeGroup(1, 0, 101, 7));
         saver.consumeTriggerGroup(makeGroup(2, 0, 102, 7));
-        saver.requestClose();
-        saver.serviceCloseRequest();               // 边界后的落盘关闭
+        check(saver.sealRound({1,0}),"T11 seal the exact measurement and round");
         check(verifyFile(dir.path() + "/Card1_ChA_t11_000.dat", halvesOf({101, 102})),
               "T11 sealed file holds the round before the late frame");
-        saver.consumeTriggerGroup(makeGroup(3, 0, 201, 7));   // 同 sessionGen 晚到帧
+        auto late=makeGroup(3,0,201,7);
+        late->isComplete=false;late->sourceTimedOut=true;
+        saver.consumeTriggerGroup(late);
         saver.stopSaving();
         check(verifyFile(dir.path() + "/Card1_ChA_t11_000.dat", halvesOf({101, 102})),
               "T11 committed bytes survive a late same-generation frame");
         check(verifyFile(dir.path() + "/Card1_ChB_t11_000.dat", halvesOf({-101, -102})),
               "T11 the B channel of the sealed file is intact too");
-        check(verifyFile(dir.path() + "/Card1_ChA_t11_001.dat", halvesOf({201})),
-              "T11 the late frame lands on a fresh sequence");
+        check(!QFile::exists(dir.path()+"/Card1_ChA_t11_001.dat"),
+              "T11 no new file in the sealed official directory");
+        const auto lateBase=dir.path()+"/_late/session-1-round-0/Card1_ChA_t11_000";
+        check(verifyFile(lateBase+".dat",halvesOf({201})),"T11 late data preserved");
+        QFile meta(lateBase+".meta.jsonl");
+        check(meta.open(QIODevice::ReadOnly) && meta.readLine().contains("\"late\":true") &&
+                  meta.readLine().contains("\"complete\":false"),
+              "T11 late and incomplete status retained in the index");
     } catch (const std::exception& e) {
         check(false, (QString("T11 exception: ") + e.what()).toUtf8().constData());
+    }
+
+    {
+        QTemporaryDir dir(QDir::currentPath()+"/round-session-XXXXXX");
+        FileSaver saver(0);
+        saver.startSaving(dir.path(),100,"session");
+        saver.consumeTriggerGroup(makeGroup(10,0,10));
+        auto next=makeGroup(20,0,20);
+        next->measurementSession=2;
+        saver.consumeTriggerGroup(next);
+        saver.stopSaving();
+        check(verifyFile(dir.path()+"/Card1_ChA_session_000.dat",halvesOf({10})) &&
+              verifyFile(dir.path()+"/Card1_ChA_session_001.dat",halvesOf({20})),
+              "same round number across manual measurements never shares a file");
+    }
+    {
+        QTemporaryDir dir(QDir::currentPath()+"/round-rollback-XXXXXX");
+        FileSaver saver(0);
+        saver.startSaving(dir.path(),100,"invalid");
+        saver.consumeTriggerGroup(makeGroup(10,0,10));
+        saver.setWriteFaultForTest(5);
+        check(!saver.stopSaving() &&
+              QFile::exists(dir.path()+"/Card1_ChA_invalid_000.meta.jsonl.invalid"),
+              "unconfirmed rollback flags the whole file set as unusable");
     }
 
     // ── T12: sourceIPv4 变化不得归零序号、不得抵消物理轮次的安全推进 ────

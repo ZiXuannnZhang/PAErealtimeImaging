@@ -132,7 +132,6 @@ public:
     uint64_t resolveAutoSaveRound(uint64_t measurementSession,
                                   uint64_t roundGeneration) const;
     // 方案A：请求全部保存器在队列排空后刷盘关闭当前会话文件（会话边界主动落盘）
-    void     requestCloseSavers();
     // 更新生产输出边界使用的逻辑轮次计数（环形模式由 Ring 配置覆盖）。
     void setLogicalTriggersPerRound(std::uint64_t count);
     // Canonical physical-round idle timeout. Ring mode supplies
@@ -203,6 +202,8 @@ public:
 signals:
     void statusMessage(const QString& msg);
     void errorOccurred(const QString& msg);
+    void savingFailed(const QString& reason);
+    void savingDrained();
     void cardStatusChanged(int cardIdx, bool active);
     void cardReady(int cardIdx);            // 单张卡就绪（18字节版本号/就绪包到达）
     void allCardsReady();                   // 所有目标卡均已就绪
@@ -255,6 +256,7 @@ private:
     bool m_paimageSavingRequested=false;
     quint64 m_paimageSaveGeneration=0;
     bool m_paimageSaveAppliedLogged=false;
+    void handlePaimageSaveFault(const QString& reason);
     std::vector<std::uint64_t> m_paimageLastBytes;
     quint64 m_paimageLastBurstEpoch=0;
     qint64 m_paimageLastStallWarnMs=0;

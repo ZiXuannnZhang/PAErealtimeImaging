@@ -6,6 +6,7 @@
 #include "DataProcessor.h"
 #include "FileSaver.h"
 #include <functional>
+#include <map>
 #include <memory>
 #include <utility>
 namespace paimage {
@@ -13,9 +14,13 @@ namespace paimage {
 // remain unstarted; only the recovered two output workers invoke delivery.
 class HostOutput {
 public:
-    using SaveSessionResolver =
-        std::function<std::uint64_t(std::uint64_t measurementSession,
-                                    std::uint64_t roundGeneration)>;
+    struct SaveDestination {
+        SaveDestination(std::uint64_t gen=0, std::string path={})
+            : generation(gen), directory(std::move(path)) {}
+        std::uint64_t generation;
+        std::string directory;
+    };
+    using SaveSessionResolver = std::function<SaveDestination(std::uint64_t,std::uint64_t)>;
     using MeasurementSessionBinder = std::function<std::uint64_t(std::uint64_t)>;
     // Frontend Preprocessing Stage stale-barrier feed.  Both callbacks reuse the
     // existing measurement session and PhysicalRoundNormalizer boundary facts
@@ -41,6 +46,12 @@ public:
     void requestStop(){workers_.requestStop();}
     void beginSession(std::uint64_t s){
         std::lock_guard<std::mutex> lock(normalizationMutex_);
+        if(normalizer_){
+            const auto old=normalizer_->snapshot();
+            if(old.measurementSession && old.measurementSession!=s)
+                sealSaveRound({old.measurementSession,old.roundGeneration});
+            countSeals_.clear();
+        }
         if(measurementSessionBinder_)
             measurementSessionBinder_(s);
         if(normalizer_)normalizer_->beginSession(s);
@@ -77,6 +88,7 @@ public:
     void sync(std::uint16_t,const std::vector<Frame>&,bool startup);
     bool pollPhysicalRoundTimeout(std::int64_t now){
         std::lock_guard<std::mutex> lock(normalizationMutex_);
+        finishDueSaveSeals(now);
         return normalizer_ && normalizer_->timeoutBoundaryIfIdle(now);
     }
     void setConfiguredLogicalTriggersPerRound(std::uint64_t count){
@@ -99,15 +111,22 @@ public:
     void prepareConfigurationRestart(){configurationRestart_=true;}
     std::uint64_t resumeSaving();
     bool savingApplied(std::uint64_t g)const{return workers_.savingConfigurationApplied(g);}
-    void requestClose();
+    bool savingFaulted()const{return workers_.savingFaulted();}
+    void setSavingFaultSink(std::function<void(const QString&)> sink) { savingFaultSink_=std::move(sink); }
     unsigned cardDepth(int card){return workers_.cardDepth(card);}
     OutputWorkers::Snapshot stats() const noexcept{return workers_.snapshot();}
 private:
     void consumeCard(Frame);void consumeSync(const SyncFrame&);
+    void sealSaveRound(RoundIdentity);
+    void finishDueSaveSeals(Time now);
     void observe(Frame,std::uint8_t stage,std::uint8_t reason,std::uint32_t value=0);
     std::vector<DataProcessor*> processors_;std::vector<FileSaver*> savers_;
     TraceWriter* trace_;TimingWriter* timing_;FrameConverter converter_;OutputWorkers workers_;
     std::unique_ptr<PhysicalRoundNormalizer> normalizer_;
+    struct CountSeal {Time deadline; std::uint32_t cards=0;};
+    std::map<RoundIdentity, CountSeal> countSeals_;
+    RoundIdentity lastSourceSeal_;
+    std::function<void(const QString&)> savingFaultSink_;
     // Serialize boundary notification/binding/reset with source enqueue, not
     // merely the normalizer counters. Observers must never wait on the UI.
     std::mutex normalizationMutex_;

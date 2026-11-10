@@ -36,9 +36,8 @@ struct FileRolloverInfo {
 // ── 落盘不变量：已写入磁盘的数据永不被改写 ──────────────────────
 //   打开文件一律独占创建（QIODevice::NewOnly），并在开之前由
 //   resolveFreeSequence() 自 m_fileSequence 起向后落到第一个 A/B 两侧都
-//   不存在的序号。因此任何一次重开（会话代边界 requestClose 之后的同代
-//   残留帧、sourceIPv4 变化、startSaving 复用目录、物理轮次轮转）都只会
-//   追加到新文件，绝不会截断重写同名已有文件。
+//   不存在的序号。源地址、采样深度、会话或物理轮次变化都不会截断已有文件。
+//   已封存轮次的后续帧只写入 _late 子目录。
 //   序号不主动作废、不归零：编号保持连号，避让只在真正撞名时发生（并以
 //   FileRolloverInfo::reason == "sequence_collision" 留痕）。
 // ────────────────────────────────────────────────────────────────
@@ -54,16 +53,15 @@ public:
     void startSaving(const QString& directory,
                      int triggersPerFile = 1000,
                      const QString& suffix = "");
-    void stopSaving();
+    bool stopSaving();
     // 请求线程退出（设置 m_running=false，使 run() 循环退出）
     void requestStop() {
         m_saving.store(false, std::memory_order_release);
         m_running.store(false, std::memory_order_release);
     }
 
-    // 会话主动落盘请求（方案A）：队列排空后刷盘并关闭当前会话文件，
-    // m_saving 保持不变，下一会话触发到达时按会话代自动重新打开文件
-    void requestClose() { m_closeRequest.store(true, std::memory_order_release); }
+    // Called on the save worker after all frames preceding the source boundary.
+    bool sealRound(paimage::RoundIdentity identity);
 
     //  热路径接口（DataProcessor 线程调用，无锁入队）
     void saveTriggerGroup(const TriggerGroupPtr& group);
@@ -72,7 +70,6 @@ public:
     // with this FileSaver's QThread left unstarted. Reuses the same file format,
     // routing, batching and float16 conversion as the historical run() path.
     bool consumeTriggerGroup(const TriggerGroupPtr& group);
-    void serviceCloseRequest();
     void suspendForSourceRestart();
     void resumeAfterSourceRestart();
 
@@ -100,6 +97,8 @@ public:
 signals:
     void statusMessage(const QString& message);
     void errorOccurred(const QString& error);
+    void lateFrameSaved(int cardId, quint64 measurementSession, quint64 roundGeneration,
+                        int triggerSeq, bool complete, const QString& directory);
     // Emitted on every file rollover (capacity or physical round). Bridged to
     // the diagnostic recorder by the owner; tests may connect directly.
     void fileRolled(int cardId, const QString& reason,
@@ -112,13 +111,17 @@ protected:
 
 private:
     // 返回值 = 本次开文件前那次关文件刷盘是否成功；失败时不再开新文件。
-    void openNewFiles(uint32_t sourceIPv4);
+    bool openNewFiles(const TriggerGroup& group);
     // 返回值 = 关文件前那次刷盘是否成功。~FileSaver 调用时忽略结果（析构里
     // 不得发信号）；openNewFiles 用它决定要不要继续开新文件。
     bool closeFiles();
     // 指定序号下的完整路径（generateFileName 即 fileNameFor(channel, m_fileSequence)）。
     QString fileNameFor(const QString& channel, int sequence) const;
     QString generateFileName(const QString& channel) const;
+    QString metadataNameFor(int sequence) const;
+    QString directoryFor(const TriggerGroup& group) const;
+    bool saveLate(const TriggerGroupPtr& group);
+    bool writeHeader(const TriggerGroup& group);
     // 落盘不变量的第一道防线：自 m_fileSequence 起向后找第一个 A/B 两侧都
     // 不存在的序号并落位。撞名被跳过时记一条 "sequence_collision" 轮转。
     // 探测有界，穷尽后保持原序号，交由 NewOnly 打开失败处理（绝不截断）。
@@ -143,26 +146,31 @@ private:
     std::atomic<uint64_t> m_savedCount{0};
 
     QString  m_saveDirectory;
+    QString  m_manualDirectory;
     QString  m_fileSuffix;
     int      m_triggersPerFile      = 1000;
     int      m_currentFileTriggers  = 0;
     int      m_fileSequence         = 0;
     uint32_t m_currentSourceIPv4    = 0;
+    int m_currentSampleCount = 0;
 
     // 自动保存会话代路由：当前处理的会话代 + 目录解析器
     uint64_t m_currentGen = 0;
     std::function<QString(uint64_t)> m_dirResolver;
-    std::atomic<bool> m_closeRequest{false};   // 会话主动落盘请求（方案A）
-    uint64_t m_dropGen = 0;                    // 目录未注册需丢弃的会话代（方案C，0=无）
 
     QFile*   m_fileChannelA = nullptr;
     QFile*   m_fileChannelB = nullptr;
+    QFile*   m_fileMetadata = nullptr;
+    QString  m_writeFaultDetail;
 
     // Physical-round file boundary state (data-plane authoritative):
     // TriggerGroup::roundGeneration drives the rollover before the first group
     // of a new generation is written; triggersPerFile remains the capacity cap.
     bool     m_haveCurrentPhysicalRound = false;
     uint64_t m_currentPhysicalRoundGeneration = 0;
+    paimage::RoundIdentity m_currentIdentity;
+    paimage::RoundIdentity m_sealedThrough;
+    bool m_lateOutput = false;
     FileRolloverInfo m_lastRollover;
     uint64_t m_rolloverCount = 0;
     uint64_t m_roundRolloverCount = 0;
@@ -178,13 +186,11 @@ private:
     static constexpr int WRITE_BUFFER_TRIGGERS = 16;
     std::vector<uint16_t> m_writeAccumA;
     std::vector<uint16_t> m_writeAccumB;
+    QByteArray m_writeMetadata;
     int m_accumTriggers = 0;
 
-    // 将积累缓冲写入当前打开的文件并清空。
-    // 返回 false = 本次刷盘失败（IO错误或短写），已把 A/B 双双回退到本次刷盘
-    // 前的记录边界并丢弃本段缓冲——.dat 定长记录无文件头，半个记录会让该文件
-    // 的记录边界永久错位，宁可丢整段也不留半条。本函数只返回 bool 不 emit：
-    // 它也被 closeFiles() / ~FileSaver() 调用，析构里不得发信号。
+    // Write A/B and the index as one checked batch. On failure verify rollback
+    // for all three files, or mark the segment invalid and report its path.
     bool flushWriteBuffers();
     // 首次写盘故障只告警一次（磁盘满通常是持续性的，不要每段刷一条）。
     // startSaving() 开新会话时复位。
@@ -192,9 +198,7 @@ private:
 
 #ifdef FILESAVER_TEST_SEAM
 public:
-    // 测试专用故障注入口（不编译进生产目标，与 FRONTEND_PREPROCESSOR_TEST_SEAM
-    // 同套路）。mode: 0=正常 1=两通道都失败 2=仅 A 失败 3=仅 B 失败。
-    // 通过把 write() 返回值改写为 -1 模拟失败；回退逻辑负责撤掉已落的字节。
+    // 1/2/3 simulate data write failure; 5 also simulates a failed rollback check.
     void setWriteFaultForTest(int mode) { m_writeFaultForTest = mode; }
 private:
     int m_writeFaultForTest = 0;

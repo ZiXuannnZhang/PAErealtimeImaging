@@ -606,8 +606,59 @@ int main(int argc, char** argv)
               "C10 reconfigure starts an isolated directory registry");
     }
 
+    // Field pattern: one card completes the round; another supplies the same
+    // trigger only after timeout and after the next round has started.
+    {
+        QTemporaryDir root;
+        AutoSaveRoundCoordinator coordinator;
+        coordinator.configure(root.path(),0);
+        const auto initial=coordinator.beginSession(0);
+        FileSaver early(0),late(1);
+        AcqConfig config;
+        config.acqTimeNs=64;
+        DataProcessor p0(0,nullptr,nullptr,config),p1(1,nullptr,nullptr,config);
+        HostOutput output(32,50,{&p0,&p1},{&early,&late},nullptr,nullptr,8000,
+            [&](const PhysicalRoundEvent& e){
+                if(e.kind==PhysicalRoundEvent::Kind::TimeoutBoundary)
+                    coordinator.commitBoundary(e.measurementSession,e.roundGeneration,AutoSaveBoundaryKind::Timeout,"field");
+            },0.1,1,true);
+        output.setMeasurementSessionBinder([&](auto session){
+            return coordinator.bindMeasurementSession(session).newSessionGen;
+        });
+        output.setSaveSessionResolver([&](auto session,auto round){
+            const auto d=coordinator.resolveRound(session,round);
+            return HostOutput::SaveDestination(d.sessionGen,d.directory.toStdString());
+        });
+        output.beginSession(901);
+        output.start();
+        output.startSaving(initial.directory,100,"field");
+        output.card(makeFrame(901,0,100,1000000000,0)); // filtered control, both cards
+        output.card(makeFrame(901,1,100,1000000001,0));
+        output.card(makeFrame(901,0,101,1010000000,1));
+        output.card(makeFrame(901,1,101,1010000001,1));
+        output.card(makeFrame(901,0,102,1020000000,2));
+        check(output.pollPhysicalRoundTimeout(1200000000),"C11 seal old round before late card");
+        output.card(makeFrame(901,0,103,2000000000,0));
+        output.card(makeFrame(901,1,102,2000000001,2));
+        output.card(makeFrame(901,1,103,2000000002,0));
+        const auto next=coordinator.resolveRound(901,1).directory;
+        output.card(makeFrame(901,0,104,2010000000,3));
+        output.card(makeFrame(901,1,104,2010000001,3));
+        const auto stop=output.stopSaving(); // deliberately do not wait for any frame before stopping
+        check(until([&]{return output.savingApplied(stop);}),"C11 stop drains queued old, late and new frames");
+        check(hasSize(dataFile(initial.directory,0,"field"),64) &&
+              hasSize(dataFile(initial.directory,1,"field"),32) &&
+              !QFile::exists(initial.directory+"/Card2_ChA_field_001.dat"),
+              "C11 no official tail reopened on late card");
+        check(allHalfValues(dataFile(initial.directory+"/_late/session-901-round-0",1,"field"),
+                            0x4000,16),"C11 late frame preserved under its actual old identity");
+        check(hasSize(dataFile(next,0,"field"),32)&&hasSize(dataFile(next,1,"field"),32),
+              "C11 new round stays in next directory");
+        output.stop();
+    }
+
     if (g_failures == 0) {
-        std::cout << "count_boundary_save_binding_test: C1-C10 ALL PASS\n";
+        std::cout << "count_boundary_save_binding_test: C1-C11 ALL PASS\n";
         return 0;
     }
     std::cout << "count_boundary_save_binding_test: " << g_failures

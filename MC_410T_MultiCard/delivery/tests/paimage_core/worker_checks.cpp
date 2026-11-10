@@ -49,5 +49,52 @@ int main(){
         outputs.start();outputs.setSavingEnabled(true);for(int i=0;i<20;++i)outputs.pushCard(frame(0,i));outputs.stop();
         auto s=outputs.snapshot();require(consumed==20&&s.saveEnqueued==20&&s.saveDequeued==20&&s.saveCurrentDepth==0);
     }
+    {std::mutex mutex;std::condition_variable cv;bool release=false;
+        std::atomic<bool> entered{false};
+        std::vector<int> order;
+        OutputWorkers outputs(1,2,[&](Frame f){
+            if(f->trigger==1){
+                entered=true;
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock,[&]{return release;});
+            }
+            order.push_back(f->trigger);
+        },[](const SyncFrame&){});
+        outputs.start();
+        outputs.configureSaving(true,[&]{order.push_back(10);});
+        outputs.pushCard(frame(0,1));
+        const bool started=until([&]{return entered.load();});
+        outputs.pushCard(frame(0,2));
+        outputs.enqueueSaveBarrier([&]{order.push_back(20);});
+        outputs.pushCard(frame(0,3));
+        outputs.configureSaving(false,[&]{order.push_back(30);});
+        outputs.pushCard(frame(0,4)); // never admitted after stop
+        outputs.configureSaving(true,[&]{order.push_back(40);});
+        outputs.pushCard(frame(0,5));
+        {std::lock_guard<std::mutex> lock(mutex);release=true;}cv.notify_all();
+        outputs.stop();
+        require(started&&order==std::vector<int>({10,1,2,20,3,30,40,5}));
+    }
+    {std::mutex mutex;std::condition_variable cv;bool release=false;
+        std::atomic<bool> entered{false};
+        unsigned consumed=0, drainedOnOverflow=0;
+        OutputWorkers outputs(1,2,[&](Frame f){
+            if(f->trigger==0){
+                entered=true;
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock,[&]{return release;});
+            }
+            ++consumed;
+        },[](const SyncFrame&){});
+        outputs.setSavingHooks({}, {}, [&]{drainedOnOverflow=consumed;});
+        outputs.start();outputs.setSavingEnabled(true);outputs.pushCard(frame(0,0));
+        const bool started=until([&]{return entered.load();});
+        if(started)for(int i=1;i<=405;++i)outputs.pushCard(frame(0,i));
+        {std::lock_guard<std::mutex> lock(mutex);release=true;}cv.notify_all();
+        outputs.stop();
+        const auto s=outputs.snapshot();
+        require(started&&outputs.savingFaulted()&&s.saveQueueFull==1&&
+                consumed==401&&drainedOnOverflow==401&&s.saveCurrentDepth==0);
+    }
     std::cout<<"PASS worker boundaries: per-card saturation, measurement restart preservation, startup priority, whole-block eviction\n";
 }

@@ -578,6 +578,8 @@ void NetworkController::startSaving(const QString& directory,
 void NetworkController::stopSaving() {
     if(m_paimage){m_paimageSavingRequested=false;
         const auto generation=m_paimage->output().stopSaving();
+        m_paimageSaveGeneration=generation;
+        m_paimageSaveAppliedLogged=false;
         recordDiagnosticEvent("paimage.save","save_stop_requested",DiagnosticRecorder::Severity::Info,
             {{"generation",QString::number(generation)},
              {"requestedMonotonicNs",QString::number(paimage::SocketReceiver::now())},
@@ -600,8 +602,6 @@ NetworkController::AutoSaveCommit NetworkController::beginAutoSaveSession(
     std::uint64_t measurementSession, const QString& phase)
 {
     auto result = m_autoSaveCoordinator.beginSession(measurementSession, phase);
-    if (result.committed)
-        requestCloseSavers();
     if (!result.failed && m_measurementRunning && m_measurementSessionToken != 0) {
         const auto round = physicalRoundSnapshot().roundGeneration;
         const auto binding = bindAutoSaveMeasurementRound(
@@ -634,11 +634,8 @@ NetworkController::AutoSaveCommit NetworkController::commitAutoSaveBoundary(
     paimage::AutoSaveBoundaryKind boundaryKind,
     const QString& phase)
 {
-    auto result = m_autoSaveCoordinator.commitBoundary(
+    return m_autoSaveCoordinator.commitBoundary(
         measurementSession, roundGeneration, boundaryKind, phase);
-    if (result.committed)
-        requestCloseSavers();
-    return result;
 }
 
 void NetworkController::disableAutoSave()
@@ -671,14 +668,6 @@ uint64_t NetworkController::resolveAutoSaveRound(uint64_t measurementSession,
 {
     return m_autoSaveCoordinator.resolveRound(
         measurementSession, roundGeneration).sessionGen;
-}
-
-void NetworkController::requestCloseSavers() {
-    if (m_paimage) {
-        m_paimage->output().requestClose();
-        return;
-    }
-    for (auto& s : m_savers) s->requestClose();
 }
 
 void NetworkController::setLogicalTriggersPerRound(std::uint64_t count) {
@@ -743,7 +732,13 @@ void NetworkController::reconfigure(const AcqConfig& config) {
 }
 
 bool NetworkController::isSaving() const {
-    return !m_savers.empty() && m_savers[0]->isSaving();
+    if(m_savers.empty())return false;
+    if(m_paimage){
+        if(!m_paimageSavingRequested)return false;
+        if(!m_paimage->output().savingApplied(m_paimageSaveGeneration))return true;
+        if(m_paimage->output().savingFaulted())return false;
+    }
+    return std::all_of(m_savers.begin(),m_savers.end(),[](const auto& s){return s->isSaving();});
 }
 
 // ─

@@ -1,6 +1,8 @@
 #include "FileSaver.h"
 #include <QDir>
 #include <QDateTime>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -118,14 +120,19 @@ void FileSaver::startSaving(const QString& directory, int triggersPerFile,
     }
     m_writeAccumA.clear();
     m_writeAccumB.clear();
+    m_writeMetadata.clear();
     m_accumTriggers = 0;
 
     m_saveDirectory     = directory;
+    m_manualDirectory   = directory;
     m_triggersPerFile   = triggersPerFile;
     m_fileSuffix        = suffix;
     m_fileSequence      = 0;
     m_currentFileTriggers = 0;
     m_currentSourceIPv4 = 0;
+    m_currentGen = 0;
+    m_sealedThrough = {};
+    m_writeFaultDetail.clear();
     m_writeFaulted = false;   // 新会话重新武装写盘故障告警
     resetPhysicalRoundState();
     // 不保证从 000 开始，只保证不覆盖：复用一个已有数据的目录时让号到空闲序号。
@@ -134,19 +141,20 @@ void FileSaver::startSaving(const QString& directory, int triggersPerFile,
     emit statusMessage(QString("Card%1: 开始保存到 %2").arg(m_cardId + 1).arg(directory));
 }
 
-void FileSaver::stopSaving() {
+bool FileSaver::stopSaving() {
     m_saving.store(false, std::memory_order_release);
     // 停止时立即刷盘 + 关闭文件，确保未达触发数部分也能完整写入
-    const bool flushed = flushWriteBuffers();
-    closeFiles();
+    const bool flushed = closeFiles();
     m_writeAccumA.clear();
     m_writeAccumB.clear();
+    m_writeMetadata.clear();
     m_accumTriggers = 0;
     m_currentFileTriggers = 0;
     resetPhysicalRoundState();
     if (!flushed) handleWriteFault(QStringLiteral("停止保存时的落盘"));
     emit statusMessage(QString("Card%1: 停止保存，共保存 %2 触发")
                        .arg(m_cardId + 1).arg(m_savedCount.load()));
+    return flushed;
 }
 
 void FileSaver::saveTriggerGroup(const TriggerGroupPtr& group) {
@@ -162,6 +170,7 @@ int FileSaver::queueDepth() const {
 void FileSaver::resetPhysicalRoundState() {
     m_haveCurrentPhysicalRound = false;
     m_currentPhysicalRoundGeneration = 0;
+    m_currentIdentity = {};
 }
 
 void FileSaver::recordRollover(const FileRolloverInfo& info) {
@@ -196,6 +205,12 @@ QString FileSaver::generateFileName(const QString& channel) const {
     return fileNameFor(channel, m_fileSequence);
 }
 
+QString FileSaver::metadataNameFor(int sequence) const {
+    QString path = fileNameFor(QStringLiteral("A"), sequence);
+    path.chop(4);
+    return path + QStringLiteral(".meta.jsonl");
+}
+
 // 落盘不变量第一道防线：任何一次开文件之前，先把序号让到一个 A/B 两侧都
 // 不存在的名字上。截断式重开（同 sessionGen 残留帧、sourceIPv4 变化、
 // startSaving 复用目录）因此不可能命中已有文件。探测从 m_fileSequence 起
@@ -210,7 +225,9 @@ int FileSaver::resolveFreeSequence() {
             break;
         const int seq = static_cast<int>(candidate);
         if (QFile::exists(fileNameFor(QStringLiteral("A"), seq)) ||
-            QFile::exists(fileNameFor(QStringLiteral("B"), seq)))
+            QFile::exists(fileNameFor(QStringLiteral("B"), seq)) ||
+            QFile::exists(metadataNameFor(seq)) ||
+            QFile::exists(metadataNameFor(seq)+QStringLiteral(".invalid")))
             continue;
         if (seq != start) {
             FileRolloverInfo info;
@@ -234,13 +251,14 @@ int FileSaver::resolveFreeSequence() {
 //
 // 文件操作
 //
-void FileSaver::openNewFiles(uint32_t sourceIPv4) {
+bool FileSaver::openNewFiles(const TriggerGroup& group) {
     // 关旧文件时那一次刷盘若已失败，写盘链路已不可信：告警停保存，不开新文件。
     if (!closeFiles()) {
         handleWriteFault(QStringLiteral("关闭上一批文件"));
-        return;
+        return false;
     }
-    m_currentSourceIPv4 = sourceIPv4;
+    m_currentSourceIPv4 = group.sourceIPv4;
+    m_currentSampleCount = group.sampleCount;
 
     QDir().mkpath(m_saveDirectory);
 
@@ -251,19 +269,40 @@ void FileSaver::openNewFiles(uint32_t sourceIPv4) {
     m_fileChannelA = new QFile(generateFileName("A"));
     m_fileChannelB = new QFile(generateFileName("B"));
 
-    if (!m_fileChannelA->open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-        emit errorOccurred(QString("Card%1: 无法打开文件 %2: %3")
-            .arg(m_cardId + 1).arg(m_fileChannelA->fileName())
-            .arg(m_fileChannelA->errorString()));
-        delete m_fileChannelA; m_fileChannelA = nullptr;
+    m_fileMetadata = new QFile(metadataNameFor(m_fileSequence));
+    QFile* files[] = {m_fileChannelA,m_fileChannelB,m_fileMetadata};
+    bool ok = true;
+    for(auto* file:files) {
+        if(file->open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered)) continue;
+        m_writeFaultDetail = file->fileName() + QStringLiteral(": ") + file->errorString();
+        ok = false;
+        break;
     }
-    if (!m_fileChannelB->open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-        emit errorOccurred(QString("Card%1: 无法打开文件 %2: %3")
-            .arg(m_cardId + 1).arg(m_fileChannelB->fileName())
-            .arg(m_fileChannelB->errorString()));
-        delete m_fileChannelB; m_fileChannelB = nullptr;
+    if(ok) ok = writeHeader(group);
+    if(!ok){
+        // Only remove files this attempt actually created.
+        for(auto* file:files) if(file->isOpen()) {
+            if(!file->remove()) m_writeFaultDetail += QStringLiteral("；无法清理 ") + file->fileName();
+        }
+        closeFiles();
+        handleWriteFault(QStringLiteral("创建保存文件组"));
+        return false;
     }
     m_currentFileTriggers = 0;
+    return true;
+}
+
+bool FileSaver::writeHeader(const TriggerGroup& group) {
+    const QJsonObject header{{"type","header"},{"version",1},{"encoding","float16-le"},
+        {"card",m_cardId+1},{"samplesPerRecord",group.sampleCount},
+        {"fileA",QFileInfo(*m_fileChannelA).fileName()},{"fileB",QFileInfo(*m_fileChannelB).fileName()},
+        {"measurementSession",QString::number(group.measurementSession)},
+        {"roundGeneration",QString::number(group.roundGeneration)},
+        {"saveGeneration",QString::number(group.sessionGen)},{"late",m_lateOutput}};
+    const auto bytes=QJsonDocument(header).toJson(QJsonDocument::Compact)+'\n';
+    if(m_fileMetadata->write(bytes)==bytes.size() && m_fileMetadata->flush())return true;
+    m_writeFaultDetail=m_fileMetadata->fileName()+QStringLiteral(": ")+m_fileMetadata->errorString();
+    return false;
 }
 
 bool FileSaver::closeFiles() {
@@ -278,6 +317,11 @@ bool FileSaver::closeFiles() {
         delete m_fileChannelB;
         m_fileChannelB = nullptr;
     }
+    if(m_fileMetadata){
+        m_fileMetadata->close();
+        delete m_fileMetadata;
+        m_fileMetadata=nullptr;
+    }
     return flushed;
 }
 
@@ -289,8 +333,8 @@ void FileSaver::handleWriteFault(const QString& where) {
     if (m_writeFaulted) return;
     m_writeFaulted = true;
     m_saving.store(false, std::memory_order_release);
-    emit errorOccurred(QString("Card%1: %2 写盘失败，已停止保存；未落盘的一段已按记录边界回退丢弃")
-                           .arg(m_cardId + 1).arg(where));
+    emit errorOccurred(QString("Card%1: %2失败，已停止保存。%3")
+                            .arg(m_cardId + 1).arg(where,m_writeFaultDetail));
 }
 
 bool FileSaver::flushWriteBuffers()
@@ -298,47 +342,62 @@ bool FileSaver::flushWriteBuffers()
     if (m_accumTriggers == 0) return true;
     const qint64 bytesA = static_cast<qint64>(m_writeAccumA.size()) * sizeof(uint16_t);
     const qint64 bytesB = static_cast<qint64>(m_writeAccumB.size()) * sizeof(uint16_t);
-    const bool openA = m_fileChannelA && m_fileChannelA->isOpen();
-    const bool openB = m_fileChannelB && m_fileChannelB->isOpen();
     // 本次刷盘前的记录边界。.dat 是定长记录、无文件头，一旦留下半条记录，
     // 该文件后续所有记录的边界都会错位且无法离线修复，所以失败必须整段回退。
-    const qint64 sizeA = openA ? m_fileChannelA->size() : 0;
-    const qint64 sizeB = openB ? m_fileChannelB->size() : 0;
-
-    qint64 wroteA = 0;
-    qint64 wroteB = 0;
-    if (openA && bytesA > 0)
-        wroteA = m_fileChannelA->write(reinterpret_cast<const char*>(m_writeAccumA.data()), bytesA);
-    if (openB && bytesB > 0)
-        wroteB = m_fileChannelB->write(reinterpret_cast<const char*>(m_writeAccumB.data()), bytesB);
+    QFile* files[] = {m_fileChannelA,m_fileChannelB,m_fileMetadata};
+    const char* data[] = {reinterpret_cast<const char*>(m_writeAccumA.data()),
+                          reinterpret_cast<const char*>(m_writeAccumB.data()),m_writeMetadata.constData()};
+    const qint64 lengths[] = {bytesA,bytesB,m_writeMetadata.size()};
+    qint64 before[] = {-1,-1,-1};
+    bool ok = true;
+    for(int i=0;i<3;++i){
+        if(files[i] && files[i]->isOpen()) before[i]=files[i]->pos();
+        if(before[i]<0)ok=false;
+    }
+    if(ok)for(int i=0;i<3;++i){
+        if(files[i]->write(data[i],lengths[i])!=lengths[i] || !files[i]->flush()){
+            m_writeFaultDetail=files[i]->fileName()+QStringLiteral(": ")+files[i]->errorString();
+            ok=false;
+            break;
+        }
+    }
 
 #ifdef FILESAVER_TEST_SEAM
-    if (m_writeFaultForTest == 1) {
-        wroteA = bytesA > 0 ? -1 : 0;
-        wroteB = bytesB > 0 ? -1 : 0;
-    } else if (m_writeFaultForTest == 2) {
-        wroteA = bytesA > 0 ? -1 : 0;
-    } else if (m_writeFaultForTest == 3) {
-        wroteB = bytesB > 0 ? -1 : 0;
-    }
+    if (m_writeFaultForTest != 0) ok=false;
 #endif
 
-    // 成功判据：每通道「不需要写 或 全部字节都写进去了」。短写按失败处理。
-    const bool okA = !openA || bytesA == 0 || wroteA == bytesA;
-    const bool okB = !openB || bytesB == 0 || wroteB == bytesB;
-    if (okA && okB) {
+    if (ok) {
         m_writeAccumA.clear();
         m_writeAccumB.clear();
+        m_writeMetadata.clear();
         m_accumTriggers = 0;
         return true;
     }
 
-    // 成对回退：一侧失败也把另一侧撤回，A/B 两侧的记录数恒相等。
-    if (openA) m_fileChannelA->resize(sizeA);
-    if (openB) m_fileChannelB->resize(sizeB);
+    bool rollbackOk=true;
+    for(int i=0;i<3;++i){
+        if(before[i]<0 || !files[i]->resize(before[i]) ||
+           !files[i]->seek(before[i]) || !files[i]->flush() ||
+           files[i]->size()!=before[i])rollbackOk=false;
+    }
+#ifdef FILESAVER_TEST_SEAM
+    if (m_writeFaultForTest == 5) rollbackOk=false;
+#endif
+    if(rollbackOk){
+        m_writeFaultDetail+=QStringLiteral("；A/B 与索引均已回退到上一个完整批次");
+    }else{
+        const auto markerPath=metadataNameFor(m_fileSequence)+QStringLiteral(".invalid");
+        m_writeFaultDetail+=QStringLiteral("；回退未确认，整组文件不得用于分析：")+metadataNameFor(m_fileSequence);
+        QFile marker(markerPath);
+        const auto note=m_writeFaultDetail.toUtf8()+'\n';
+        if(!marker.open(QIODevice::WriteOnly|QIODevice::NewOnly) ||
+           marker.write(note)!=note.size() || !marker.flush())
+            m_writeFaultDetail+=QStringLiteral("；也无法写入 .invalid 标记");
+    }
     // 本段已不可恢复（不重试，避免把半条记录再写一遍）。
     m_writeAccumA.clear();
     m_writeAccumB.clear();
+    m_writeMetadata.clear();
     // 计数同步回退：本段 m_accumTriggers 个触发并未落盘，诊断计数必须与文件
     // 里的实际记录数保持一致，否则现场看到的"已保存触发数"会多于磁盘上的记录。
     const int dropped = m_accumTriggers;
@@ -361,12 +420,6 @@ void FileSaver::run() {
     while (m_running.load()) {
         TriggerGroupPtr group;
         if (!m_saveQueue.try_dequeue(group)) {
-            // 队列空：处理会话主动落盘请求（方案A）——
-            // 圈末/超时边界后由 UI 线程发起，本线程在队列排空后刷盘关闭，
-            // 保证采集彻底停止时最后一个会话的数据也已写入
-            if (m_closeRequest.exchange(false, std::memory_order_acq_rel)) {
-                if (!closeFiles()) handleWriteFault(QStringLiteral("会话主动落盘"));
-            }
             QThread::msleep(1);  // 队列空，短暂休眠
             continue;
         }
@@ -376,6 +429,45 @@ void FileSaver::run() {
     if (!closeFiles()) handleWriteFault(QStringLiteral("保存线程退出时的落盘"));
 }
 
+QString FileSaver::directoryFor(const TriggerGroup& group) const {
+    if(!group.sessionGen)return m_manualDirectory;
+    if(!group.saveDirectory.empty())return QString::fromStdString(group.saveDirectory);
+    return m_dirResolver ? m_dirResolver(group.sessionGen) : QString{};
+}
+
+bool FileSaver::sealRound(paimage::RoundIdentity identity) {
+    if(!identity.valid() || (m_sealedThrough.valid() && identity<=m_sealedThrough))return true;
+    m_sealedThrough=identity;
+    if(!m_currentIdentity.valid() || identity<m_currentIdentity || closeFiles())return true;
+    handleWriteFault(QStringLiteral("封存轮次"));
+    return false;
+}
+
+bool FileSaver::saveLate(const TriggerGroupPtr& group) {
+    const auto root=directoryFor(*group);
+    if(root.isEmpty()){
+        m_writeFaultDetail=QStringLiteral("晚到帧没有已绑定的保存目录");
+        handleWriteFault(QStringLiteral("保存晚到帧"));
+        return false;
+    }
+    const auto dir=QDir(root).filePath(QStringLiteral("_late/session-%1-round-%2")
+        .arg(group->measurementSession).arg(group->roundGeneration));
+    FileSaver late(m_cardId);
+    late.m_lateOutput=true;
+    late.startSaving(dir,1,m_fileSuffix);
+    late.m_currentGen=group->sessionGen;
+    const bool accepted=late.consumeTriggerGroup(group);
+    const bool flushed=late.closeFiles();
+    if(!accepted || !flushed){
+        m_writeFaultDetail=late.m_writeFaultDetail;
+        handleWriteFault(QStringLiteral("保存晚到帧"));
+        return false;
+    }
+    m_savedCount.fetch_add(1,std::memory_order_relaxed);
+    emit lateFrameSaved(m_cardId,group->measurementSession,group->roundGeneration,
+                        group->triggerSeq,group->isComplete&&group->sourcePayloadComplete,dir);
+    return true;
+}
 
 bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
     if (!group) return false;
@@ -385,45 +477,47 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         return false;
     }
 
-    // 自动保存会话代切换：边界处刷盘并关闭上一会话文件，
-    // 按新会话代查询目录（gen=0 保持当前目录，即手动模式）
+    const int n=group->sampleCount;
+    if(n<=0 || group->freqA.size()!=std::size_t(n) || group->freqB.size()!=std::size_t(n)){
+        m_writeFaultDetail=QStringLiteral("无效的 A/B 记录长度，触发号 %1").arg(group->triggerSeq);
+        handleWriteFault(QStringLiteral("校验保存数据"));
+        return false;
+    }
+    const auto identity=group->physicalRoundIdentity();
+    if(!m_lateOutput && group->hasPhysicalRoundIdentity() &&
+       ((m_sealedThrough.valid() && identity<=m_sealedThrough) ||
+        (m_currentIdentity.valid() && identity<m_currentIdentity)))
+        return saveLate(group);
+
     const uint64_t gen = group->sessionGen;
-    if (gen != m_currentGen) {
+    const auto destination=m_lateOutput ? m_saveDirectory : directoryFor(*group);
+    if (destination.isEmpty()) {
+        // In production, a missing binding is already reported by the coordinator.
+        // Never route it to the last active path.
+        return false;
+    }
+    if (gen != m_currentGen || destination!=m_saveDirectory) {
         // 关上一会话文件时那一次刷盘若失败，已由 handleWriteFault 停保存并
         // 回退；本帧不再写，避免把新数据接在一条被截断的记录边界后面。
         if (!closeFiles()) {
             handleWriteFault(QStringLiteral("会话代切换时的落盘"));
             return false;
         }
+        if(m_currentIdentity.valid() && m_currentIdentity<identity &&
+           (!m_sealedThrough.valid() || m_sealedThrough<m_currentIdentity))
+            m_sealedThrough=m_currentIdentity;
         m_currentGen = gen;
         m_currentFileTriggers = 0;
-        m_dropGen = 0;
         // A new auto-save session is a new measurement: physical round file
         // state must not inherit from the previous session.
         resetPhysicalRoundState();
         // 序号只在目录真的变化时归零。gen=0（手动）或解析不到新目录时会沿用
         // 当前目录，此时归零等于让新一轮从头占用旧序号：即便 resolveFreeSequence()
         // 能兜住不致覆盖，同一目录内的编号也会失去单调性。
-        bool directoryChanged = false;
-        if (m_dirResolver && gen != 0) {
-            const QString d = m_dirResolver(gen);
-            if (!d.isEmpty()) {
-                directoryChanged = (d != m_saveDirectory);
-                m_saveDirectory = d;
-            } else {
-                // 方案C：目录未注册（正常流程不应发生）——告警并丢弃本会话数据，
-                // 防止误写入上一会话目录
-                emit errorOccurred(QString("Card%1: 自动保存会话代 %2 目录未注册，丢弃本会话数据")
-                                       .arg(m_cardId + 1).arg(gen));
-                m_dropGen = gen;
-            }
-        }
-        if (directoryChanged)
+        if (destination!=m_saveDirectory)
             m_fileSequence = 0;
+        m_saveDirectory=destination;
     }
-    // 方案C：目录缺失的会话代数据直接丢弃
-    if (m_dropGen != 0 && gen == m_dropGen)
-        return false;
 
     // 物理轮次边界（数据面权威）：TriggerGroup::roundGeneration 决定保存
     // 文件边界。判定必须发生在写当前 TriggerGroup 之前；即使上一轮数据
@@ -435,7 +529,8 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         if (!m_haveCurrentPhysicalRound) {
             m_haveCurrentPhysicalRound = true;
             m_currentPhysicalRoundGeneration = group->roundGeneration;
-        } else if (group->roundGeneration != m_currentPhysicalRoundGeneration) {
+            m_currentIdentity=identity;
+        } else if (identity!=m_currentIdentity) {
             // 轮转前那次刷盘若失败，整段已回退丢弃；此时不得推进序号并开新文件，
             // 否则记录边界会带着缺口继续。停保存并让操作员介入。
             if (!closeFiles()) {
@@ -454,6 +549,9 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
             info.newFileSequence = m_fileSequence;
             info.manualMode = (m_currentGen == 0);
             m_currentPhysicalRoundGeneration = group->roundGeneration;
+            if(m_currentIdentity.valid() && (!m_sealedThrough.valid() || m_sealedThrough<m_currentIdentity))
+                m_sealedThrough=m_currentIdentity;
+            m_currentIdentity=identity;
             recordRollover(info);
         }
     }
@@ -462,9 +560,9 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
     // IP 来源变化不再重置序号：归零既会把上一来源的 _000 顶掉，还会就地抵消
     // 物理轮次轮转刚做的 ++m_fileSequence「安全推进」。新来源改落到下一个空闲
     // 序号，旧文件保持不动（见 FileSaver.h 的落盘不变量）。
-    if (!m_fileChannelA || !m_fileChannelB ||
-        group->sourceIPv4 != m_currentSourceIPv4) {
-        openNewFiles(group->sourceIPv4);
+    if (!m_fileChannelA || !m_fileChannelB || !m_fileMetadata ||
+        group->sourceIPv4 != m_currentSourceIPv4 || n!=m_currentSampleCount) {
+        if(!openNewFiles(*group))return false;
     }
 
     // 文件序号翻滚（容量上限 triggersPerFile）
@@ -485,48 +583,43 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         ++m_fileSequence;
         info.newFileSequence = m_fileSequence;
         info.manualMode = (m_currentGen == 0);
-        closeFiles();
-        openNewFiles(m_currentSourceIPv4);
+        if(!openNewFiles(*group))return false;
         recordRollover(info);
     }
 
-    if (!m_fileChannelA || !m_fileChannelB) {
-        // 写盘故障已由 handleWriteFault 停止保存并报告过，这里不再重复报一条。
-        if (!m_saving.load(std::memory_order_acquire)) return false;
-        emit errorOccurred(QString("Card%1: 保存文件未成功打开，已自动停止保存")
-                           .arg(m_cardId + 1));
-        m_saving.store(false, std::memory_order_release);
-        closeFiles();
-        return false;
-    }
-
-    int n = group->sampleCount;
-    if (n <= 0) return false;
-
     // float32  float16 批量转换并积累到内存缓冲区
     const size_t offset = m_writeAccumA.size();
+    const auto metaOffset=m_writeMetadata.size();
     try {
         m_writeAccumA.resize(offset + n);
         m_writeAccumB.resize(offset + n);
         convertBatch(group->freqA.data(), m_writeAccumA.data() + offset, n);
         convertBatch(group->freqB.data(), m_writeAccumB.data() + offset, n);
+        QJsonObject record{{"type","record"},{"index",m_currentFileTriggers},
+            {"triggerSeq",group->triggerSeq},{"logicalIndex",QString::number(group->logicalTriggerIndex)},
+            {"receivedAtMs",QString::number(group->timestamp_ms)},{"sourceIPv4",QString::number(group->sourceIPv4)},
+            {"complete",group->isComplete&&group->sourcePayloadComplete},
+            {"assemblyComplete",group->isComplete},{"assemblyTimedOut",group->sourceTimedOut}};
+        if(group->expectedSourcePackets>=0){
+            record.insert("receivedPackets",group->sourcePackets);
+            record.insert("expectedPackets",group->expectedSourcePackets);
+        }
+        m_writeMetadata+=QJsonDocument(record).toJson(QJsonDocument::Compact)+'\n';
     } catch (const std::bad_alloc&) {
         // 撤掉本触发刚扩出来的那段：绝不把未转换的尾巴当成记录写进 .dat
         // （无文件头，脏尾巴会污染其后所有记录的边界）。
         m_writeAccumA.resize(offset);
         m_writeAccumB.resize(offset);
-        emit errorOccurred(QString("Card%1: 保存线程内存不足，已自动停止保存")
-                           .arg(m_cardId + 1));
-        m_saving.store(false, std::memory_order_release);
+        m_writeMetadata.truncate(metaOffset);
         closeFiles();
+        handleWriteFault(QStringLiteral("保存线程内存分配"));
         return false;
     } catch (...) {
         m_writeAccumA.resize(offset);
         m_writeAccumB.resize(offset);
-        emit errorOccurred(QString("Card%1: 保存线程发生异常，已自动停止保存")
-                           .arg(m_cardId + 1));
-        m_saving.store(false, std::memory_order_release);
+        m_writeMetadata.truncate(metaOffset);
         closeFiles();
+        handleWriteFault(QStringLiteral("保存线程处理记录"));
         return false;
     }
 
@@ -544,12 +637,6 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
     return m_saving.load(std::memory_order_acquire);
 }
 
-void FileSaver::serviceCloseRequest() {
-    if (m_closeRequest.exchange(false, std::memory_order_acq_rel)) {
-        if (!closeFiles()) handleWriteFault(QStringLiteral("会话主动落盘"));
-    }
-}
-
 void FileSaver::suspendForSourceRestart() {
     const bool hadData=m_currentFileTriggers>0;
     stopSaving();
@@ -564,5 +651,5 @@ void FileSaver::resumeAfterSourceRestart() {
     // stopSaving() (via suspendForSourceRestart) already reset the physical
     // round file state; keep the invariant explicit for the resume half.
     resetPhysicalRoundState();
-    m_saving.store(true,std::memory_order_release);
+    m_saving.store(!m_writeFaulted,std::memory_order_release);
 }

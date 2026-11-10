@@ -100,6 +100,21 @@ RoundIdentity = (measurementSession, roundGeneration)
 - 成像旁路丢弃不应改变已接受 raw/save 对象的 round ownership；
 - timeout 后旧 identity 的 sync/presentation fail closed，不重新进入新 round。
 
+原始保存文件以 `measurementSession + roundGeneration` 为封存单位。计数边界等各卡末帧
+进入保存队列，最多等待一个 100 ms 组包窗口；空闲超时直接在保存队列插入旧轮封存命令。
+封存命令只处理对应旧轮，不会关闭随后打开的新轮。封存后的旧帧按原轮次保存到
+`_late/session-<会话>-round-<轮次>/`，不在正式目录补开同轮文件。
+自动保存的快速停止／重启测量目录分配规则仍沿用原实现。
+
+每组 A/B `.dat` 仍为无头 float16；同序号的 `CardN_ChA_*.meta.jsonl` 给出 A/B 文件名、
+采样深度、轮次和保存代，以及每条记录的触发号、行号、接收时间和载荷完整性。
+`complete=false` 说明记录存在但采集载荷不完整；`.invalid` 标记说明 A/B/索引
+不能保证回退到同一个记录边界，该组文件不可用于分析。`_late` 中的记录须核对触发归属后再使用。
+
+停止保存后不再接收新帧，但会写完已经入队的帧并关闭文件；界面会报告队列处理完成。
+保存队列满或单卡写盘失败会停止接收新的保存数据并告警，其他卡已入队的记录继续处理。
+导出日志中用 `save_drained`、`save_fault` 和 `save_late_frame_quarantined` 核对结果。
+
 历史隔离实现与测试材料已归档到
 `CODEX_REPORTS/acquisition-startup-history-20260907-13/imaging-isolation-20260911/`。
 

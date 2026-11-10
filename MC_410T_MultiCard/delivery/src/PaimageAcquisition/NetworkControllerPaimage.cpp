@@ -196,7 +196,8 @@ bool NetworkController::createPaimageBackend(QString& error){
             });
         m_paimage->output().setSaveSessionResolver(
             [this](std::uint64_t measurementSession, std::uint64_t roundGeneration) {
-                return resolveAutoSaveRound(measurementSession, roundGeneration);
+                const auto result=m_autoSaveCoordinator.resolveRound(measurementSession,roundGeneration);
+                return paimage::HostOutput::SaveDestination(result.sessionGen,result.directory.toStdString());
             });
         // Frontend Preprocessing Stage 的 session / timeout stale barrier 直接
         // 复用 measurement session 与 PhysicalRoundNormalizer 的 boundary 事实，
@@ -242,6 +243,11 @@ bool NetworkController::createPaimageBackend(QString& error){
             }
         };
         const auto generation=++m_paimageGeneration;
+        m_paimage->output().setSavingFaultSink([this,generation](const QString& reason){
+            QMetaObject::invokeMethod(this,[this,generation,reason]{
+                if(m_paimage&&generation==m_paimageGeneration)handlePaimageSaveFault(reason);
+            },Qt::QueuedConnection);
+        });
         m_paimage->feedbackSink=[this,generation](int card,int type,qint64 receivedNs){
             QMetaObject::invokeMethod(this,[this,generation,card,type,receivedNs]{
                 if(!m_running||!m_paimage||m_paimageGeneration!=generation)return;
@@ -322,6 +328,14 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
             [stage=frontend.get()](const TriggerGroupPtr& group){return stage->submit(group);});
         processor->setSessionGenReader([this]{return autoSessionGen();});
         connect(saver.get(),&FileSaver::errorOccurred,this,&NetworkController::errorOccurred);
+        connect(saver.get(),&FileSaver::errorOccurred,this,&NetworkController::handlePaimageSaveFault);
+        connect(saver.get(),&FileSaver::lateFrameSaved,this,
+            [this](int card,quint64 session,quint64 round,int trigger,bool complete,const QString& dir){
+                recordDiagnosticEvent("paimage.save","save_late_frame_quarantined",DiagnosticRecorder::Severity::Warning,
+                    {{"card",card+1},{"measurementSession",QString::number(session)},
+                     {"roundGeneration",QString::number(round)},{"triggerSeq",trigger},
+                     {"complete",complete},{"directory",dir}});
+            });
         connect(saver.get(),&FileSaver::statusMessage,this,&NetworkController::statusMessage);
         connect(saver.get(),&FileSaver::fileRolled,this,&NetworkController::fileSaverRollover);
         m_frontendStages.push_back(std::move(frontend));
@@ -410,9 +424,19 @@ void NetworkController::recordPaimageSnapshot(){
         {"saveQueueCurrentDepth",QString::number(outputStats.saveCurrentDepth)},
         {"saveQueuePeakDepth",QString::number(outputStats.savePeakDepth)},
         {"saveQueueFull",QString::number(outputStats.saveQueueFull)},
+        {"saveConsumerRejected",QString::number(outputStats.saveFaultRejected)},
+        {"saveFaulted",m_paimage->output().savingFaulted()},
         {"saveWorkerMaxNs",QString::number(outputStats.maxSaveWorkerNs)},
         {"traceIncomplete",m_paimageTrace&&m_paimageTrace->incomplete()}};
     recordDiagnosticEvent("paimage.snapshot","source_snapshot",DiagnosticRecorder::Severity::Info,fields);
+}
+
+void NetworkController::handlePaimageSaveFault(const QString& reason){
+    if(!m_paimage || !m_paimageSavingRequested)return;
+    stopSaving();
+    disableAutoSave();
+    recordDiagnosticEvent("paimage.save","save_fault",DiagnosticRecorder::Severity::Error,{{"reason",reason}});
+    emit savingFailed(reason);
 }
 
 void NetworkController::pollPaimageLoopMonitor(){
@@ -421,10 +445,12 @@ void NetworkController::pollPaimageLoopMonitor(){
     if(m_paimageSaveGeneration&&!m_paimageSaveAppliedLogged&&
        m_paimage->output().savingApplied(m_paimageSaveGeneration)){
         m_paimageSaveAppliedLogged=true;
-        recordDiagnosticEvent("paimage.save","save_configuration_applied",DiagnosticRecorder::Severity::Info,
+        recordDiagnosticEvent("paimage.save",m_paimageSavingRequested?"save_configuration_applied":"save_drained",
+            DiagnosticRecorder::Severity::Info,
             {{"generation",QString::number(m_paimageSaveGeneration)},
              {"appliedMonotonicNs",QString::number(nowNs)},
-             {"directory",m_paimageSaveDir}});
+             {"directory",m_paimageSaveDir},{"faulted",m_paimage->output().savingFaulted()}});
+        if(!m_paimageSavingRequested)emit savingDrained();
     }
     if(m_paimageDiagnosticPaused)return;
     if(m_paimageDiagnosticDeadlineNs>0 && nowNs>=m_paimageDiagnosticDeadlineNs){
@@ -502,7 +528,10 @@ bool NetworkController::configurePaimage(int ns,int a,int b,const QString& trigg
         m_paimageTraceLease.reset();
         m_config.acqTimeNs=ns;
         QString error;if(!createPaimageBackend(error)){emit errorOccurred(error);stopPaimage();return false;}
-        if(m_paimageSavingRequested)m_paimage->output().resumeSaving();
+        if(m_paimageSavingRequested){
+            m_paimageSaveGeneration=m_paimage->output().resumeSaving();
+            m_paimageSaveAppliedLogged=false;
+        }
         recordDiagnosticEvent("paimage.lifecycle","configuration_listener_restart",DiagnosticRecorder::Severity::Info,{{"samples",m_config.samplesPerTrig()}});
     }
     m_config.delayA=a;m_config.delayB=b;
