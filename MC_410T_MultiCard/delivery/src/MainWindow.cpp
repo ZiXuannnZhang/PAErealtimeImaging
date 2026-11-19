@@ -4195,7 +4195,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
     connect(m_netController, &NetworkController::stopped, this, &MainWindow::finishNetworkClose,
             Qt::QueuedConnection);
-    QTimer::singleShot(4000, this, &MainWindow::finishNetworkClose);
+    // Give the PNG deadline its earlier event-loop turn before the network
+    // fallback may have to wait for a raw-save drain.
+    QTimer::singleShot(4000, Qt::PreciseTimer, this, &MainWindow::finishNetworkClose);
     m_netController->stop();
 }
 
