@@ -732,7 +732,7 @@ int main(int argc, char** argv)
         config.acqTimeNs = samples * 4;
         DataProcessor pa(0, nullptr, nullptr, config), pb(1, nullptr, nullptr, config);
         std::vector<std::tuple<int, std::uint16_t, Outcome>> outcomes;
-        std::array<FileSaver::SaveResult, 2> settled;
+        std::array<FileSaver::SaveResult, 2> settled, nextSettled;
         HostOutput output(32, 50, {&pa, &pb}, {&a, &b}, nullptr, nullptr, 3,
             [&](const PhysicalRoundEvent& event) {
                 if (event.kind == PhysicalRoundEvent::Kind::CountBoundary)
@@ -798,7 +798,8 @@ int main(int argc, char** argv)
         check(coordinator.faulted(), "Count directory creation refused");
         const auto stopped = output.stopSaving();
         coordinator.selectManualSave();
-        const auto restarted = output.startSaving(newRoot.path(), 100, "next");
+        const auto restarted = output.startSaving(newRoot.path(), 100, "next", {},
+            [&](const auto& result) { nextSettled.at(result.cardId) = result; });
         check(!output.savingApplied(stopped), "old request drains before queued restart");
 
         if (mode == TailCase::Complete) {
@@ -836,13 +837,29 @@ int main(int argc, char** argv)
         const auto oldCount = mode == TailCase::Expired ? 1 : 3;
         check(settled[0].confirmed == 3 && settled[1].confirmed == std::uint64_t(oldCount),
               "old request confirms just its own columns");
+        check(settled[0].admitted == 3 && settled[0].rejected == 0 &&
+              settled[1].admitted == std::uint64_t(oldCount) &&
+              settled[1].rejected == (mode == TailCase::EarlyNext || adjacentTimeout ? 1u : 0u),
+              "old save counts follow the frame admission decisions");
+        check(nextSettled[1].admitted == 1 && nextSettled[1].rejected == 0 && nextSettled[1].confirmed == 1,
+              "reopened request owns only its next-round frame");
+        check(std::count_if(outcomes.begin(), outcomes.end(), [](const auto& outcome) {
+            return std::get<0>(outcome) == 1 && std::get<1>(outcome) == 0;
+        }) == 1, "slow card final has exactly one receipt");
         for (const auto lane : {'A', 'B'}) {
             const auto oldPath = QDir(initial.directory).filePath(QString("Card2_Ch%1_wrap_000.dat").arg(QChar(lane)));
             const auto newPath = QDir(newRoot.path()).filePath(QString("Card2_Ch%1_next_000.dat").arg(QChar(lane)));
             check(hasSize(oldPath, (split ? 2 : oldCount) * samples * 2), "old paired lanes match expected Count tail");
             const auto finalPath = split ? QDir(initial.directory).filePath(
                 QString("Card2_Ch%1_wrap_001.dat").arg(QChar(lane))) : oldPath;
-            if (split) check(allHalfValues(finalPath, 0x3c00, samples), "split Count tail carries the last waveform");
+            if (mode != TailCase::Expired) {
+                QFile finalFile(finalPath);
+                QByteArray lastColumn(samples * 2, '\0'), expected(samples * 2, '\0');
+                for (int sample = 0; sample < samples; ++sample) expected[2 * sample + 1] = 0x3c;
+                check(finalFile.open(QIODevice::ReadOnly) && finalFile.seek(split ? 0 : 4 * samples) &&
+                      finalFile.read(lastColumn.data(), lastColumn.size()) == lastColumn.size() &&
+                      lastColumn == expected, "official Count pair carries the exact last waveform");
+            }
             check(allHalfValues(newPath, 0x4200, samples), "restart contains only its own next-round waveform");
         }
         QFile sidecar(dataFile(initial.directory, 1, "wrap") + ".jsonl");
