@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -10,13 +11,24 @@ namespace frontend_filter {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846264338327950288;
+constexpr double kPoleRemainder = 1e-3;
 
-// Direct II transposed biquad recursion, a0 = 1, zero initial state:
+// Direct II transposed biquad recursion, a0 = 1:
 //   y[n] = b0*x[n] + z1
 //   z1   = b1*x[n] - a1*y[n] + z2
 //   z2   = b2*x[n] - a2*y[n]
-void filterSection(const Section& s, float* x, std::size_t n) noexcept {
+void filterSection(const Section& s, float* x, std::size_t n, bool steadyStart) noexcept {
     double z1 = 0.0, z2 = 0.0;
+    if (steadyStart) {
+        const double input = x[0];
+        const double numerator = s.b0 + s.b1 + s.b2;
+        // A high-pass section has exactly zero DC gain, even if its nearly
+        // unit poles make the DC denominator round to zero.
+        const double output = numerator == 0.0
+            ? 0.0 : input * (numerator / (1.0 + s.a1 + s.a2));
+        z1 = output - s.b0 * input;
+        z2 = s.b2 * input - s.a2 * output;
+    }
     for (std::size_t i = 0; i < n; ++i) {
         const double in = static_cast<double>(x[i]);
         const double out = s.b0 * in + z1;
@@ -26,23 +38,37 @@ void filterSection(const Section& s, float* x, std::size_t n) noexcept {
     }
 }
 
-// 端部延拓的唯一实现。oddReflectExtend() 与 filtfilt() 都经由本函数，因此测试
-// 对 oddReflectExtend 的逐点断言即是对生产延拓规则的断言。
-template <class T>
-void oddReflectExtendInto(const float* x, std::size_t n, std::size_t L, T* out) noexcept {
-    for (std::size_t i = 0; i < L; ++i) {
-        // 左端第 k 点（k = 1 … L，自 x[0] 向外）取 2*x[0] - x[k]；缓冲区最左为 k = L。
-        const std::size_t k = L - i;
-        out[i] = static_cast<T>(2.0 * static_cast<double>(x[0]) -
-                                static_cast<double>(x[k]));
+// Estimate decay of the slowest pole once per coefficient design. This
+// measures the startup transient, while the mirrored samples supply the
+// approximation of the unknown signal outside the captured interval.
+std::size_t estimateTransientSamples(const Coefficients& coeff) noexcept {
+    double radius = 0.0;
+    for (const Section& s : coeff.sections) {
+        const auto discriminant = std::sqrt(std::complex<double>(s.a1 * s.a1 - 4.0 * s.a2));
+        radius = std::max({radius, std::abs((-s.a1 + discriminant) * 0.5),
+                          std::abs((-s.a1 - discriminant) * 0.5)});
     }
-    for (std::size_t i = 0; i < n; ++i) out[L + i] = static_cast<T>(x[i]);
-    for (std::size_t j = 1; j <= L; ++j) {
-        // 右端第 j 点（j = 1 … L，自 x[n-1] 向外）取 2*x[n-1] - x[n-1-j]。
-        out[L + n + j - 1] = static_cast<T>(
-            2.0 * static_cast<double>(x[n - 1]) -
-            static_cast<double>(x[n - 1 - j]));
+    const auto minPadding = static_cast<std::size_t>(3 * coeff.order);
+    if (radius == 0.0) return minPadding;
+    // A pole may round to the unit circle with extremely small cutoffs.
+    // extensionLength() will still bound the allocation to one reflection.
+    constexpr auto maxSamples = std::numeric_limits<std::size_t>::max();
+    if (!(radius < 1.0)) return maxSamples;
+    const double decay = std::ceil(std::log(kPoleRemainder) / std::log(radius));
+    if (decay >= static_cast<double>(maxSamples)) return maxSamples;
+    return std::max(minPadding, static_cast<std::size_t>(decay));
+}
+
+void filterBothDirections(const Coefficients& coeff, std::vector<float>& work) noexcept {
+    if (coeff.empty()) return;
+    for (const Section& section : coeff.sections) {
+        filterSection(section, work.data(), work.size(), true);
     }
+    std::reverse(work.begin(), work.end());
+    for (const Section& section : coeff.sections) {
+        filterSection(section, work.data(), work.size(), true);
+    }
+    std::reverse(work.begin(), work.end());
 }
 
 void requireOrder(int order) {
@@ -167,6 +193,7 @@ Coefficients designPath(bool highpass, int order, double cutoffHz) {
         out.sections.push_back(designRealPoleSection(omega, highpass));
         // 一阶节固定放在级联末尾，b2 = a2 = 0（任务 3.3 步骤 5）。
     }
+    out.transientSamples = estimateTransientSamples(out);
     return out;
 }
 
@@ -201,19 +228,19 @@ Validation validate(const Config& config) noexcept {
     return Validation::Ok;
 }
 
-std::size_t extensionLength(std::size_t n, int order) noexcept {
-    // n < 2：该路对本序列直接原样返回，不需要延拓。
-    if (n < 2) return 0;
-    const std::size_t full = static_cast<std::size_t>(
-        std::max(order, kMinOrder) * 3);            // L = 3 × 阶数
-    return std::min(full, n - 1);                   // n ≤ L 时取 L = n − 1
+std::size_t extensionLength(std::size_t n, const Coefficients& coeff) noexcept {
+    return n < 2 ? 0 : std::min(coeff.transientSamples, n - 1);
 }
 
-std::vector<float> oddReflectExtend(const float* x, std::size_t n, std::size_t L) {
+std::vector<float> evenReflectExtend(const float* x, std::size_t n, std::size_t L) {
     if (n == 0) return {};
     if (L > n - 1) throw std::invalid_argument("extension length must be <= n - 1");
     std::vector<float> out(n + 2 * L);
-    oddReflectExtendInto<float>(x, n, L, out.data());
+    std::copy_n(x, n, out.data() + L);
+    for (std::size_t j = 1; j <= L; ++j) {
+        out[L - j] = x[j];
+        out[L + n - 1 + j] = x[n - 1 - j];
+    }
     return out;
 }
 
@@ -227,27 +254,15 @@ Coefficients designHighpass(int order, double cutoffHz) {
 
 void filterForward(const Coefficients& coeff, float* x, std::size_t n) {
     if (n == 0 || !x) return;
-    for (const Section& section : coeff.sections) filterSection(section, x, n);
+    for (const Section& section : coeff.sections) filterSection(section, x, n, false);
 }
 
 void filtfilt(const Coefficients& coeff, float* x, std::size_t n) {
-    if (!x || n == 0) return;
-    // 任务 3.5：n < 2 时该路对本序列直接原样返回（不做系数运算，也不改写）。
-    if (n < 2 || coeff.empty()) return;
-
-    // 步骤 1：端部延拓，两端各 L = 3 × 阶数 点（n ≤ L 时取 L = n − 1）。
-    const std::size_t L = extensionLength(n, coeff.order);
-    std::vector<float> work(n + 2 * L);
-    oddReflectExtendInto<float>(x, n, L, work.data());
-
-    // 步骤 2：正向滤波一次，滤波器初始状态置零。
-    filterForward(coeff, work.data(), work.size());
-    // 步骤 3：时间反转，再经同一 SOS 级联滤波一次，滤波器初始状态置零。
-    std::reverse(work.begin(), work.end());
-    filterForward(coeff, work.data(), work.size());
-    // 步骤 4：时间反转，截去两端各 L 点，长度回到 n，写回目标缓冲。
-    std::reverse(work.begin(), work.end());
-    for (std::size_t i = 0; i < n; ++i) x[i] = work[L + i];
+    if (!x || n < 2 || coeff.empty()) return;
+    const auto L = extensionLength(n, coeff);
+    auto work = evenReflectExtend(x, n, L);
+    filterBothDirections(coeff, work);
+    std::copy_n(work.data() + L, n, x);
 }
 
 Bank::Bank(const Config& config) : config_(config) {
@@ -267,21 +282,19 @@ Bank::Bank(const Config& config) : config_(config) {
 }
 
 bool Bank::apply(float* x, std::size_t n) const {
-    if (!x || n == 0) return false;
-    // n < 2：两路都对本序列直接原样返回，没有一路真正执行滤波。
-    if (n < 2) return false;
-    bool didFilter = false;
-    // 两路都启用时的执行顺序：先高通、后低通；每一路各是一次完整的前向-后向滤波，
-    // 即高通的输出作为低通的输入。
-    if (!hp_.empty()) {
-        filtfilt(hp_, x, n);
-        didFilter = true;
+    if (!x || n < 2 || !active()) return false;
+    if (hp_.empty() || lp_.empty()) {
+        filtfilt(hp_.empty() ? lp_ : hp_, x, n);
+    } else {
+        // Both stages use the same guard samples so the low-pass stage sees
+        // the full high-pass result, including the samples outside the window.
+        const auto L = std::max(extensionLength(n, hp_), extensionLength(n, lp_));
+        auto work = evenReflectExtend(x, n, L);
+        filterBothDirections(hp_, work);
+        filterBothDirections(lp_, work);
+        std::copy_n(work.data() + L, n, x);
     }
-    if (!lp_.empty()) {
-        filtfilt(lp_, x, n);
-        didFilter = true;
-    }
-    return didFilter;
+    return true;
 }
 
 }  // namespace frontend_filter

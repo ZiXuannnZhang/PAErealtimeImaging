@@ -7,8 +7,8 @@
 // both filter paths: they assert the architecture contract of an identity
 // frontend, and filter numerics are covered by the dedicated suite below.
 //
-// Part B (F1..F13) covers the high/low-pass zero-phase filter contract, mapped
-// 1:1 onto the task's required checks 1..13.
+// Part B (F1..F14) covers the high/low-pass zero-phase filter contract,
+// including the full-window response.
 //
 // Determinism: the FRONTEND_PREPROCESSOR_TEST_SEAM worker seam parks the stage
 // worker after it has dequeued exactly one frame.  That frame is therefore
@@ -172,7 +172,7 @@ frontend_filter::Config bothDisabled() {
     return cfg;
 }
 
-// 校准用的零相位配置：极点半径适中，端部延拓 3N 足以压住零初始状态的启动瞬态。
+// 用于隔离滤波、线程与分发契约的零相位配置。
 frontend_filter::Config zeroPhaseConfig() {
     frontend_filter::Config cfg;
     cfg.hpEnable = true;  cfg.hpCutoffMhz = 20.0; cfg.hpOrder = 2;
@@ -180,8 +180,7 @@ frontend_filter::Config zeroPhaseConfig() {
     return cfg;
 }
 
-// 紧支撑对称升余弦包络：中心对称，两端严格为 0，因此奇对称反射延拓即零延拓，
-// 两次前向滤波的零初始状态不会激起边缘瞬态（见 F3 注释）。
+// 紧支撑对称升余弦包络：两端留足零样本，隔离中心信号的相位验证。
 std::vector<float> symmetricBump(int n, double halfWidthFraction) {
     std::vector<float> x(static_cast<std::size_t>(n), 0.0f);
     const double c = (n - 1) / 2.0;
@@ -226,7 +225,7 @@ double maxDiff(const std::vector<float>& a, const std::vector<float>& b) {
 void testIdentityDeepCopy() {
     FrontendPreprocessor stage(0, 8);
     // 本例断言的是架构契约（深拷贝 + 元数据完整 + raw 不被改写）下的恒等 frontend，
-    // 故显式停用两路滤波；滤波数值契约由 F1..F13 覆盖。
+    // 故显式停用两路滤波；滤波数值契约由 F1..F14 覆盖。
     require(stage.setFilterConfig(bothDisabled()), "T1 filter paths disabled");
     DisplayBuffer display;
     stage.setDisplayBuffer(&display);
@@ -890,13 +889,7 @@ void testFilterPathsExecute() {
 // ================================================================ F3
 // 任务 7 检查项 3：零相位——对称输入序列滤波后的输出关于序列中心对称。
 //
-// 输入构造：紧支撑对称升余弦包络，居中于一条两端严格为 0 的长缓冲区。这样做是
-// 因为任务 3.5 明确规定两次滤波的初始状态都置零：零状态使每次前向滤波从缓冲区
-// 一端"冷启动"，因此对一条在延拓端非零的对称序列，filtfilt 结果只在浮点舍入
-// 量级之外还带边缘瞬态不对称。把信号放在两端为零的缓冲区中央后，两次滤波的零
-// 状态都无东西可激起瞬态，输出对称性降到浮点舍入量级——这才是"零相位"的干净
-// 判据。对照组用同输入只做一次正向滤波（最小相位、非零相位），不对称度大几个
-// 量级，说明该断言具有判别力。
+// 两端留零样本来隔离边界条件。对照组只做一次正向滤波，验证此检查能区分相位畸变。
 void testFilterZeroPhase() {
     const int n = 4096;
     const std::vector<float> x = symmetricBump(n, 0.05);
@@ -981,50 +974,75 @@ void testFilterPerALineIndependence() {
 }
 
 // ================================================================ F5
-// 任务 7 检查项 5：端部延拓长度为 3 × 阶数，两端按奇对称反射规则取值；
-// 用可复算的已知序列断言实际采用的延拓与截取规则。
+// 保护区由系数的衰减长度确定，最多各反射一次。只写回原采样。
 void testFilterEdgeExtension() {
-    // 已知序列 x[i] = i + 1，n = 20，阶数 2 -> L = 3 × 2 = 6
-    std::vector<float> x(20);
-    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i + 1);
-    require(frontend_filter::extensionLength(20, 2) == 6u, "F5 L = 3 x order");
-    const std::vector<float> ext = frontend_filter::oddReflectExtend(x.data(), 20, 6);
-    require(ext.size() == 32u, "F5 extended length is n + 2L");
+    const std::vector<float> x{1, 2, 3, 4};
+    const std::vector<float> expected{3, 2, 1, 2, 3, 4, 3, 2};
+    require(frontend_filter::evenReflectExtend(x.data(), x.size(), 2) == expected,
+            "F5 mirrors both ends without duplicating either endpoint");
 
-    // 逐点按规则复算：左端第 k 点（k = 1 … L）= 2*x[0] − x[k]，缓冲区最左为 k = L；
-    // 右端第 j 点（j = 1 … L）= 2*x[n−1] − x[n−1−j]。
-    std::vector<float> expected(32, 0.0f);
-    for (std::size_t k = 1; k <= 6; ++k) expected[6 - k] = 2.0f * x[0] - x[k];
-    for (std::size_t i = 0; i < 20; ++i) expected[6 + i] = x[i];
-    for (std::size_t j = 1; j <= 6; ++j) expected[6 + 20 + j - 1] = 2.0f * x[19] - x[19 - j];
-    require(ext == expected, "F5 extension matches the odd-reflection rule point by point");
+    const frontend_filter::Bank bank(frontend_filter::Config{});
+    using frontend_filter::extensionLength;
+    require(extensionLength(7500, bank.highpass()) > extensionLength(7500, bank.lowpass()),
+            "F5 slow default high-pass uses a longer guard than the low-pass");
+    require(extensionLength(7500, bank.highpass()) > 6, "F5 high-pass guard allows time to settle");
+    require(extensionLength(20, bank.highpass()) == 19, "F5 guard is bounded by available samples");
+    require(extensionLength(1, bank.highpass()) == 0, "F5 single sample uses no guard");
+    require(extensionLength(0, bank.highpass()) == 0, "F5 empty input uses no guard");
 
-    // 手算对照（便于复核）：[-5,-4,-3,-2,-1,0] ++ [1..20] ++ [21,22,23,24,25,26]
-    const std::vector<float> handComputed = {
-        -5, -4, -3, -2, -1, 0,
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 25, 26};
-    require(ext == handComputed, "F5 extension matches the hand-computed sequence");
-
-    // 长度上限规则
-    require(frontend_filter::extensionLength(7, 2) == 6u, "F5 L = 3N when n > 3N");
-    require(frontend_filter::extensionLength(5, 2) == 4u, "F5 n <= L clamps L to n - 1");
-    require(frontend_filter::extensionLength(6, 2) == 5u, "F5 n == 3N clamps L to n - 1");
-    require(frontend_filter::extensionLength(1, 2) == 0u, "F5 n < 2 uses no extension");
-    require(frontend_filter::extensionLength(0, 2) == 0u, "F5 empty sequence uses no extension");
-
-    // 截取规则：filtfilt 输出长度恒为 n
-    const frontend_filter::Bank bank(zeroPhaseConfig());
-    for (int n : {2, 5, 6, 7, 32, 257}) {
-        std::vector<float> seq(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) seq[static_cast<std::size_t>(i)] = static_cast<float>(i + 1);
-        const std::vector<float> before = seq;
-        bank.apply(seq.data(), seq.size());
-        require(seq.size() == static_cast<std::size_t>(n),
-                "F5 filtfilt trims back to the input length");
-        (void)before;
+    for (std::size_t n : {2, 5, 32, 257, 7500}) {
+        std::vector<float> seq(n + 2, 1.0f);
+        seq.front() = 123.0f;
+        seq.back() = -321.0f;
+        require(bank.apply(seq.data() + 1, n), "F5 filters the interior span");
+        require(seq.front() == 123.0f && seq.back() == -321.0f,
+                "F5 filtering writes only the acquired samples");
     }
-    std::cout << "PASS  F5 edge extension: L = 3 x order, odd reflection verified point by point\n";
+    std::cout << "PASS  F5 coefficient-dependent even reflection and bounded writeback\n";
+}
+
+// ================================================================ F14
+// Verify the actual DC and band-pass response across every output sample.
+void testFilterFullWindowResponse() {
+    constexpr double pi = 3.14159265358979323846;
+    constexpr std::size_t intervals = 7500;
+    frontend_filter::Config config;
+    const frontend_filter::Bank bandpass(config);
+    std::vector<float> data(intervals + 1, 1.0f);
+    require(bandpass.apply(data.data(), data.size()) && maxAbs(data) < 1e-6,
+            "F14 high-pass rejects DC at both ends and in the middle");
+
+    auto lowpassConfig = config;
+    lowpassConfig.hpEnable = false;
+    lowpassConfig.lpCutoffMhz = 2;
+    const frontend_filter::Bank lowpass(lowpassConfig);
+    const std::vector<float> constant(data.size(), 1.0f);
+    data = constant;
+    require(lowpass.apply(data.data(), data.size()) && maxDiff(data, constant) < 1e-6,
+            "F14 low-pass preserves the DC level at both ends and in the middle");
+
+    // Cosines with extrema at both endpoints have an exact even continuation.
+    // Their two-pass squared Butterworth gains are known independently of SOS.
+    const auto warped = [](double mhz) {
+        return std::tan(pi * mhz * 1e6 / frontend_filter::kSampleRateHz);
+    };
+    for (int mode : {6, 24, 36, 300, 3600, 5400}) {
+        const double freqMhz = 0.5e-6 * mode * frontend_filter::kSampleRateHz / intervals;
+        const double f = warped(freqMhz);
+        const double hp = 1.0 / (1.0 + std::pow(warped(config.hpCutoffMhz) / f, 2 * config.hpOrder));
+        const double lp = 1.0 / (1.0 + std::pow(f / warped(config.lpCutoffMhz), 2 * config.lpOrder));
+        std::vector<float> expected(data.size());
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            const double x = std::cos(pi * mode * i / intervals);
+            data[i] = static_cast<float>(x);
+            expected[i] = static_cast<float>(hp * lp * x);
+        }
+        require(bandpass.apply(data.data(), data.size()), "F14 band-pass applied");
+        const std::string message = "F14 entire window agrees with zero-phase band-pass at " +
+                                    std::to_string(freqMhz) + " MHz";
+        require(maxDiff(data, expected) < 2e-3, message.c_str());
+    }
+    std::cout << "PASS  F14 full-window DC rejection, low-pass unity and band-pass response\n";
 }
 
 // ================================================================ F6
@@ -1445,12 +1463,13 @@ int main() {
         testFilterConcurrentConfigUpdate();
         testFilterConfigValidation();
         testFilterExceptionContainment();
+        testFilterFullWindowResponse();
     } catch (const std::exception& error) {
         std::cout << "FAIL  " << error.what() << "\n";
         return 1;
     }
     if (g_failures) return 1;
     std::cout << "PASS  frontend_preprocessor_test: 12/12 architecture contracts + "
-                 "13/13 filter contracts\n";
+                 "14/14 filter contracts\n";
     return 0;
 }

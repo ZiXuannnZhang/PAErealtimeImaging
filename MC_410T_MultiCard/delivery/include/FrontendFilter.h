@@ -24,7 +24,7 @@
 //
 // 逐 A-line 独立：一次 apply() 的输入是一条通道在一个 TriggerGroup 内的完整
 // 采样序列。Bank 设计完成后即不可变，不在 A-line 之间、触发之间、卡之间保留
-// 或传递任何滤波状态、历史样本或拼接样本；每条 A-line 的滤波器初始状态恒为零。
+// 或传递滤波状态和样本。正反两次滤波分别以本次输入首点的稳态作为初值。
 // ============================================================
 
 namespace frontend_filter {
@@ -77,24 +77,18 @@ struct Section {
 struct Coefficients {
     std::vector<Section> sections;
     int order = 0;
+    std::size_t transientSamples = 0;
     bool empty() const noexcept { return sections.empty(); }
 };
 
-// ── 端部延拓规则（任务 3.5 步骤 1）────────────────────────────────
-//  奇对称反射，两端各延拓 L 点：
-//    左端第 k 点（k = 1 … L，自 x[0] 向外计数）取 2·x[0] − x[k]；
-//    右端第 j 点（j = 1 … L，自 x[n−1] 向外计数）取 2·x[n−1] − x[n−1−j]。
-//  存放顺序：缓冲区最左为 k = L，紧邻 x[0] 的为 k = 1。
+// 两端按偶对称反射延拓，各 L 点，端点不重复。
+// 长度由最慢极点的衰减估算，最多各反射 n − 1 点。
 //
-//  下列两个函数即 filtfilt 实际采用的延拓/截取规则，导出以便逐点断言
-//  （任务 7 检查项 5「用可复算的已知序列断言实际采用的延拓与截取规则」）。
-// ────────────────────────────────────────────────────────────────
-
-//  实际采用的单侧延拓点数：n < 2 时为 0；否则 min(3 × 阶数, n − 1)。
-std::size_t extensionLength(std::size_t n, int order) noexcept;
+//  实际采用的单侧延拓点数：n < 2 时为 0；否则 min(transientSamples, n − 1)。
+std::size_t extensionLength(std::size_t n, const Coefficients& coeff) noexcept;
 
 //  按上述规则生成长度 n + 2L 的延拓序列。
-std::vector<float> oddReflectExtend(const float* x, std::size_t n, std::size_t L);
+std::vector<float> evenReflectExtend(const float* x, std::size_t n, std::size_t L);
 
 // ── 滤波器设计（任务 3.3）────────────────────────────────────────
 //  采样率 fs = kSampleRateHz。给定截止频率 fc 计算预畸变模拟截止
@@ -113,12 +107,8 @@ Coefficients designHighpass(int order, double cutoffHz);
 //  单向滤波：SOS 级联、每节直接 II 型转置、节内初始状态为零。
 void filterForward(const Coefficients& coeff, float* x, std::size_t n);
 
-//  零相位 filtfilt（任务 3.5）：
-//    1. 端部延拓 L = 3 × 阶数（见上）；
-//    2. 正向滤波一次，初始状态置零；
-//    3. 时间反转后再滤波一次，初始状态置零；
-//    4. 时间反转并截去两端各 L 点，长度回到 n，写回目标缓冲。
-//  n < 2 时对本序列直接原样返回。
+//  单路零相位滤波：延拓后执行两次方向相反的 SOS 滤波，每次从稳态开始。
+//  写回原记录的 n 个采样。n < 2 时直接原样返回。
 void filtfilt(const Coefficients& coeff, float* x, std::size_t n);
 
 // ── 两路系数缓存（任务 3.6）──────────────────────────────────────
@@ -137,8 +127,8 @@ public:
     //  是否至少有一路启用（未启用的路不做系数设计，也不做运算）。
     bool active() const noexcept { return !hp_.empty() || !lp_.empty(); }
 
-    //  对一条 A-line 原地执行「先高通、后低通」。每一路各是一次完整的前向-后向
-    //  滤波，高通的输出作为低通的输入；任一路未启用则整路跳过。
+    //  对一条 A-line 原地执行「先高通、后低通」。两路在同一延拓缓冲区内
+    //  各执行一次完整的前向-后向滤波，最后写回原记录的全部采样。
     //  返回是否至少有一路真正执行了滤波（n < 2 时两路都原样返回，返回 false）。
     bool apply(float* x, std::size_t n) const;
 
