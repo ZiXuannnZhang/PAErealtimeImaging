@@ -24,6 +24,40 @@ add_custom_command(TARGET mainwindow_start_integration_test POST_BUILD
         "${RING_RECON_CUDA_BIN}/cublasLt64_12.dll"
         "${RING_RECON_CUDA_BIN}/cufft64_11.dll"
         "$<TARGET_FILE_DIR:mainwindow_start_integration_test>")
+
+set(_startup_environment "QT_QPA_PLATFORM=offscreen")
+if(WIN32)
+    # Stage the configured Qt kit for direct and CTest launches.
+    if(NOT TARGET Qt6::QOffscreenIntegrationPlugin OR NOT TARGET Qt6::QWindowsIntegrationPlugin)
+        message(FATAL_ERROR "MainWindow integration tests need the Qt offscreen and Windows platform plugins")
+    endif()
+    set(_startup_mingw_runtime)
+    if(MINGW)
+        get_filename_component(_startup_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set(_startup_mingw_runtime
+            "${_startup_compiler_bin}/libgcc_s_seh-1.dll"
+            "${_startup_compiler_bin}/libstdc++-6.dll"
+            "${_startup_compiler_bin}/libwinpthread-1.dll")
+    endif()
+    set(_startup_qt_conf "${CMAKE_CURRENT_BINARY_DIR}/mainwindow-start-qt.conf")
+    file(GENERATE OUTPUT "${_startup_qt_conf}" CONTENT "[Paths]\nPlugins=.\n")
+    add_custom_command(TARGET mainwindow_start_integration_test POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_RUNTIME_DLLS:mainwindow_start_integration_test>" ${_startup_mingw_runtime}
+            "$<TARGET_FILE_DIR:mainwindow_start_integration_test>"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mainwindow_start_integration_test>/platforms"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:Qt6::QOffscreenIntegrationPlugin>" "$<TARGET_FILE:Qt6::QWindowsIntegrationPlugin>"
+            "$<TARGET_FILE_DIR:mainwindow_start_integration_test>/platforms"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_startup_qt_conf}"
+            "$<TARGET_FILE_DIR:mainwindow_start_integration_test>/qt.conf"
+        COMMENT "Deploying Qt and the offscreen platform for MainWindow tests"
+        COMMAND_EXPAND_LISTS VERBATIM)
+    list(APPEND _startup_environment
+        "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:mainwindow_start_integration_test>"
+        "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:mainwindow_start_integration_test>/platforms")
+endif()
+
 enable_testing()
 add_test(NAME mainwindow_start_integration_test COMMAND mainwindow_start_integration_test)
 add_test(NAME mainwindow_listener_restart_png_test COMMAND mainwindow_start_integration_test --listener-restart-png)
@@ -32,4 +66,4 @@ add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integrat
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
 set_tests_properties(mainwindow_start_integration_test mainwindow_listener_restart_png_test
     mainwindow_operator_log_test mainwindow_preview_pressure_test mainwindow_png_shutdown_test PROPERTIES
-    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
