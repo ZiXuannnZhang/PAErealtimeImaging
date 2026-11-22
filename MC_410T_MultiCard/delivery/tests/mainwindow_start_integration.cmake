@@ -24,6 +24,26 @@ add_custom_command(TARGET mainwindow_start_integration_test POST_BUILD
         "${RING_RECON_CUDA_BIN}/cublasLt64_12.dll"
         "${RING_RECON_CUDA_BIN}/cufft64_11.dll"
         "$<TARGET_FILE_DIR:mainwindow_start_integration_test>")
+
+set(_startup_environment "QT_QPA_PLATFORM=offscreen")
+if(WIN32)
+    # CTest and direct runs may start outside the configured Qt environment.
+    # Deploy the Qt DLLs and the offscreen plugin beside the isolated executable.
+    set(_startup_deploy_tool "${_qt_bin_dir}/windeployqt.exe")
+    set(_startup_qtpaths "${_qt_bin_dir}/qtpaths.exe")
+    if(NOT EXISTS "${_startup_deploy_tool}" OR NOT EXISTS "${_startup_qtpaths}")
+        message(FATAL_ERROR "MainWindow integration tests need Qt deployment tools in ${_qt_bin_dir}")
+    endif()
+    add_custom_command(TARGET mainwindow_start_integration_test POST_BUILD
+        COMMAND "${_startup_deploy_tool}" --qtpaths "${_startup_qtpaths}"
+            --no-translations --include-plugins qoffscreen "$<TARGET_FILE:mainwindow_start_integration_test>"
+        COMMENT "Deploying Qt and the offscreen platform for MainWindow tests"
+        VERBATIM)
+    list(APPEND _startup_environment
+        "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:mainwindow_start_integration_test>"
+        "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:mainwindow_start_integration_test>/platforms")
+endif()
+
 enable_testing()
 add_test(NAME mainwindow_start_integration_test COMMAND mainwindow_start_integration_test)
 add_test(NAME mainwindow_listener_restart_png_test COMMAND mainwindow_start_integration_test --listener-restart-png)
@@ -32,4 +52,4 @@ add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integrat
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
 set_tests_properties(mainwindow_start_integration_test mainwindow_listener_restart_png_test
     mainwindow_operator_log_test mainwindow_preview_pressure_test mainwindow_png_shutdown_test PROPERTIES
-    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
