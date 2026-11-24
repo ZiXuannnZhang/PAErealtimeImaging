@@ -293,9 +293,16 @@ public:
         enum class Mode { Normal, QueuedButNotDispatched, DirectDelete };
         for (const auto mode : {Mode::Normal, Mode::QueuedButNotDispatched, Mode::DirectDelete}) {
             struct Gate {
-                std::promise<void> entered, purged, resume;
+                std::promise<void> entered, purged, resume, exited;
+                std::future<void> exitStatus = exited.get_future();
             } gates[2];
-            std::atomic<int> exited{0};
+            const auto countExited = [&gates] {
+                int count = 0;
+                for (const auto& gate : gates) {
+                    if (gate.exitStatus.wait_for(0s) == std::future_status::ready) ++count;
+                }
+                return count;
+            };
             int exitsAtSinkRelease = -1;
             int exitsAtPublisherRelease = -1;
             int stopped = 0;
@@ -318,15 +325,14 @@ public:
                 settings, std::move(processors), std::move(savers), nullptr);
             c->m_publisher = std::make_unique<FramePublisher>(c);
             QObject::connect(c->m_publisher.get(), &QObject::destroyed, [&] {
-                exitsAtPublisherRelease = exited.load();
+                exitsAtPublisherRelease = countExited();
             });
             c->m_running = true;
 
             // Observe the controller-owned Ring dependency independently of the
-            // copies inside each stage. The exit counter is set at thread exit,
-            // not merely when the in-flight callback returns.
+            // copies inside each stage. Exit futures become ready at thread exit.
             auto ringOwner = std::shared_ptr<int>(new int, [&](int* p) {
-                exitsAtSinkRelease = exited.load();
+                exitsAtSinkRelease = countExited();
                 delete p;
             });
             c->setRingFeedSink([owner = std::move(ringOwner)](const TriggerGroupConstPtr&) {
@@ -334,7 +340,7 @@ public:
             });
             QObject::connect(c, &NetworkController::stopped, [&] {
                 ++stopped;
-                stoppedAfterCleanup = exited.load() == 2 && !c->displayBuffer(0)
+                stoppedAfterCleanup = countExited() == 2 && !c->displayBuffer(0)
                     && !c->displayBuffer(1) && !c->frontendSnapshot(0);
             });
 
@@ -344,13 +350,9 @@ public:
                 c->m_displayBuffers.push_back(std::make_unique<DisplayBuffer>());
                 auto stage = std::make_unique<FrontendPreprocessor>(i);
                 stage->setDisplayBuffer(c->displayBuffer(i));
-                stage->setRingSink([&gate, &exited, resume = gate.resume.get_future().share()]
+                stage->setRingSink([&gate, resume = gate.resume.get_future().share()]
                                    (const TriggerGroupConstPtr&) {
-                    struct ExitWitness {
-                        std::atomic<int>& counter;
-                        ~ExitWitness() { ++counter; }
-                    };
-                    thread_local ExitWitness exitWitness{exited};
+                    gate.exited.set_value_at_thread_exit();
                     gate.entered.set_value();
                     resume.wait();
                     return ImagingSubmitResult::Accepted;
