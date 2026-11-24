@@ -179,7 +179,8 @@ private:
     // immutable coefficient set frozen for this frame when it was dequeued, so
     // an in-flight frame always completes on the coefficients it started with.
     void processFrontendSignal(TriggerGroup& frontend,
-                               const frontend_filter::Bank& bank);
+                               const frontend_filter::Bank& bank,
+                               frontend_filter::Scratch& scratch);
     // Full-resolution display preparation: every acquired sample is kept.
     // No display downsampling is reintroduced.
     static void prepareDisplayData(TriggerGroup& frontend);

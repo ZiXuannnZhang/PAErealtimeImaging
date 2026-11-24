@@ -8,7 +8,7 @@
 // frontend, and filter numerics are covered by the dedicated suite below.
 //
 // Part B (F1..F14) covers the high/low-pass zero-phase filter contract,
-// including the full-window response.
+// including the interior response and finite-window edge cases.
 //
 // Determinism: the FRONTEND_PREPROCESSOR_TEST_SEAM worker seam parks the stage
 // worker after it has dequeued exactly one frame.  That frame is therefore
@@ -22,10 +22,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -974,7 +976,7 @@ void testFilterPerALineIndependence() {
 }
 
 // ================================================================ F5
-// 保护区由系数的衰减长度确定，最多各反射一次。只写回原采样。
+// 两路保护区按各自极点衰减估算，低通最多各反射一次。只写回原采样。
 void testFilterEdgeExtension() {
     const std::vector<float> x{1, 2, 3, 4};
     const std::vector<float> expected{3, 2, 1, 2, 3, 4, 3, 2};
@@ -986,7 +988,10 @@ void testFilterEdgeExtension() {
     require(extensionLength(7500, bank.highpass()) > extensionLength(7500, bank.lowpass()),
             "F5 slow default high-pass uses a longer guard than the low-pass");
     require(extensionLength(7500, bank.highpass()) > 6, "F5 high-pass guard allows time to settle");
-    require(extensionLength(20, bank.highpass()) == 19, "F5 guard is bounded by available samples");
+    require(extensionLength(20, bank.highpass()) == bank.highpass().transientSamples,
+            "F5 high-pass ramp padding is independent of short record length");
+    require(extensionLength(4, bank.lowpass()) == 3,
+            "F5 low-pass reflection is bounded by available samples");
     require(extensionLength(1, bank.highpass()) == 0, "F5 single sample uses no guard");
     require(extensionLength(0, bank.highpass()) == 0, "F5 empty input uses no guard");
 
@@ -998,51 +1003,304 @@ void testFilterEdgeExtension() {
         require(seq.front() == 123.0f && seq.back() == -321.0f,
                 "F5 filtering writes only the acquired samples");
     }
-    std::cout << "PASS  F5 coefficient-dependent even reflection and bounded writeback\n";
+    std::cout << "PASS  F5 independent guard lengths, even reflection and bounded writeback\n";
 }
 
-// ================================================================ F14
-// Verify the actual DC and band-pass response across every output sample.
-void testFilterFullWindowResponse() {
-    constexpr double pi = 3.14159265358979323846;
-    constexpr std::size_t intervals = 7500;
-    frontend_filter::Config config;
+// ================================================================ F14-A
+constexpr double kResponsePi = 3.14159265358979323846;
+constexpr int kResponseSamples = 7500;
+
+double tonePhase(double mhz, int sample) {
+    return 2.0 * kResponsePi * mhz * 1e6 / frontend_filter::kSampleRateHz * sample;
+}
+
+void testFilterInteriorResponse() {
+    const frontend_filter::Config config;
     const frontend_filter::Bank bandpass(config);
-    std::vector<float> data(intervals + 1, 1.0f);
-    require(bandpass.apply(data.data(), data.size()) && maxAbs(data) < 1e-6,
-            "F14 high-pass rejects DC at both ends and in the middle");
-
-    auto lowpassConfig = config;
-    lowpassConfig.hpEnable = false;
-    lowpassConfig.lpCutoffMhz = 2;
-    const frontend_filter::Bank lowpass(lowpassConfig);
-    const std::vector<float> constant(data.size(), 1.0f);
-    data = constant;
-    require(lowpass.apply(data.data(), data.size()) && maxDiff(data, constant) < 1e-6,
-            "F14 low-pass preserves the DC level at both ends and in the middle");
-
-    // Cosines with extrema at both endpoints have an exact even continuation.
-    // Their two-pass squared Butterworth gains are known independently of SOS.
+    const std::size_t guard = bandpass.highpass().transientSamples;
+    std::vector<float> data(kResponseSamples);
+    frontend_filter::Scratch scratch;
     const auto warped = [](double mhz) {
-        return std::tan(pi * mhz * 1e6 / frontend_filter::kSampleRateHz);
+        return std::tan(tonePhase(mhz, 1) / 2.0);
     };
-    for (int mode : {6, 24, 36, 300, 3600, 5400}) {
-        const double freqMhz = 0.5e-6 * mode * frontend_filter::kSampleRateHz / intervals;
+    for (double freqMhz : {0.1, 0.4, 0.6, 5.0, 60.0, 90.0}) {
         const double f = warped(freqMhz);
         const double hp = 1.0 / (1.0 + std::pow(warped(config.hpCutoffMhz) / f, 2 * config.hpOrder));
         const double lp = 1.0 / (1.0 + std::pow(f / warped(config.lpCutoffMhz), 2 * config.lpOrder));
         std::vector<float> expected(data.size());
         for (std::size_t i = 0; i < data.size(); ++i) {
-            const double x = std::cos(pi * mode * i / intervals);
+            const double x = std::cos(tonePhase(freqMhz, static_cast<int>(i)));
             data[i] = static_cast<float>(x);
             expected[i] = static_cast<float>(hp * lp * x);
         }
-        require(bandpass.apply(data.data(), data.size()), "F14 band-pass applied");
-        const std::string message = "F14 entire window agrees with zero-phase band-pass at " +
-                                    std::to_string(freqMhz) + " MHz";
-        require(maxDiff(data, expected) < 2e-3, message.c_str());
+        require(bandpass.apply(data.data(), data.size(), scratch), "F14-A band-pass applied");
+        double error = 0.0;
+        for (std::size_t i = guard; i < data.size() - guard; ++i) {
+            require(std::isfinite(data[i]), "F14-A interior tone is finite");
+            error = std::max(error, std::abs(static_cast<double>(data[i]) - expected[i]));
+        }
+        std::cout << "F14-A " << freqMhz << " MHz interior max error " << error << '\n';
+        require(error < 2e-3, "F14-A interior agrees with squared Butterworth response");
     }
-    std::cout << "PASS  F14 full-window DC rejection, low-pass unity and band-pass response\n";
+}
+
+// ================================================================ F14-B
+void testFilterPolynomialResponse() {
+    const std::vector<float> dc(kResponseSamples, 1.25f);
+    std::vector<float> ramp(kResponseSamples);
+    for (int i = 0; i < kResponseSamples; ++i)
+        ramp[i] = static_cast<float>(10.0 * i / (kResponseSamples - 1));
+
+    frontend_filter::Scratch scratch;
+    for (int order = 1; order <= 8; ++order) {
+        frontend_filter::Config config;
+        config.hpOrder = order;
+        config.lpOrder = order;
+        const frontend_filter::Bank bandpass(config);
+        auto data = dc;
+        require(bandpass.apply(data.data(), data.size(), scratch) && maxAbs(data) < 1e-6,
+                "F14-B every high-pass order rejects DC across the full record");
+        data = ramp;
+        require(bandpass.apply(data.data(), data.size(), scratch) && maxAbs(data) < 1e-5,
+                "F14-B every high-pass order rejects a ramp across the full record");
+
+        config.hpEnable = false;
+        config.lpCutoffMhz = 2.0;
+        const frontend_filter::Bank lowpass(config);
+        data = dc;
+        require(lowpass.apply(data.data(), data.size(), scratch) && maxDiff(data, dc) < 1e-6,
+                "F14-B every low-pass order preserves DC across the full record");
+    }
+    frontend_filter::Config nearUnitPole;
+    nearUnitPole.hpOrder = 1;
+    nearUnitPole.hpCutoffMhz = 1e-14;
+    nearUnitPole.lpEnable = false;
+    const frontend_filter::Bank lowCutoff(nearUnitPole);
+    lowCutoff.apply(ramp.data(), ramp.size(), scratch);
+    require(maxAbs(ramp) < 1e-5, "F14-B first-order ramp cancellation remains stable near a unit pole");
+    std::cout << "PASS  F14-B full-window DC and ramp rejection, low-pass DC unity, orders 1..8\n";
+}
+
+// ================================================================ F14-C
+struct BoundaryError {
+    double head;
+    double tail;
+    double interior;
+};
+
+// The signal generator supplies the actual samples beyond both record ends.
+// A zero-state SOS reference starts far enough out for its transients to decay.
+void filterReference(const frontend_filter::Coefficients& coeff, std::vector<double>& samples) {
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& section : coeff.sections) {
+            double z1 = 0.0;
+            double z2 = 0.0;
+            for (double& sample : samples) {
+                const double output = section.b0 * sample + z1;
+                z1 = section.b1 * sample - section.a1 * output + z2;
+                z2 = section.b2 * sample - section.a2 * output;
+                sample = output;
+            }
+        }
+        std::reverse(samples.begin(), samples.end());
+    }
+}
+
+template <typename Signal>
+void checkBoundaryResponse(const frontend_filter::Bank& bank, const char* name, Signal signal,
+                           BoundaryError limit) {
+    constexpr int context = 8192;
+    constexpr int edgeWidth = 256;
+    std::vector<double> reference(kResponseSamples + 2 * context);
+    for (int i = -context; i < kResponseSamples + context; ++i)
+        reference[i + context] = static_cast<float>(signal(i));
+
+    std::vector<float> data(reference.begin() + context, reference.begin() + context + kResponseSamples);
+    filterReference(bank.highpass(), reference);
+    filterReference(bank.lowpass(), reference);
+    require(bank.apply(data.data(), data.size()), "F14-C synthetic waveform was filtered");
+
+    const int guard = static_cast<int>(std::max(bank.highpass().transientSamples, bank.lowpass().transientSamples));
+    BoundaryError error{};
+    for (int i = 0; i < kResponseSamples; ++i) {
+        require(std::isfinite(data[i]), "F14-C synthetic filter output is finite");
+        const double diff = std::abs(data[i] - reference[i + context]);
+        if (i < edgeWidth) error.head = std::max(error.head, diff);
+        if (i >= kResponseSamples - edgeWidth) error.tail = std::max(error.tail, diff);
+        if (i >= guard && i < kResponseSamples - guard) error.interior = std::max(error.interior, diff);
+    }
+    std::cout << "F14-C " << name << " max error " << error.head << " / "
+              << error.tail << " / " << error.interior << '\n';
+    const std::string message = std::string("F14-C known continuation: ") + name;
+    require(error.head < limit.head && error.tail < limit.tail && error.interior < limit.interior,
+            message.c_str());
+}
+
+double raisedCosine(double fraction) {
+    return 0.5 - 0.5 * std::cos(kResponsePi * std::clamp(fraction, 0.0, 1.0));
+}
+
+double pulse(int i, int start, int width) {
+    return i <= start || i >= start + width ? 0.0
+        : 0.5 - 0.5 * std::cos(2.0 * kResponsePi * (i - start) / width);
+}
+
+double asymmetricPulse(int i, int start, int width) {
+    return 30.0 * pulse(i, start, width * 2 / 5)
+           - 12.0 * pulse(i, start + width / 2, width / 2);
+}
+
+double tailTone(int i) {
+    return raisedCosine((i - 4900) / 700.0) * std::cos(tonePhase(5.0, i - (kResponseSamples - 1)));
+}
+
+void testFilterBoundaryResponse() {
+    const frontend_filter::Bank bandpass(frontend_filter::Config{});
+    const auto check = [&bandpass](const char* name, auto signal, double head, double tail) {
+        checkBoundaryResponse(bandpass, name, signal, {head, tail, 2e-3});
+    };
+    check("G1 constant", [](int) { return 1.0; }, 1e-6, 1e-6);
+    check("G2 ramp", [](int i) { return 10.0 * i / (kResponseSamples - 1); }, 1e-5, 1e-5);
+    check("G3 80 kHz drift", [](int i) { return std::sin(tonePhase(0.08, i)); }, 0.24, 0.12);
+    check("G4 cutoff cosine", [](int i) { return std::cos(tonePhase(0.4, i)); }, 0.28, 0.28);
+    check("G5 near-cutoff cosine", [](int i) { return std::cos(tonePhase(0.6, i)); }, 0.08, 0.08);
+    check("G6 5 MHz cosine", [](int i) { return std::cos(tonePhase(5.0, i)); }, 0.015, 0.015);
+    check("G7 5 MHz sine", [](int i) { return std::sin(tonePhase(5.0, i)); }, 0.065, 0.065);
+
+    const auto earlyPulse = [](int i) { return pulse(i, 24, 96) - pulse(i, 95, 96); };
+    check("G8 quiet lead, early pulse, tail peak", [&](int i) {
+        return 0.5 + earlyPulse(i) + tailTone(i);
+    }, 0.002, 0.012);
+    check("G9 strong early pulse at 80", [](int i) {
+        return 5.0 + asymmetricPulse(i, 80, 320) + tailTone(i);
+    }, 0.06, 0.012);
+    check("G10 strong early pulse at 10", [](int i) {
+        return 5.0 + asymmetricPulse(i, 10, 190) + tailTone(i);
+    }, 0.16, 0.012);
+    check("G11 late echo", [](int i) {
+        return 2.0 + 10.0 * pulse(i, kResponseSamples - 150, 96);
+    }, 0.001, 0.02);
+    std::mt19937 rng(20261124);
+    std::normal_distribution<double> noise(0.0, 0.2);
+    check("G12 noise with early pulse and tail peak", [&](int i) {
+        const double headNoise = noise(rng) * (1.0 - raisedCosine((i - 800) / 200.0));
+        return headNoise + 0.5 + earlyPulse(i) + tailTone(i);
+    }, 0.08, 0.012);
+    check("G13 ramp with strong pulse and tail peak", [](int i) {
+        return 10.0 * i / (kResponseSamples - 1) + asymmetricPulse(i, 80, 320) + tailTone(i);
+    }, 0.07, 0.012);
+
+    check("A1 quadratic baseline", [](int i) {
+        const double position = static_cast<double>(i) / kResponseSamples;
+        return 2.0 * position * position;
+    }, 0.003, 0.003);
+    check("A2 mid-record DC step", [](int i) { return i < kResponseSamples / 2 ? 0.0 : 5.0; },
+          1e-4, 1e-4);
+    check("A3 wide passband burst", [](int i) {
+        const double envelope = raisedCosine((i - 24) / 25.0)
+                                * raisedCosine((24 + 0.45 * kResponseSamples - i) / 25.0);
+        return 1.0 + 10.0 * envelope * std::sin(tonePhase(5.0, i - 24));
+    }, 0.26, 1e-4);
+    check("A5 first-sample impulse", [](int i) { return i == 0 ? 10.0 : 0.0; },
+          0.002, 1e-5);
+
+    frontend_filter::Config lpOnly;
+    lpOnly.hpEnable = false;
+    const frontend_filter::Bank lowpass(lpOnly);
+    checkBoundaryResponse(lowpass, "LP-only 5 MHz cosine", [](int i) {
+        return std::cos(tonePhase(5.0, i));
+    }, {0.001, 0.01, 1e-4});
+    checkBoundaryResponse(lowpass, "LP-only 20 MHz cosine", [](int i) {
+        return std::cos(tonePhase(20.0, i));
+    }, {0.001, 0.11, 1e-4});
+    checkBoundaryResponse(lowpass, "LP-only constant", [](int) { return 1.0; },
+                          {1e-6, 1e-6, 1e-6});
+}
+
+// ================================================================ F14-D
+void testFilterBoundaryRobustness() {
+    using namespace frontend_filter;
+    Scratch scratch;
+    std::vector<float> line(625);
+    for (std::size_t i = 0; i < line.size(); ++i)
+        line[i] = 3.0f + 0.125f * static_cast<float>(i);
+    const auto reversed = fitBoundaryLine(line.data(), line.size(), true, scratch);
+    for (std::size_t i = 0; i < kMaxFitSubsamples; ++i) {
+        require(scratch.fitTimes[i] + scratch.fitTimes[kMaxFitSubsamples - 1 - i] == line.size() - 1,
+                "F14-D fitting samples are symmetric");
+    }
+    require(std::abs(reversed.level - line.back()) < 1e-10 && std::abs(reversed.slope + 0.125) < 1e-10,
+            "F14-D right fit uses the endpoint and inward slope");
+    std::fill_n(line.begin(), 60, -500.0f);
+    line[250] = std::numeric_limits<float>::infinity();
+    line[400] = std::numeric_limits<float>::quiet_NaN();
+    const auto fitted = fitBoundaryLine(line.data(), line.size(), false, scratch);
+    require(std::abs(fitted.level - 3.0) < 1e-10 && std::abs(fitted.slope - 0.125) < 1e-10,
+            "F14-D robust fit recovers the ramp with outliers and non-finite values");
+
+    const float missing[] = {line[250], line[400], 7.0f};
+    const auto one = fitBoundaryLine(missing, 3, false, scratch);
+    const auto none = fitBoundaryLine(missing, 2, false, scratch);
+    require(one.level == 7.0 && one.slope == 0.0 && none.level == 0.0 && none.slope == 0.0,
+            "F14-D sparse fits fall back to the single valid sample or zero");
+
+    Config config;
+    config.hpCutoffMhz = 0.001;
+    config.lpCutoffMhz = 124.999;
+    config.hpOrder = config.lpOrder = 8;
+    const Bank extreme(config);
+    require(extreme.highpass().transientSamples == kMaxGuardSamples &&
+                extreme.lowpass().transientSamples <= kMaxGuardSamples,
+            "F14-D extreme cutoffs have bounded guards");
+    for (int n : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 256, 500, kResponseSamples}) {
+        std::vector<float> data(n);
+        for (int i = 0; i < n; ++i) data[i] = static_cast<float>(std::cos(tonePhase(5.0, i)));
+        require(extreme.apply(data.data(), data.size(), scratch) == (n >= 2),
+                "F14-D extreme-cutoff short records are protected");
+        require(data.size() == static_cast<std::size_t>(n) &&
+                    std::all_of(data.begin(), data.end(), [](float x) { return std::isfinite(x); }),
+                "F14-D extreme-cutoff output retains length and remains finite");
+    }
+
+    const std::vector<float> clean(kResponseSamples, 3.0f);
+    for (int paths = 1; paths <= 3; ++paths) {
+        Config available;
+        available.hpEnable = (paths & 1) != 0;
+        available.lpEnable = (paths & 2) != 0;
+        const Bank bank(available);
+        auto corrupted = clean;
+        corrupted.front() = missing[0];
+        corrupted[512] = missing[1];
+        corrupted[513] = -missing[0];
+        corrupted.back() = missing[1];
+        auto expected = clean;
+        bank.apply(expected.data(), expected.size());
+        bank.apply(corrupted.data(), corrupted.size(), scratch);
+        require(expected == corrupted, "F14-D non-finite input stays isolated from SOS and consumers");
+    }
+
+    const Bank bank(Config{});
+    auto allMissing = std::vector<float>(32, missing[1]);
+    bank.apply(allMissing.data(), allMissing.size(), scratch);
+    require(allMissing == std::vector<float>(32, 0.0f), "F14-D all-missing record yields finite zeros");
+
+    for (auto* buffer : {&scratch.work, &scratch.fitValues, &scratch.fitTimes,
+                         &scratch.fitScratch, &scratch.fitWeights})
+        std::fill(buffer->begin(), buffer->end(), std::numeric_limits<double>::quiet_NaN());
+    std::vector<float> reused(kResponseSamples);
+    for (int i = 0; i < kResponseSamples; ++i)
+        reused[i] = static_cast<float>(i * 0.001 + std::cos(tonePhase(5.0, i)) + asymmetricPulse(i, 10, 190));
+    auto fresh = reused;
+    std::vector<float> flipped(reused.rbegin(), reused.rend());
+    bank.apply(fresh.data(), fresh.size());
+    bank.apply(reused.data(), reused.size(), scratch);
+    require(std::memcmp(fresh.data(), reused.data(), fresh.size() * sizeof(float)) == 0,
+            "F14-D dirty scratch and a fresh scratch produce bit-identical output");
+
+    bank.apply(flipped.data(), flipped.size(), scratch);
+    std::reverse(flipped.begin(), flipped.end());
+    require(maxDiff(reused, flipped) < 1e-5, "F14-D asymmetric waveform preserves reversal symmetry");
+    std::cout << "PASS  F14-D symmetric fit, finite short/extreme records, non-finite and scratch isolation\n";
 }
 
 // ================================================================ F6
@@ -1463,7 +1721,10 @@ int main() {
         testFilterConcurrentConfigUpdate();
         testFilterConfigValidation();
         testFilterExceptionContainment();
-        testFilterFullWindowResponse();
+        testFilterInteriorResponse();
+        testFilterPolynomialResponse();
+        testFilterBoundaryResponse();
+        testFilterBoundaryRobustness();
     } catch (const std::exception& error) {
         std::cout << "FAIL  " << error.what() << "\n";
         return 1;

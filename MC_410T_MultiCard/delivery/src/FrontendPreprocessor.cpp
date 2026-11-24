@@ -252,15 +252,15 @@ FrontendSubmitResult FrontendPreprocessor::submit(const TriggerGroupPtr& raw) no
 // 唯一滤波插入点：本函数是全仓唯一执行滤波的位置。顺序固定为
 // 滤波 -> 显示派生（prepareDisplayData）-> 分发，见 workerLoop。
 void FrontendPreprocessor::processFrontendSignal(
-    TriggerGroup& frontend, const frontend_filter::Bank& bank) {
+    TriggerGroup& frontend, const frontend_filter::Bank& bank, frontend_filter::Scratch& scratch) {
     bool didFilter = false;
     // 逐 A-line 独立：一次滤波的输入是一条通道在一个 TriggerGroup 内的完整采样
     // 序列；Bank 不携带任何跨 A-line / 跨触发 / 跨卡的滤波状态。
     if (!frontend.freqA.empty() && bank.apply(frontend.freqA.data(),
-                                              frontend.freqA.size()))
+                                              frontend.freqA.size(), scratch))
         didFilter = true;
     if (!frontend.freqB.empty() && bank.apply(frontend.freqB.data(),
-                                              frontend.freqB.size()))
+                                              frontend.freqB.size(), scratch))
         didFilter = true;
     if (didFilter) filteredFrames_.fetch_add(1, std::memory_order_relaxed);
 #ifdef FRONTEND_PREPROCESSOR_TEST_SEAM
@@ -346,6 +346,7 @@ void FrontendPreprocessor::dispatch(TriggerGroupPtr& frontend) {
 }
 
 void FrontendPreprocessor::workerLoop() noexcept {
+    frontend_filter::Scratch filterScratch;
     for (;;) {
         Item item;
         // Per-frame frozen coefficients.  Captured at dequeue so a frame already
@@ -403,7 +404,7 @@ void FrontendPreprocessor::workerLoop() noexcept {
         }
         deepCopies_.fetch_add(1, std::memory_order_relaxed);
         try {
-            if (frameBank) processFrontendSignal(*frontend, *frameBank);
+            if (frameBank) processFrontendSignal(*frontend, *frameBank, filterScratch);
 #ifdef FRONTEND_PREPROCESSOR_TEST_SEAM
             if (processFault_) processFault_(*frontend);
 #endif

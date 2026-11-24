@@ -24,7 +24,7 @@
 //
 // 逐 A-line 独立：一次 apply() 的输入是一条通道在一个 TriggerGroup 内的完整
 // 采样序列。Bank 设计完成后即不可变，不在 A-line 之间、触发之间、卡之间保留
-// 或传递滤波状态和样本。正反两次滤波分别以本次输入首点的稳态作为初值。
+// 或传递滤波状态和样本。高通用两端局部基线延拓，低通用独立的短偶反射。
 // ============================================================
 
 namespace frontend_filter {
@@ -34,6 +34,11 @@ constexpr double kSampleRateHz = FPGA_ADC_FREQ_HZ;   // 250e6，固定
 constexpr double kNyquistMhz   = 125.0;              // 界面截止频率开区间 (0, 125) MHz
 constexpr int    kMinOrder     = 1;
 constexpr int    kMaxOrder     = 8;
+constexpr double kPoleRemainder = 1e-4;
+constexpr std::size_t kMaxGuardSamples = 8192;
+constexpr std::size_t kMinFitWindow = 64;
+constexpr std::size_t kMaxFitWindow = 2048;
+constexpr std::size_t kMaxFitSubsamples = 256;
 
 //  滤波参数（任务 3.4）。界面以 MHz 为单位，设计计算一律换算为 Hz。
 struct Config {
@@ -78,16 +83,33 @@ struct Coefficients {
     std::vector<Section> sections;
     int order = 0;
     std::size_t transientSamples = 0;
+    bool highpass = false;
+    double cutoffHz = 0.0;
     bool empty() const noexcept { return sections.empty(); }
 };
 
-// 两端按偶对称反射延拓，各 L 点，端点不重复。
-// 长度由最慢极点的衰减估算，最多各反射 n − 1 点。
-//
-//  实际采用的单侧延拓点数：n < 2 时为 0；否则 min(transientSamples, n − 1)。
+// 调用方可复用缓冲容量。滤波和拟合会重写本次使用的元素。
+struct Scratch {
+    std::vector<double> work;
+    std::vector<double> fitValues;
+    std::vector<double> fitTimes;
+    std::vector<double> fitScratch;
+    std::vector<double> fitWeights;
+};
+
+struct BoundaryLine {
+    double level = 0.0;
+    double slope = 0.0;
+};
+
+// Fit level at the chosen endpoint and slope per sample toward the interior.
+// A reversed segment starts at x[n - 1]. Non-finite samples are ignored.
+BoundaryLine fitBoundaryLine(const float* x, std::size_t n, bool reverse, Scratch& scratch);
+
+// 单侧延拓点数由极点衰减长度决定。低通至多反射 n − 1 点，n < 2 时两路均为 0。
 std::size_t extensionLength(std::size_t n, const Coefficients& coeff) noexcept;
 
-//  按上述规则生成长度 n + 2L 的延拓序列。
+// 两端各反射 L 点，端点不重复。返回长度 n + 2L 的序列。
 std::vector<float> evenReflectExtend(const float* x, std::size_t n, std::size_t L);
 
 // ── 滤波器设计（任务 3.3）────────────────────────────────────────
@@ -127,10 +149,11 @@ public:
     //  是否至少有一路启用（未启用的路不做系数设计，也不做运算）。
     bool active() const noexcept { return !hp_.empty() || !lp_.empty(); }
 
-    //  对一条 A-line 原地执行「先高通、后低通」。两路在同一延拓缓冲区内
-    //  各执行一次完整的前向-后向滤波，最后写回原记录的全部采样。
+    //  对一条 A-line 原地执行「先高通、后低通」。每路独立延拓并裁回原记录，
+    //  全程以 double 执行，最后写回 n 个采样。
     //  返回是否至少有一路真正执行了滤波（n < 2 时两路都原样返回，返回 false）。
     bool apply(float* x, std::size_t n) const;
+    bool apply(float* x, std::size_t n, Scratch& scratch) const;
 
 private:
     Config config_;
