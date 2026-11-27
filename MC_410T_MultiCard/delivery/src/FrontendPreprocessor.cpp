@@ -2,12 +2,25 @@
 
 #define _USE_MATH_DEFINES
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <new>
 #include <utility>
 
 namespace {
+constexpr double kMadToSigma = 1.4826;
+constexpr double kMeanAdToSigma = 1.2533141373155001;
+
+double medianInPlace(double* values, std::size_t count) noexcept {
+    const std::size_t mid = count / 2;
+    std::nth_element(values, values + mid, values + count);
+    const double upper = values[mid];
+    if (count % 2 != 0) return upper;
+    const double lower = *std::max_element(values, values + mid);
+    return 0.5 * (lower + upper);
+}
+
 void updateMax(std::atomic<std::uint64_t>& target, std::uint64_t value) noexcept {
     auto current = target.load(std::memory_order_relaxed);
     while (value > current &&
@@ -245,23 +258,151 @@ FrontendSubmitResult FrontendPreprocessor::submit(const TriggerGroupPtr& raw) no
     return FrontendSubmitResult::Accepted;
 }
 
+std::size_t FrontendPreprocessor::sanitizeHeadSpikes(float* x, std::size_t n) noexcept {
+    if (!x || n < kHeadSpikeWindow + kHeadSpikeMinRefSamples) return 0;
+
+    const std::size_t refEnd = std::min(n, kHeadSpikeWindow + kHeadSpikeRefWindow);
+    std::array<double, kHeadSpikeRefWindow> refValues{};
+    std::size_t refCount = 0;
+    for (std::size_t i = kHeadSpikeWindow; i < refEnd; ++i) {
+        const double v = static_cast<double>(x[i]);
+        if (std::isfinite(v)) refValues[refCount++] = v;
+    }
+    if (refCount < kHeadSpikeMinRefSamples) return 0;
+
+    const double med = medianInPlace(refValues.data(), refCount);
+    std::array<double, kHeadSpikeRefWindow> absDev{};
+    double sumAbsDev = 0.0;
+    for (std::size_t i = 0; i < refCount; ++i) {
+        const double d = std::abs(refValues[i] - med);
+        absDev[i] = d;
+        sumAbsDev += d;
+    }
+    const double mad = medianInPlace(absDev.data(), refCount);
+
+    double threshold = 0.0;
+    if (mad > 0.0) {
+        threshold = kHeadSpikeSigmaThreshold * kMadToSigma * mad;
+    } else if (sumAbsDev > 0.0) {
+        const double meanAd = sumAbsDev / static_cast<double>(refCount);
+        threshold = kHeadSpikeSigmaThreshold * kMeanAdToSigma * meanAd;
+    } else {
+        threshold = 1e-4 * std::max(1.0, std::abs(med));
+    }
+
+    std::array<bool, kHeadSpikeWindow> isNonFinite{};
+    std::array<bool, kHeadSpikeWindow> isFiniteOutlier{};
+    std::size_t finiteOutlierCount = 0;
+    for (std::size_t i = 0; i < kHeadSpikeWindow; ++i) {
+        const double v = static_cast<double>(x[i]);
+        if (!std::isfinite(v)) {
+            isNonFinite[i] = true;
+        } else if (std::abs(v - med) > threshold) {
+            isFiniteOutlier[i] = true;
+            ++finiteOutlierCount;
+        }
+    }
+
+    const bool clearFiniteOutliers =
+        (finiteOutlierCount > 0 && finiteOutlierCount <= kHeadSpikeMaxCount);
+
+    std::array<bool, kHeadSpikeWindow> bad{};
+    std::size_t totalBad = 0;
+    for (std::size_t i = 0; i < kHeadSpikeWindow; ++i) {
+        bad[i] = isNonFinite[i] || (clearFiniteOutliers && isFiniteOutlier[i]);
+        if (bad[i]) ++totalBad;
+    }
+    if (totalBad == 0) return 0;
+
+    std::size_t idx = 0;
+    while (idx < kHeadSpikeWindow) {
+        if (!bad[idx]) {
+            ++idx;
+            continue;
+        }
+        const std::size_t runStart = idx;
+        std::size_t runEnd = idx + 1;
+        while (runEnd < kHeadSpikeWindow && bad[runEnd]) {
+            ++runEnd;
+        }
+
+        const bool hasLeft = (runStart > 0);
+        const std::size_t leftIdx = hasLeft ? (runStart - 1) : 0;
+        const double leftVal = hasLeft ? static_cast<double>(x[leftIdx]) : 0.0;
+
+        bool hasRight = false;
+        std::size_t rightIdx = 0;
+        double rightVal = 0.0;
+        for (std::size_t j = runEnd; j < kHeadSpikeWindow; ++j) {
+            if (!bad[j]) {
+                hasRight = true;
+                rightIdx = j;
+                rightVal = static_cast<double>(x[j]);
+                break;
+            }
+        }
+        if (!hasRight) {
+            for (std::size_t j = kHeadSpikeWindow; j < refEnd; ++j) {
+                const double rv = static_cast<double>(x[j]);
+                if (std::isfinite(rv)) {
+                    hasRight = true;
+                    rightIdx = j;
+                    rightVal = rv;
+                    break;
+                }
+            }
+        }
+
+        if (!hasLeft && hasRight) {
+            const float fillVal = static_cast<float>(rightVal);
+            for (std::size_t k = runStart; k < runEnd; ++k) {
+                x[k] = fillVal;
+            }
+        } else if (hasLeft && !hasRight) {
+            const float fillVal = static_cast<float>(leftVal);
+            for (std::size_t k = runStart; k < runEnd; ++k) {
+                x[k] = fillVal;
+            }
+        } else if (hasLeft && hasRight) {
+            const double span = static_cast<double>(rightIdx - leftIdx);
+            for (std::size_t k = runStart; k < runEnd; ++k) {
+                const double frac = static_cast<double>(k - leftIdx) / span;
+                x[k] = static_cast<float>((1.0 - frac) * leftVal + frac * rightVal);
+            }
+        }
+
+        idx = runEnd;
+    }
+
+    return totalBad;
+}
+
 // 载荷语义核实（2026-09-23）：freqA/freqB 是时域幅度波形，不是瞬时频率（kHz）。
 // 因此滤波按"时域幅度的 A-line"设计，逐 A-line 独立作用于 frontend clone 的
 // freqA / freqB，不改写 raw（保存与发布仍消费 raw）。
 //
 // 唯一滤波插入点：本函数是全仓唯一执行滤波的位置。顺序固定为
-// 滤波 -> 显示派生（prepareDisplayData）-> 分发，见 workerLoop。
+// 头部尖峰清理（仅滤波启用时）-> 滤波 -> 显示派生（prepareDisplayData）-> 分发，见 workerLoop。
 void FrontendPreprocessor::processFrontendSignal(
     TriggerGroup& frontend, const frontend_filter::Bank& bank, frontend_filter::Scratch& scratch) {
     bool didFilter = false;
     // 逐 A-line 独立：一次滤波的输入是一条通道在一个 TriggerGroup 内的完整采样
     // 序列；Bank 不携带任何跨 A-line / 跨触发 / 跨卡的滤波状态。
-    if (!frontend.freqA.empty() && bank.apply(frontend.freqA.data(),
-                                              frontend.freqA.size(), scratch))
-        didFilter = true;
-    if (!frontend.freqB.empty() && bank.apply(frontend.freqB.data(),
-                                              frontend.freqB.size(), scratch))
-        didFilter = true;
+    if (bank.active()) {
+        std::size_t cleaned = 0;
+        if (!frontend.freqA.empty()) {
+            cleaned += sanitizeHeadSpikes(frontend.freqA.data(), frontend.freqA.size());
+            if (bank.apply(frontend.freqA.data(), frontend.freqA.size(), scratch))
+                didFilter = true;
+        }
+        if (!frontend.freqB.empty()) {
+            cleaned += sanitizeHeadSpikes(frontend.freqB.data(), frontend.freqB.size());
+            if (bank.apply(frontend.freqB.data(), frontend.freqB.size(), scratch))
+                didFilter = true;
+        }
+        if (cleaned > 0)
+            headSpikesCleaned_.fetch_add(cleaned, std::memory_order_relaxed);
+    }
     if (didFilter) filteredFrames_.fetch_add(1, std::memory_order_relaxed);
 #ifdef FRONTEND_PREPROCESSOR_TEST_SEAM
     if (filterFault_) filterFault_(frontend);
@@ -454,6 +595,7 @@ FrontendPreprocessor::Snapshot FrontendPreprocessor::snapshot() const noexcept {
     s.filteredFrames = filteredFrames_.load(std::memory_order_relaxed);
     s.filterDesigns = filterDesigns_.load(std::memory_order_relaxed);
     s.filterConfigVersion = filterConfigVersion_.load(std::memory_order_relaxed);
+    s.headSpikesCleaned = headSpikesCleaned_.load(std::memory_order_relaxed);
     s.queueCapacity = capacity_;
     {
         std::lock_guard<std::mutex> lock(mutex_);

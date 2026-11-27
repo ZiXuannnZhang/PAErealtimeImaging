@@ -1691,6 +1691,363 @@ void testFilterExceptionContainment() {
     std::cout << "PASS  F13 exception containment: filter fault stayed on the worker and later frames kept flowing\n";
 }
 
+// ================================================================ F15
+// 头部短窗稳健尖峰清理（方案 B）：白盒单元测试（B1..B9）+ FrontendPreprocessor 端到端集成。
+void testFrontendHeadSpikeSanitization() {
+    auto makeNoisyRecord = [](std::size_t n, float dc, float noiseAmp, std::uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-noiseAmp, noiseAmp);
+        std::vector<float> v(n);
+        for (std::size_t i = 0; i < n; ++i) v[i] = dc + dist(rng);
+        return v;
+    };
+
+    frontend_filter::Config defaultOrder4;
+    defaultOrder4.hpEnable = true;
+    defaultOrder4.hpCutoffMhz = 0.4;
+    defaultOrder4.hpOrder = 4;
+    defaultOrder4.lpEnable = true;
+    defaultOrder4.lpCutoffMhz = 60.0;
+    defaultOrder4.lpOrder = 4;
+    const frontend_filter::Bank defaultBank(defaultOrder4);
+    frontend_filter::Scratch scratch;
+
+    // B1: 实机典型尖峰 x[0] = 0, x[1] = ±65k..±500k
+    {
+        const std::vector<float> cleanBase = makeNoisyRecord(7500, 0.0f, 150.0f, 101u);
+        std::vector<float> cleanWithZeroHead = cleanBase;
+        cleanWithZeroHead[0] = 0.0f;
+        std::vector<float> cleanFiltered = cleanWithZeroHead;
+        require(defaultBank.apply(cleanFiltered.data(), cleanFiltered.size(), scratch),
+                "F15-B1 baseline filter applied");
+
+        for (float spikeVal : {-200000.0f, 500000.0f, -65536.0f, 65536.0f}) {
+            std::vector<float> x = cleanWithZeroHead;
+            x[1] = spikeVal;
+            const std::vector<float> before = x;
+
+            const std::size_t cleaned = FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size());
+            require(cleaned == 1, "F15-B1 cleans exactly idx=1");
+            const float expected = static_cast<float>(
+                0.5 * (static_cast<double>(before[0]) + static_cast<double>(before[2])));
+            require(x[1] == expected, "F15-B1 interpolates x[1] as 0.5*(x[0]+x[2])");
+            require(x[0] == before[0], "F15-B1 leaves x[0] untouched");
+            for (std::size_t i = 2; i < x.size(); ++i)
+                require(x[i] == before[i], "F15-B1 leaves tail samples untouched");
+
+            std::vector<float> filtered = x;
+            require(defaultBank.apply(filtered.data(), filtered.size(), scratch),
+                    "F15-B1 sanitized filter applied");
+            double headMaxDiff = 0.0;
+            for (std::size_t i = 0; i <= 400; ++i)
+                headMaxDiff = std::max(headMaxDiff,
+                    std::abs(static_cast<double>(filtered[i]) - static_cast<double>(cleanFiltered[i])));
+            require(headMaxDiff < 120.0,
+                    "F15-B1 filtered 0..400 suppresses giant spike and HP slow tail");
+        }
+    }
+
+    // B2: 坏点在头 16 点内漂移（idx=0、idx=0..2 连续 3 点、idx=15 窗右边缘）
+    {
+        const std::vector<float> base = makeNoisyRecord(512, 0.0f, 50.0f, 202u);
+
+        std::vector<float> x0 = base;
+        x0[0] = -300000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x0.data(), x0.size()) == 1,
+                "F15-B2 idx=0 detected");
+        require(x0[0] == base[1], "F15-B2 idx=0 flat-extended from x[1]");
+        for (std::size_t i = 1; i < x0.size(); ++i)
+            require(x0[i] == base[i], "F15-B2 idx=0 preserves rest");
+
+        std::vector<float> x012 = base;
+        x012[0] = 250000.0f;
+        x012[1] = -300000.0f;
+        x012[2] = 180000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x012.data(), x012.size()) == 3,
+                "F15-B2 contiguous idx=0..2 detected");
+        require(x012[0] == base[3] && x012[1] == base[3] && x012[2] == base[3],
+                "F15-B2 contiguous idx=0..2 flat-extended from x[3]");
+        for (std::size_t i = 3; i < x012.size(); ++i)
+            require(x012[i] == base[i], "F15-B2 idx=0..2 preserves rest");
+
+        std::vector<float> x15 = base;
+        x15[15] = 400000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x15.data(), x15.size()) == 1,
+                "F15-B2 idx=15 detected");
+        const float expected15 = static_cast<float>(
+            0.5 * (static_cast<double>(base[14]) + static_cast<double>(base[16])));
+        require(x15[15] == expected15, "F15-B2 idx=15 interpolates across window with x[16]");
+        for (std::size_t i = 0; i < x15.size(); ++i) {
+            if (i != 15) require(x15[i] == base[i], "F15-B2 idx=15 preserves rest");
+        }
+    }
+
+    // B3: 非零 DC 偏置（DC=1000）+ 底噪 + x[1]=-500k
+    {
+        std::vector<float> x = makeNoisyRecord(512, 1000.0f, 50.0f, 303u);
+        const std::vector<float> base = x;
+        x[1] = -500000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size()) == 1,
+                "F15-B3 DC-offset spike detected");
+        const float expected = static_cast<float>(
+            0.5 * (static_cast<double>(base[0]) + static_cast<double>(base[2])));
+        require(x[1] == expected && std::abs(x[1] - 1000.0f) < 60.0f,
+                "F15-B3 restores near DC without introducing a step to zero");
+    }
+
+    // B4: 纯直流 / 纯线性斜坡（MAD == 0 与无噪声斜坡）+ 二级 MeanAD 回退
+    {
+        std::vector<float> dc(256, 250.0f);
+        const std::vector<float> dcOrig = dc;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(dc.data(), dc.size()) == 0,
+                "F15-B4 clean DC untouched");
+        require(dc == dcOrig, "F15-B4 clean DC bitwise identical");
+
+        dc[1] = -50000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(dc.data(), dc.size()) == 1,
+                "F15-B4 DC spike detected");
+        require(dc[1] == 250.0f, "F15-B4 pure DC exact recovery");
+
+        std::vector<float> ramp(256);
+        for (std::size_t i = 0; i < ramp.size(); ++i)
+            ramp[i] = 100.0f + 2.5f * static_cast<float>(i);
+        const std::vector<float> rampOrig = ramp;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(ramp.data(), ramp.size()) == 0,
+                "F15-B4 clean linear ramp untouched");
+        require(ramp == rampOrig, "F15-B4 clean linear ramp bitwise identical");
+
+        ramp[1] = 80000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(ramp.data(), ramp.size()) == 1,
+                "F15-B4 ramp spike detected");
+        require(std::abs(ramp[1] - 102.5f) < 1e-4f, "F15-B4 pure ramp exact recovery");
+
+        // Tier-2: mad == 0 且 sumAbsDev > 0
+        std::vector<float> quantized(256, 100.0f);
+        for (std::size_t i = 20; i < 40; i += 2) quantized[i] = 101.0f;  // 10/128 非零偏差 -> MAD=0
+        const std::vector<float> quantizedOrig = quantized;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(quantized.data(), quantized.size()) == 0,
+                "F15-B4 clean quantized background untouched");
+        require(quantized == quantizedOrig, "F15-B4 quantized background bitwise identical");
+        quantized[1] = 5000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(quantized.data(), quantized.size()) == 1,
+                "F15-B4 quantized background spike detected");
+        require(quantized[1] == 100.0f, "F15-B4 quantized background spike restored");
+    }
+
+    // B5: 正常单频正弦波（0.08 / 0.4 / 5 / 60 MHz）与干净白噪声，零误报零修改
+    {
+        for (double mhz : {0.08, 0.4, 5.0, 60.0}) {
+            std::vector<float> sine(7500);
+            for (std::size_t i = 0; i < sine.size(); ++i)
+                sine[i] = static_cast<float>(1000.0 * std::sin(tonePhase(mhz, static_cast<int>(i))));
+            const std::vector<float> orig = sine;
+            require(FrontendPreprocessor::sanitizeHeadSpikes(sine.data(), sine.size()) == 0,
+                    "F15-B5 clean sine has zero false positives");
+            require(sine == orig, "F15-B5 clean sine bitwise unchanged");
+        }
+        std::vector<float> white = makeNoisyRecord(7500, 0.0f, 300.0f, 505u);
+        const std::vector<float> whiteOrig = white;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(white.data(), white.size()) == 0,
+                "F15-B5 clean white noise has zero false positives");
+        require(white == whiteOrig, "F15-B5 clean white noise bitwise unchanged");
+    }
+
+    // B6: 真实强宽脉冲/阶跃落在头部（0..11 共 12 点超 7σ），触发 > 4 护栏
+    {
+        std::vector<float> x = makeNoisyRecord(512, 0.0f, 100.0f, 606u);
+        for (std::size_t i = 0; i < 12; ++i) x[i] += 20000.0f;
+        const std::vector<float> orig = x;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size()) == 0,
+                "F15-B6 wide leading step (>4 outliers) triggers guardrail");
+        require(x == orig, "F15-B6 wide leading step preserved untouched");
+    }
+
+    // B7: 强 DBR 落入参考段（50..90 出现 +30,000 宽脉冲）+ x[1]=200k
+    {
+        std::vector<float> x = makeNoisyRecord(512, 0.0f, 100.0f, 707u);
+        for (std::size_t i = 50; i <= 90; ++i) x[i] += 30000.0f;  // 41/128 < 50%
+        const std::vector<float> orig = x;
+        x[1] = 200000.0f;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size()) == 1,
+                "F15-B7 spike caught despite DBR pulse inside reference window");
+        const float expected = static_cast<float>(
+            0.5 * (static_cast<double>(orig[0]) + static_cast<double>(orig[2])));
+        require(x[1] == expected, "F15-B7 x[1] restored accurately");
+        for (std::size_t i = 50; i <= 90; ++i)
+            require(x[i] == orig[i], "F15-B7 DBR pulse in reference window untouched");
+    }
+
+    // B8: 短序列（n = 0, 1, 2, 16, 32, 47）与 nullptr 安全跳过
+    {
+        require(FrontendPreprocessor::sanitizeHeadSpikes(nullptr, 64) == 0,
+                "F15-B8 nullptr safely ignored");
+        for (std::size_t n : {std::size_t(0), std::size_t(1), std::size_t(2),
+                              std::size_t(16), std::size_t(32), std::size_t(47)}) {
+            std::vector<float> x(n, 5.0f);
+            if (n > 1) x[1] = 500000.0f;
+            const std::vector<float> orig = x;
+            require(FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size()) == 0,
+                    "F15-B8 short sequence skipped");
+            require(x == orig, "F15-B8 short sequence untouched");
+        }
+    }
+
+    // B9: 空载饱和通道（NaN / Inf / ±1e35）
+    {
+        // 9a: 参考段有 >= 32 个有限样本（含 ±1e35f），头部含 NaN / ±Inf
+        std::vector<float> x = makeNoisyRecord(256, 0.0f, 100.0f, 909u);
+        x[20] = 1e35f;
+        x[21] = -1e35f;
+        x[0] = std::numeric_limits<float>::quiet_NaN();
+        x[1] = std::numeric_limits<float>::infinity();
+        x[15] = -std::numeric_limits<float>::infinity();
+        require(FrontendPreprocessor::sanitizeHeadSpikes(x.data(), x.size()) == 3,
+                "F15-B9a cleans all non-finite head samples without overflow");
+        for (std::size_t i = 0; i < FrontendPreprocessor::kHeadSpikeWindow; ++i)
+            require(std::isfinite(x[i]), "F15-B9a head window is all finite");
+
+        // 9b: 参考段有限样本 < 32 时安全返回 0，交由后续 fillMissingSamples 兜底
+        std::vector<float> sparse(256, std::numeric_limits<float>::quiet_NaN());
+        sparse[0] = std::numeric_limits<float>::infinity();
+        sparse[1] = -std::numeric_limits<float>::infinity();
+        for (std::size_t i = 16; i < 26; ++i) sparse[i] = 10.0f;  // 仅 10 < 32 个有限参考样本
+        const std::vector<float> sparseOrig = sparse;
+        require(FrontendPreprocessor::sanitizeHeadSpikes(sparse.data(), sparse.size()) == 0,
+                "F15-B9b insufficient finite ref skips safely");
+        require(std::isinf(sparse[0]) && std::isinf(sparse[1]),
+                "F15-B9b insufficient finite ref leaves data for filter fallback");
+        (void)sparseOrig;
+        require(defaultBank.apply(sparse.data(), sparse.size(), scratch),
+                "F15-B9b filter fallback executes");
+        for (float v : sparse)
+            require(std::isfinite(v), "F15-B9b filter fillMissingSamples yields all-finite output");
+    }
+
+    // 端到端管线集成测试：通过 FrontendPreprocessor 完整 worker 路径
+    {
+        const std::vector<float> baseA = makeNoisyRecord(7500, 0.0f, 120.0f, 1111u);
+        const std::vector<float> baseB = makeNoisyRecord(7500, 0.0f, 120.0f, 2222u);
+        auto buildFrame = [&](float headA0, float headA1, float headB0, float headB1,
+                              std::uint16_t seq, std::int64_t logicalIdx) {
+            auto g = makeGroup(0, seq, 7500, 1, 0, logicalIdx, false);
+            g->freqA = baseA;
+            g->freqB = baseB;
+            g->freqA[0] = headA0;
+            g->freqA[1] = headA1;
+            g->freqB[0] = headB0;
+            g->freqB[1] = headB1;
+            // 在 n≈750 注入 DBR 物理脉冲，确认正常物理特征不被破坏
+            for (std::size_t k = 745; k <= 755; ++k) {
+                g->freqA[k] += 15000.0f;
+                g->freqB[k] += 15000.0f;
+            }
+            return g;
+        };
+
+        // 对照组（无坏点）
+        std::vector<float> cleanFilteredA;
+        std::vector<float> cleanFilteredB;
+        {
+            FrontendPreprocessor cleanStage(0, 8);
+            require(cleanStage.setFilterConfig(defaultOrder4), "F15-E2E clean filter enabled");
+            RingRecorder cleanRing;
+            cleanStage.setRingSink(cleanRing.sink());
+            cleanStage.start();
+            cleanStage.beginSession(1);
+            auto cleanRaw = buildFrame(0.0f, baseA[1], 0.0f, baseB[1], 1, 0);
+            require(cleanStage.submit(cleanRaw) == FrontendSubmitResult::Accepted,
+                    "F15-E2E clean submit");
+            require(until([&] { return cleanRing.count.load() == 1; }), "F15-E2E clean dispatch");
+            require(cleanStage.snapshot().headSpikesCleaned == 0,
+                    "F15-E2E clean frame triggers zero head spike cleanups");
+            {
+                std::lock_guard<std::mutex> lock(cleanRing.mutex);
+                cleanFilteredA = cleanRing.freqAs.front();
+                cleanFilteredB = cleanRing.freqBs.front();
+            }
+            cleanStage.stop();
+        }
+
+        // 开启默认滤波（0.4-60 MHz, o4）+ 注入坏点
+        {
+            FrontendPreprocessor stage(0, 8);
+            require(stage.setFilterConfig(defaultOrder4), "F15-E2E active filter enabled");
+            DisplayBuffer display;
+            stage.setDisplayBuffer(&display);
+            RingRecorder ring;
+            stage.setRingSink(ring.sink());
+            stage.start();
+            stage.beginSession(1);
+
+            auto raw = buildFrame(0.0f, -200000.0f, 0.0f, 250000.0f, 2, 1);
+            require(stage.submit(raw) == FrontendSubmitResult::Accepted, "F15-E2E spiked submit");
+            require(until([&] { return ring.count.load() == 1; }), "F15-E2E spiked dispatch");
+
+            require(raw->freqA[1] == -200000.0f && raw->freqB[1] == 250000.0f,
+                    "F15-E2E raw TriggerGroup remains untouched for save/publish");
+            const auto stats = stage.snapshot();
+            require(stats.headSpikesCleaned == 2,
+                    "F15-E2E headSpikesCleaned counts both A/B cleaned spikes");
+            require(stats.filteredFrames == 1, "F15-E2E filteredFrames incremented");
+
+            DisplayBuffer::FullResSnapshot full;
+            require(display.peekLatestFull(full) && full.freqA.size() == 7500,
+                    "F15-E2E display received full-res clone");
+            {
+                std::lock_guard<std::mutex> lock(ring.mutex);
+                require(ring.freqAs.front() == full.freqA && ring.freqBs.front() == full.freqB,
+                        "F15-E2E display and ring share identical cleaned+filtered output");
+                double errA = 0.0;
+                double errB = 0.0;
+                for (std::size_t i = 0; i <= 400; ++i) {
+                    errA = std::max(errA, std::abs(static_cast<double>(ring.freqAs.front()[i]) -
+                                                   static_cast<double>(cleanFilteredA[i])));
+                    errB = std::max(errB, std::abs(static_cast<double>(ring.freqBs.front()[i]) -
+                                                   static_cast<double>(cleanFilteredB[i])));
+                }
+                require(errA < 100.0 && errB < 100.0,
+                        "F15-E2E 0..400 matches clean control without spike or slow HP tail");
+            }
+            stage.stop();
+        }
+
+        // 双路滤波停用（bothDisabled）: 跳过清理，逐点恒等透传
+        {
+            FrontendPreprocessor stage(0, 8);
+            require(stage.setFilterConfig(bothDisabled()), "F15-E2E disabled filter set");
+            DisplayBuffer display;
+            stage.setDisplayBuffer(&display);
+            RingRecorder ring;
+            stage.setRingSink(ring.sink());
+            stage.start();
+            stage.beginSession(1);
+
+            auto raw = buildFrame(0.0f, -200000.0f, 0.0f, 250000.0f, 3, 2);
+            require(stage.submit(raw) == FrontendSubmitResult::Accepted,
+                    "F15-E2E disabled submit");
+            require(until([&] { return ring.count.load() == 1; }), "F15-E2E disabled dispatch");
+
+            const auto stats = stage.snapshot();
+            require(stats.headSpikesCleaned == 0,
+                    "F15-E2E disabled filter performs zero head spike cleanups");
+            require(stats.filteredFrames == 0, "F15-E2E disabled filter increments no filteredFrames");
+            DisplayBuffer::FullResSnapshot full;
+            require(display.peekLatestFull(full) && full.freqA[1] == -200000.0f &&
+                        full.freqB[1] == 250000.0f,
+                    "F15-E2E display receives raw spike untouched when filter disabled");
+            {
+                std::lock_guard<std::mutex> lock(ring.mutex);
+                require(ring.freqAs.front()[1] == -200000.0f &&
+                            ring.freqBs.front()[1] == 250000.0f,
+                        "F15-E2E ring receives raw spike untouched when filter disabled");
+            }
+            stage.stop();
+        }
+    }
+
+    std::cout << "PASS  F15 head spike sanitization: white-box B1..B9 + enabled/disabled pipeline integration\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1725,12 +2082,13 @@ int main() {
         testFilterPolynomialResponse();
         testFilterBoundaryResponse();
         testFilterBoundaryRobustness();
+        testFrontendHeadSpikeSanitization();
     } catch (const std::exception& error) {
         std::cout << "FAIL  " << error.what() << "\n";
         return 1;
     }
     if (g_failures) return 1;
     std::cout << "PASS  frontend_preprocessor_test: 12/12 architecture contracts + "
-                 "14/14 filter contracts\n";
+                 "15/15 filter contracts\n";
     return 0;
 }

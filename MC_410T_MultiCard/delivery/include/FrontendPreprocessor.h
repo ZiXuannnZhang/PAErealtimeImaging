@@ -63,6 +63,15 @@ class FrontendPreprocessor final {
 public:
     // Default keeps ~1.3 s of 200 Hz triggers per card while bounding memory.
     static constexpr std::size_t kDefaultQueueCapacity = 256;
+    static constexpr std::size_t kHeadSpikeWindow = 16;
+    static constexpr std::size_t kHeadSpikeRefWindow = 128;
+    static constexpr std::size_t kHeadSpikeMinRefSamples = 32;
+    static constexpr std::size_t kHeadSpikeMaxCount = 4;
+    static constexpr double kHeadSpikeSigmaThreshold = 7.0;
+
+    // 仅在头部短窗 [0, kHeadSpikeWindow) 内做稳健孤立尖峰清理（逐 A-line 独立，
+    // 零堆分配）。不改写 raw；仅在滤波启用前作用于 frontend clone。
+    static std::size_t sanitizeHeadSpikes(float* x, std::size_t n) noexcept;
 
     struct Snapshot {
         // Frontend queue admission (a.k.a. enqueued).
@@ -91,6 +100,8 @@ public:
         std::uint64_t filterDesigns = 0;
         // 当前生效配置版本号，配置变更时递增；0 = 构造时的出厂配置。
         std::uint64_t filterConfigVersion = 0;
+        // 滤波前在头部短窗内被清理的解调尖峰/异常样本总数（仅滤波启用时统计）。
+        std::uint64_t headSpikesCleaned = 0;
         std::uint64_t activeSession = 0;
         std::uint64_t minDispatchableRoundGeneration = 0;
         std::uint64_t queueCapacity = 0;
@@ -222,6 +233,7 @@ private:
     std::atomic<std::uint64_t> filteredFrames_{0};
     std::atomic<std::uint64_t> filterDesigns_{0};
     std::atomic<std::uint64_t> filterConfigVersion_{0};
+    std::atomic<std::uint64_t> headSpikesCleaned_{0};
 
 #ifdef FRONTEND_PREPROCESSOR_TEST_SEAM
     std::function<void()> workerSeam_;
