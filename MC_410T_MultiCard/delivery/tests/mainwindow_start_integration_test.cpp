@@ -14,6 +14,7 @@
 #include "RingTimevarLowpassSettings.h"
 #include "RingFbpSettings.h"
 #include "RoundPolicySettings.h"
+#include "PaimageAcquisition/BuildIdentity.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include "PaimageAcquisition/SettingsPath.h"
@@ -47,6 +48,18 @@
 int runReceiverForTest(int argc, char** argv, const std::function<void(MainWindow&)>& configureWindow);
 static void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+static void checkWindowTitle(const MainWindow& window) {
+    const QString sha = QString::fromLatin1(PAIMAGE_GIT_SHA).trimmed();
+    const QString head = sha.isEmpty() ? QStringLiteral("unknown") : sha.left(7);
+    QString expected = QStringLiteral("光声内窥实时成像系统-") + head;
+    if (PAIMAGE_TRACKED_DIRTY)
+        expected += QStringLiteral("-dirty");
+    check(window.windowTitle() == expected, "actual MainWindow title does not match BuildIdentity");
+    check(!window.windowTitle().contains(QStringLiteral("PAimage接收诊断版")), "legacy title is still present");
+    std::cout << "PASS MainWindow title: " << window.windowTitle().toUtf8().constData()
+              << " (PAIMAGE_GIT_SHA=" << PAIMAGE_GIT_SHA
+              << ", PAIMAGE_TRACKED_DIRTY=" << std::boolalpha << PAIMAGE_TRACKED_DIRTY << ")\n";
 }
 template<class T> static T* widget(QObject& parent, const char* name) {
     auto* result = parent.findChild<T*>(name);
@@ -1137,6 +1150,19 @@ public:
     }
 
     static void run() {
+        const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
+        check(MainWindow::formatWindowTitle(sha) == QStringLiteral("光声内窥实时成像系统-60ee19f"),
+              "title uses seven SHA characters");
+        check(MainWindow::formatWindowTitle(sha, true) == QStringLiteral("光声内窥实时成像系统-60ee19f-dirty"),
+              "title marks tracked-dirty builds");
+        check(MainWindow::formatWindowTitle(QStringView()) == QStringLiteral("光声内窥实时成像系统-unknown"),
+              "empty SHA falls back to unknown");
+        check(MainWindow::formatWindowTitle(u" \t\r\n") == QStringLiteral("光声内窥实时成像系统-unknown"),
+              "whitespace-only SHA falls back to unknown");
+        check(MainWindow::formatWindowTitle(QStringLiteral("  ") + sha + QStringLiteral("\r\n"))
+                  == QStringLiteral("光声内窥实时成像系统-60ee19f"),
+              "title trims leading and trailing whitespace from SHA");
+        std::cout << "PASS MainWindow title formatting (clean, dirty, empty, whitespace)\n";
         check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),
               "test must use isolated INI directory");
         QFile::remove(paimageSettingsPath());
@@ -1159,6 +1185,7 @@ public:
         }
         {
             MainWindow window;
+            checkWindowTitle(window);
             auto *logView=widget<QTextEdit>(window,"txtLog");
             auto *exportLog=widget<QPushButton>(window,"btnExportDiagnostic");
             auto *diagnosticMode=widget<QCheckBox>(window,"chkDiagnosticMode");
@@ -1512,6 +1539,7 @@ int main(int argc, char** argv) {
         char* receiverArgs[]{argv[0], nullptr};
         try {
             return runReceiverForTest(receiverArgc, receiverArgs, [&](MainWindow& window) {
+                checkWindowTitle(window);
                 MainWindowStartIntegrationTest::pngShutdownChild(window, directory, scenario);
             });
         } catch (const std::exception& e) {

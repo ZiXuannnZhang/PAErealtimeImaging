@@ -11,13 +11,22 @@
 #include "ImagingDisplayWindow.h"
 
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QDir>
 #include <QImage>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QTemporaryDir>
+#include <QTimer>
+#include <QWheelEvent>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -161,6 +170,271 @@ QImage loadWriterPng(const QDir &d, const QString &prefix, int seq, const char *
     const QStringList hits = d.entryList(QStringList{filter}, QDir::Files);
     if (hits.isEmpty()) return QImage();
     return loadPng(d.filePath(hits.first()));
+}
+
+class ViewSyncWindow : public ImagingDisplayWindow
+{
+public:
+    RingImageWidget &first() const { return *m_img1; }
+    RingImageWidget &second() const { return *m_img2; }
+    RingColorBarWidget &firstBar() const { return *m_bar1; }
+    RingColorBarWidget &secondBar() const { return *m_bar2; }
+};
+
+std::array<double, 7> viewState(const RingImageWidget &image)
+{
+    const QPointF center = image.viewCenter();
+    const QRectF visible = image.visibleDataRect();
+    return {image.viewZoom(), center.x(), center.y(),
+            visible.x(), visible.y(), visible.width(), visible.height()};
+}
+
+void wheel(RingImageWidget &image, const QPointF &pos, int delta)
+{
+    QWheelEvent event(pos, image.mapToGlobal(pos), QPoint(), QPoint(0, delta),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(&image, &event);
+}
+
+void mouse(RingImageWidget &image, QEvent::Type type, const QPointF &pos,
+           Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, pos, image.mapToGlobal(pos), button, buttons, Qt::NoModifier);
+    QApplication::sendEvent(&image, &event);
+}
+
+void drag(RingImageWidget &image, const QPointF &start, const QPointF &offset)
+{
+    mouse(image, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+    mouse(image, QEvent::MouseMove, start + offset, Qt::NoButton, Qt::LeftButton);
+    mouse(image, QEvent::MouseButtonRelease, start + offset, Qt::LeftButton, Qt::NoButton);
+}
+
+void editAxis(RingImageWidget &image, const QPointF &label, const QString &value)
+{
+    mouse(image, QEvent::MouseButtonDblClick, label, Qt::LeftButton, Qt::LeftButton);
+    auto *editor = image.findChild<QLineEdit *>();
+    check(editor != nullptr, "double-click opens the axis editor");
+    if (!editor) return;
+    editor->setText(value);
+    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(editor, &enter);
+    QCoreApplication::sendPostedEvents(editor, QEvent::DeferredDelete);
+}
+
+void chooseMenuAction(RingImageWidget &image, const QString &text,
+                      bool checkable = false, bool checked = false)
+{
+    QTimer::singleShot(0, &image, [&] {
+        auto *menu = image.findChild<QMenu *>();
+        check(menu != nullptr, "context menu opens");
+        if (!menu) return;
+        for (auto *action : menu->actions()) {
+            if (action->text() != text) continue;
+            check(action->isCheckable() == checkable && action->isChecked() == checked,
+                  "context action exposes the expected checked state");
+            menu->setActiveAction(action);
+            QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QApplication::sendEvent(menu, &enter);
+            menu->close();
+            return;
+        }
+        check(false, "context action exists");
+        menu->close();
+    });
+    const QPoint pos = image.rect().center();
+    QContextMenuEvent event(QContextMenuEvent::Mouse, pos, image.mapToGlobal(pos));
+    QApplication::sendEvent(&image, &event);
+}
+
+void testViewSync(const std::shared_ptr<std::vector<float>> &frame, int size, double spacingMm)
+{
+    const int failuresBefore = g_failures;
+    ViewSyncWindow window;
+    auto &first = window.first();
+    auto &second = window.second();
+    const auto initialRange1 = window.range1();
+    const auto initialRange2 = window.range2();
+    const QPointF center(size / 2.0, size / 2.0);
+    const auto secondPixels = frame->data() + static_cast<size_t>(size) * size;
+    const auto img1 = ImagingDisplayWindow::renderFrame(frame->data(), size, 0, 500);
+    const auto img2 = ImagingDisplayWindow::renderFrame(secondPixels, size, 0, 500);
+
+    window.resize(720, 400);
+    window.show();
+    QApplication::processEvents();
+    window.setGridGeometry(spacingMm, spacingMm * (size - 1));
+    check(window.isViewSyncEnabled(), "view sync is enabled by default");
+
+    int firstSignals = 0, secondSignals = 0;
+    QObject::connect(&first, &RingImageWidget::viewChanged, &window,
+                     [&](double zoom, const QPointF &point, const QSize &imageSize) {
+        ++firstSignals;
+        check(zoom == first.viewZoom() && point == first.viewCenter() && imageSize == first.image().size(),
+              "532 nm signal contains the actual view state");
+    });
+    QObject::connect(&second, &RingImageWidget::viewChanged, &window, [&] { ++secondSignals; });
+
+    const QPointF upperLeft(first.width() * 0.33, first.squareTop() + first.squareSide() * 0.27);
+    const QPointF lowerRight(second.width() * 0.67, second.squareTop() + second.squareSide() * 0.70);
+    first.setImage(img1);
+    wheel(first, upperLeft, 120);
+    check(first.viewZoom() > 1.0 && second.image().isNull() && second.viewZoom() == 1.0
+              && second.visibleDataRect().isEmpty() && secondSignals == 0,
+          "532 nm can zoom safely while 1064 nm has no image");
+    second.setImage(img2);
+    check(second.viewCenter() == center && second.viewZoom() == 1.0,
+          "empty-image sync leaves the peer's first image centered");
+
+    window.applyRingFrame(frame, size, 1, img1, img2);
+    const auto full = viewState(first);
+    const int signalsBeforeZoom = firstSignals;
+    wheel(first, upperLeft, -120);
+    check(firstSignals == signalsBeforeZoom && viewState(first) == full, "lower zoom limit is silent");
+    wheel(first, upperLeft, 840);
+    check(viewState(first) == viewState(second) && first.viewZoom() > 4.0
+              && first.viewCenter() != center && firstSignals == signalsBeforeZoom + 1 && secondSignals == 0,
+          "532 nm off-center wheel zoom matches the peer's zoom, center and visible rectangle");
+
+    const double firstZoom = first.viewZoom();
+    wheel(second, lowerRight, 120);
+    check(first.viewZoom() > firstZoom && viewState(first) == viewState(second)
+              && firstSignals == signalsBeforeZoom + 1 && secondSignals == 1,
+          "1064 nm wheel syncs back without emitting from the peer");
+    const QPointF beforeDrag = second.viewCenter();
+    drag(second, lowerRight, QPointF(-18, -12));
+    check(second.viewCenter() != beforeDrag && viewState(first) == viewState(second)
+              && firstSignals == signalsBeforeZoom + 1 && secondSignals == 2,
+          "1064 nm drag syncs back without emitting from the peer");
+
+    const QRectF beforeX = first.visibleDataRect();
+    const qreal rightTick = (first.width() + first.squareSide()) / 2.0 + 20.0;
+    const QPointF xLabel(rightTick, first.squareTop() + first.squareSide() + 12);
+    editAxis(first, xLabel, QString::number(ringdisplay::colToXmmF(
+                 beforeX.right() - beforeX.width() / 4, size, spacingMm)));
+    check(first.visibleDataRect().width() < beforeX.width() && viewState(first) == viewState(second)
+              && firstSignals == signalsBeforeZoom + 2 && secondSignals == 2,
+          "532 nm millimeter x-axis edit syncs to 1064 nm");
+
+    const QRectF beforeY = second.visibleDataRect();
+    const QPointF yLabel(12, second.squareTop());
+    editAxis(second, yLabel, QString::number(ringdisplay::displayValueToYmmF(
+                 size - 1 - (beforeY.top() + beforeY.height() / 4), size, spacingMm)));
+    check(second.visibleDataRect().height() < beforeY.height() && viewState(first) == viewState(second)
+              && firstSignals == signalsBeforeZoom + 2 && secondSignals == 3,
+          "1064 nm millimeter y-axis edit syncs to 532 nm");
+    const auto zoomed = viewState(first);
+    editAxis(second, yLabel, QStringLiteral("nan"));
+    check(viewState(second) == zoomed && secondSignals == 3, "invalid axis text leaves the view unchanged");
+
+    window.applyRingFrame(std::make_shared<std::vector<float>>(*frame), size, 2, img1, img2);
+    check(window.lastSeq() == 2 && viewState(first) == zoomed && viewState(second) == zoomed,
+          "same-size frame retains the synchronized view");
+    check(firstSignals == signalsBeforeZoom + 2 && secondSignals == 3, "new frame emits no user view signal");
+
+    window.firstBar().rangeEdited(10, 500);
+    const QImage firstBeforeRange = first.image();
+    window.secondBar().rangeEdited(60, 200);
+    check(window.range1().lower == 10 && window.range1().upper == 500 && first.image() == firstBeforeRange,
+          "1064 nm manual range edit leaves 532 nm grayscale and range independent");
+    const QImage secondBeforeRange = second.image();
+    first.autoRangeRequested();
+    check(window.range1().lower == 60 && window.range1().upper < 101
+              && window.range2().lower == 60 && window.range2().upper == 200 && second.image() == secondBeforeRange,
+          "532 nm auto range leaves 1064 nm grayscale and range independent");
+    check(viewState(first) == zoomed && viewState(second) == zoomed, "color range edits preserve both views");
+
+    QTemporaryDir dir;
+    check(dir.isValid(), "zoomed PNG test directory");
+    if (dir.isValid()) {
+        const auto expected1 = baselineRenderPng(frame->data(), size, window.range1());
+        const auto expected2 = baselineRenderPng(secondPixels, size, window.range2());
+        check(window.saveWindowPngs(dir.path(), QStringLiteral("zoomed"), 2), "zoomed pair saves successfully");
+        check(imagesBitwiseEqual(loadWriterPng(QDir(dir.path()), QStringLiteral("zoomed"), 2, "532"), expected1)
+                  && imagesBitwiseEqual(loadWriterPng(QDir(dir.path()), QStringLiteral("zoomed"), 2, "1064"), expected2),
+              "zoomed window exports a full 1600x1600 pair with baseline pixels");
+        const auto capture = window.capturePngRender(2);
+        check(static_cast<bool>(capture), "zoomed terminal render capture exists");
+        if (capture) {
+            const auto rendered = capture.render(nullptr);
+            check(imagesBitwiseEqual(rendered[0], expected1) && imagesBitwiseEqual(rendered[1], expected2),
+                  "zoomed terminal capture renders the same full-field pair");
+        }
+    }
+
+    chooseMenuAction(first, QStringLiteral("同步视图缩放"), true, true);
+    check(!window.isViewSyncEnabled(), "532 nm menu disables the shared sync");
+    wheel(first, upperLeft, 120);
+    const auto unlinkedZoom = viewState(first);
+    drag(first, upperLeft, QPointF(-12, -9));
+    check(viewState(first) != unlinkedZoom && viewState(second) == zoomed,
+          "wheel and drag are local when sync is disabled");
+    chooseMenuAction(first, QStringLiteral("还原视图"));
+    check(viewState(first) == full && viewState(second) == zoomed, "disabled sync resets only the menu origin");
+    chooseMenuAction(second, QStringLiteral("同步视图缩放"), true, false);
+    check(window.isViewSyncEnabled() && viewState(first) == zoomed && viewState(second) == zoomed,
+          "reenabling from 1064 nm immediately copies the triggering view");
+    chooseMenuAction(second, QStringLiteral("还原视图"));
+    check(viewState(first) == full && viewState(second) == full, "enabled sync resets both wavelengths");
+    window.setViewSyncEnabled(false);
+    wheel(first, upperLeft, 120);
+    window.setViewSyncEnabled(true);
+    check(first.viewZoom() > 1.0 && viewState(first) == viewState(second), "public toggle copies the primary view");
+
+    const int newSize = size * 2;
+    QImage newImage(newSize, newSize, QImage::Format_Grayscale8);
+    newImage.fill(0);
+    auto newFrame = std::make_shared<std::vector<float>>(2 * newSize * newSize, 0.0f);
+    window.applyRingFrame(newFrame, newSize, 3, newImage, newImage);
+    check(viewState(first) == viewState(second) && first.viewZoom() == 1.0
+              && first.viewCenter() == QPointF(newSize / 2.0, newSize / 2.0)
+              && first.visibleDataRect() == QRectF(0, 0, newSize, newSize),
+          "new-size frame resets both views to full field");
+    window.firstBar().rangeEdited(initialRange1.lower, initialRange1.upper);
+    window.secondBar().rangeEdited(initialRange2.lower, initialRange2.upper);
+    if (g_failures == failuresBefore)
+        std::puts("PASS dual wavelength wheel, drag, x/y edits, menu toggle/reset, frame changes, independent color ranges and full-field PNG");
+}
+
+void testViewSyncBounds()
+{
+    const int failuresBefore = g_failures;
+    RingImageWidget image;
+    int changedCount = 0;
+    QObject::connect(&image, &RingImageWidget::viewChanged, &image, [&] { ++changedCount; });
+    image.setImage(QImage());
+    image.syncViewFrom(4.0, QPointF(13.0, 18.0));
+    QImage pixels(80, 40, QImage::Format_Grayscale8);
+    pixels.fill(0);
+    image.setImage(pixels);
+    check(image.viewCenter() == QPointF(40.0, 20.0) && image.viewZoom() == 1.0,
+          "empty image never consumes the first-image initialization");
+    image.syncViewFrom(4.0, QPointF(15.0, 10.0), QSize(40, 20));
+    check(image.viewZoom() == 4.0 && image.viewCenter() == QPointF(30.0, 20.0),
+          "mismatched image sizes map the center proportionally");
+    image.syncViewFrom(4.0, QPointF(30.0, 20.0), QSize(0, 20));
+    const auto mapped = viewState(image);
+    check(mapped[1] == 30.0 && mapped[2] == 20.0, "zero-size source uses local coordinates safely");
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const auto inf = std::numeric_limits<double>::infinity();
+    image.syncViewFrom(nan, QPointF(40.0, 20.0));
+    image.syncViewFrom(inf, QPointF(40.0, 20.0));
+    image.syncViewFrom(2.0, QPointF(nan, 20.0));
+    image.syncViewFrom(2.0, QPointF(40.0, -inf), QSize(40, 20));
+    check(viewState(image) == mapped, "nonfinite zoom and center coordinates are ignored");
+
+    const auto largest = std::numeric_limits<double>::max();
+    image.syncViewFrom(100.0, QPointF(-largest, largest), QSize(40, 20));
+    check(image.viewZoom() == 64.0 && image.viewCenter() == QPointF(80.0 / 128, 40.0 - 40.0 / 128),
+          "finite out-of-range zoom and mapped center clamp at the upper limit");
+    const auto maxZoom = viewState(image);
+    wheel(image, QPointF(70, 30), 120);
+    check(viewState(image) == maxZoom && changedCount == 0, "saturated wheel and programmatic sync emit no view signal");
+    image.syncViewFrom(-1.0, QPointF(11.0, 15.0));
+    check(image.viewZoom() == 1.0 && image.viewCenter() == QPointF(40.0, 20.0) && changedCount == 0,
+          "lower zoom bound centers a full-image view without an emission");
+    if (g_failures == failuresBefore)
+        std::puts("PASS empty image, proportional mapping, finite-value guards and zoom bounds");
 }
 
 }  // namespace
@@ -367,6 +641,8 @@ int main(int argc, char **argv)
         check(result.status == QStringLiteral("second_png_failed") && !QFileInfo::exists(first),
               "second side failure leaves no apparently successful first PNG");
     }
+    testViewSync(frame, n, spacingMm);
+    testViewSyncBounds();
     if (g_failures == 0) {
         std::printf("ring_display_render_test: PASS\n");
         return 0;

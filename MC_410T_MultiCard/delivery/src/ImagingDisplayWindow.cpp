@@ -25,6 +25,7 @@
 #include <QTimer>
 #include <QSettings>
 #include <QImage>
+#include <QScopedValueRollback>
 
 ImagingDisplayWindow::ImagingDisplayWindow(QWidget *parent)
     : QWidget(parent)
@@ -223,10 +224,22 @@ void ImagingDisplayWindow::buildUi()
             emit presentationChanged();
             }
         });
-        connect(w, &RingImageWidget::resetViewRequested, w, &RingImageWidget::resetView);
     };
     connectMenu(m_img1, 0);
     connectMenu(m_img2, 1);
+    for (auto *image : {m_img1, m_img2}) {
+        connect(image, &RingImageWidget::viewChanged, this, [this, image] {
+            syncViewFrom(image);
+        });
+        connect(image, &RingImageWidget::viewSyncRequested, this, [this, image](bool enabled) {
+            setViewSyncEnabled(enabled, image);
+        });
+        connect(image, &RingImageWidget::resetViewRequested, this, [this, image] {
+            image->resetView();
+            if (m_syncView)
+                (image == m_img1 ? m_img2 : m_img1)->resetView();
+        });
+    }
 
     // 色标轴数字双击编辑：等同“设置色条范围”——更新范围并按新范围重绘
     // 当前帧（灰度映射与更改的数字对应），范围同时记忆
@@ -252,6 +265,29 @@ void ImagingDisplayWindow::buildUi()
             [applyBarRange](double lo, double hi) { applyBarRange(0, lo, hi); });
     connect(m_bar2, &RingColorBarWidget::rangeEdited, this,
             [applyBarRange](double lo, double hi) { applyBarRange(1, lo, hi); });
+}
+
+void ImagingDisplayWindow::setViewSyncEnabled(bool enabled)
+{
+    setViewSyncEnabled(enabled, m_img1->image().isNull() ? m_img2 : m_img1);
+}
+
+void ImagingDisplayWindow::setViewSyncEnabled(bool enabled, RingImageWidget *source)
+{
+    if (m_syncView == enabled) return;
+    m_syncView = enabled;
+    m_img1->setViewSyncChecked(enabled);
+    m_img2->setViewSyncChecked(enabled);
+    if (enabled)
+        syncViewFrom(source);
+}
+
+void ImagingDisplayWindow::syncViewFrom(RingImageWidget *source)
+{
+    if (!m_syncView || m_syncingView || source->image().isNull()) return;
+    const QScopedValueRollback<bool> syncing(m_syncingView, true);
+    auto *target = source == m_img1 ? m_img2 : m_img1;
+    target->syncViewFrom(source->viewZoom(), source->viewCenter(), source->image().size());
 }
 
 QImage ImagingDisplayWindow::renderFrame(const float *buf, int dn, double lo, double hi,

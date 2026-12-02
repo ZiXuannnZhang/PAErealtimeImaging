@@ -44,7 +44,7 @@ RingImageWidget::RingImageWidget(QWidget *parent)
 void RingImageWidget::setImage(const QImage &img)
 {
     m_image = img;
-    if (!m_initialized) {
+    if (!m_initialized && !img.isNull()) {
         // 首帧：1:1 + 数据居中
         m_zoom = 1.0;
         m_center = QPointF(img.width() / 2.0, img.height() / 2.0);
@@ -59,6 +59,28 @@ void RingImageWidget::resetView()
     m_zoom = 1.0;
     m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
     update();
+}
+
+void RingImageWidget::syncViewFrom(double zoom, const QPointF &center, const QSize &sourceImageSize)
+{
+    if (m_image.isNull() || !std::isfinite(zoom)
+        || !std::isfinite(center.x()) || !std::isfinite(center.y()))
+        return;
+
+    const double previousZoom = m_zoom;
+    const QPointF previousCenter = m_center;
+    m_zoom = qBound(kZoomMin, zoom, kZoomMax);
+    m_center = center;
+    if (!sourceImageSize.isEmpty() && sourceImageSize != m_image.size()) {
+        const double sourceWidth = sourceImageSize.width();
+        const double sourceHeight = sourceImageSize.height();
+        m_center.setX(qBound(0.0, center.x(), sourceWidth) / sourceWidth * m_image.width());
+        m_center.setY(qBound(0.0, center.y(), sourceHeight) / sourceHeight * m_image.height());
+    }
+    m_initialized = true;
+    clampCenter();
+    if (m_zoom != previousZoom || m_center.x() != previousCenter.x() || m_center.y() != previousCenter.y())
+        update();
 }
 
 void RingImageWidget::setGridGeometry(double spacingMm, double fovMm)
@@ -131,6 +153,15 @@ void RingImageWidget::clampCenter()
     const double h = m_image.height() / m_zoom;
     m_center.setX(qBound(w / 2.0, m_center.x(), m_image.width() - w / 2.0));
     m_center.setY(qBound(h / 2.0, m_center.y(), m_image.height() - h / 2.0));
+}
+
+void RingImageWidget::notifyViewChange(double previousZoom, const QPointF &previousCenter)
+{
+    clampCenter();
+    if (m_zoom == previousZoom && m_center.x() == previousCenter.x() && m_center.y() == previousCenter.y())
+        return;
+    update();
+    emit viewChanged(m_zoom, m_center, m_image.size());
 }
 
 void RingImageWidget::paintEvent(QPaintEvent *)
@@ -241,12 +272,12 @@ void RingImageWidget::mousePressEvent(QMouseEvent *event)
 void RingImageWidget::mouseMoveEvent(QMouseEvent *event)
 {
     if (m_dragging && !m_image.isNull()) {
+        const QPointF previousCenter = m_center;
         const QPointF d = widgetToData(QPointF(event->pos())) -
                           widgetToData(QPointF(m_lastPos));
         m_center -= d;
-        clampCenter();
         m_lastPos = event->pos();
-        update();
+        notifyViewChange(m_zoom, previousCenter);
         return;
     }
     QWidget::mouseMoveEvent(event);
@@ -264,15 +295,19 @@ void RingImageWidget::mouseReleaseEvent(QMouseEvent *event)
 void RingImageWidget::wheelEvent(QWheelEvent *event)
 {
     if (m_image.isNull()) return;
-    const QPointF before = widgetToData(QPointF(event->position()));
+    event->accept();
+    const double previousZoom = m_zoom;
+    const QPointF previousCenter = m_center;
     const double factor = std::pow(kZoomStep, event->angleDelta().y() / 120.0);
-    m_zoom = qBound(kZoomMin, m_zoom * factor, kZoomMax);
+    const double newZoom = qBound(kZoomMin, m_zoom * factor, kZoomMax);
+    if (newZoom == previousZoom) return;
+
+    const QPointF before = widgetToData(QPointF(event->position()));
+    m_zoom = newZoom;
     clampCenter();
     const QPointF after = widgetToData(QPointF(event->position()));
     m_center += before - after;   // 保持光标处数据点不动
-    clampCenter();
-    update();
-    event->accept();
+    notifyViewChange(previousZoom, previousCenter);
 }
 
 void RingImageWidget::contextMenuEvent(QContextMenuEvent *event)
@@ -284,12 +319,16 @@ void RingImageWidget::contextMenuEvent(QContextMenuEvent *event)
     QAction *actRange = menu.addAction("设置色条范围...");
     QAction *actAuto = menu.addAction("自适应数据范围");
     QAction *actReset = menu.addAction("还原视图");
+    QAction *actSync = menu.addAction("同步视图缩放");
+    actSync->setCheckable(true);
+    actSync->setChecked(m_viewSyncChecked);
     QAction *sel = menu.exec(event->globalPos());
     if (sel == actSave)       emit saveRequested();
     else if (sel == actCopy)  emit copyRequested();
     else if (sel == actRange) emit setRangeRequested();
     else if (sel == actAuto)  emit autoRangeRequested();
     else if (sel == actReset) emit resetViewRequested();
+    else if (sel == actSync)  emit viewSyncRequested(actSync->isChecked());
 }
 
 // 双击坐标轴刻度数字 → 行内编辑该端数据范围（等同设置坐标范围）：
@@ -349,12 +388,14 @@ void RingImageWidget::mouseDoubleClickEvent(QMouseEvent *event)
     ed->selectAll();
     QPointer<QLineEdit> edPtr(ed);
     connect(ed, &QLineEdit::editingFinished, this,
-            [this, edPtr, hitAxis, t, x0, x1, y0, y1]() {
+            [this, edPtr, hitAxis, t, x0, x1, y0, y1, imageSize = m_image.size()]() {
         if (!edPtr || m_image.isNull()) return;
         bool ok = false;
         const double v = edPtr->text().toDouble(&ok);
         edPtr->deleteLater();
-        if (!ok) return;
+        if (!ok || !std::isfinite(v) || imageSize != m_image.size()) return;
+        const double previousZoom = m_zoom;
+        const QPointF previousCenter = m_center;
         const double nxImg = static_cast<double>(m_image.width());
         const double nyImg = static_cast<double>(m_image.height());
         // 毫米模式：毫米输入 → 分数像素/显示值（xmmToColF / ymmToDisplayValueF）
@@ -365,8 +406,8 @@ void RingImageWidget::mouseDoubleClickEvent(QMouseEvent *event)
             const double vPix = mmMode
                 ? ringdisplay::xmmToColF(v, m_image.width(), m_spacingMm) : v;
             double nx0 = x0, nx1 = x1;
-            if (t < 0.5) nx0 = qBound(0.0, vPix, nx1 - 1.0);
-            else         nx1 = qBound(nx0 + 1.0, vPix, nxImg);
+            if (t < 0.5) nx0 = qBound(0.0, vPix, qMax(0.0, nx1 - 1.0));
+            else         nx1 = qBound(qMin(nx0 + 1.0, nxImg), vPix, nxImg);
             m_zoom = qBound(kZoomMin, nxImg / (nx1 - nx0), kZoomMax);
             m_center.setX((nx0 + nx1) / 2.0);
         } else {
@@ -374,12 +415,15 @@ void RingImageWidget::mouseDoubleClickEvent(QMouseEvent *event)
                 ? ringdisplay::ymmToDisplayValueF(v, m_image.height(), m_spacingMm) : v;
             const double newRow = (nyImg - 1) - vDisp;   // 显示数反向映射回数据行
             double ny0 = y0, ny1 = y1;
-            if (t < 0.5) ny0 = qBound(0.0, newRow, ny1 - 1.0);
-            else         ny1 = qBound(ny0 + 1.0, newRow, nyImg - 1);
+            if (t < 0.5) {
+                ny0 = qBound(0.0, newRow, qMax(0.0, ny1 - 1.0));
+            } else {
+                const double minEnd = qMin(ny0 + 1.0, nyImg);
+                ny1 = qBound(minEnd, newRow, qMax(minEnd, nyImg - 1.0));
+            }
             m_zoom = qBound(kZoomMin, nyImg / (ny1 - ny0), kZoomMax);
             m_center.setY((ny0 + ny1) / 2.0);
         }
-        clampCenter();
-        update();
+        notifyViewChange(previousZoom, previousCenter);
     });
 }

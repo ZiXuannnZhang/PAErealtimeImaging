@@ -604,7 +604,6 @@ int main(int argc, char* argv[]) {
     int ret = 0;
     {
         MainWindow window;
-        window.setWindowTitle(QStringLiteral("PAimage接收诊断版 — receiver-diagnostics — ")+QString::fromLatin1(PAIMAGE_GIT_SHA).left(12));
         window.show();
 #ifdef MAINWINDOW_START_TEST_SEAM
         configureWindow(window);

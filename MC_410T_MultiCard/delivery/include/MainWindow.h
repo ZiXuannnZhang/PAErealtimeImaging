@@ -7,6 +7,7 @@
 #include <QTimer>
 #include <QVector>
 #include <QSettings>
+#include <QStringView>
 #include <QTabBar>
 #include <QDialog>
 #include <QJsonObject>
@@ -74,6 +75,7 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
+    static QString formatWindowTitle(QStringView gitSha, bool trackedDirty = false);
 
     // 逐卡状态栏的稳定文本/tooltip 格式，UI 与无窗口单元测试共用。
     // round 为全局物理轮次显示态（已采集/已过滤），由 onUpdateStatistics 每个

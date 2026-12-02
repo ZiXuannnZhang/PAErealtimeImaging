@@ -29,6 +29,11 @@ public:
     Range dataRangeHint() const { return m_dataRange; }
 
     void resetView();          // 还原视图：1:1 + 居中
+    double viewZoom() const { return m_zoom; }
+    QPointF viewCenter() const { return m_center; }
+    QRectF visibleDataRect() const;
+    void syncViewFrom(double zoom, const QPointF &center, const QSize &sourceImageSize = QSize());
+    void setViewSyncChecked(bool checked) { m_viewSyncChecked = checked; }
     int squareSide() const;    // 当前正方形视口边长（像素），供色标对齐
     int squareTop() const;     // 当前正方形视口顶部 Y（像素），供色标对齐
 
@@ -45,6 +50,8 @@ signals:
     void setRangeRequested();
     void autoRangeRequested();
     void resetViewRequested();
+    void viewChanged(double zoom, const QPointF &center, const QSize &imageSize);
+    void viewSyncRequested(bool enabled);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -59,10 +66,10 @@ protected:
 
 private:
     QRectF squareViewport() const;      // 最大内接正方形（预留轴刻度边距）
-    QRectF visibleDataRect() const;     // 当前可见的数据像素矩形
     QPointF dataToWidget(const QPointF &p) const;
     QPointF widgetToData(const QPointF &p) const;
     void clampCenter();
+    void notifyViewChange(double previousZoom, const QPointF &previousCenter);
 
     QImage  m_image;
     Range   m_dataRange;
@@ -73,6 +80,7 @@ private:
     int     m_squareSide = 0;
     int     m_squareTop = 0;
     bool    m_initialized = false;
+    bool    m_viewSyncChecked = true;
     // 毫米网格几何（setGridGeometry 注入；spacing<=0 = 未注入 → 像素刻度回退）
     double  m_spacingMm = 0.0;
     double  m_fovMm = 0.0;

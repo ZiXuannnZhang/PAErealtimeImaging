@@ -40,6 +40,8 @@ public:
 
     explicit ImagingDisplayWindow(QWidget *parent = nullptr);
     ~ImagingDisplayWindow() override;
+    void setViewSyncEnabled(bool enabled);
+    bool isViewSyncEnabled() const { return m_syncView; }
 
     // 纯函数：把单波长 float 缓冲（dn×dn，x-major）按 [lo,hi] 范围转为灰度 QImage。
     // 可在任意线程调用（不涉及 GUI 对象），供后台转换与右键重绘共用。
@@ -99,6 +101,8 @@ private:
         std::shared_ptr<const std::vector<float>>, int, RingImageWidget::Range, RingImageWidget::Range,
         std::shared_ptr<const DisplayMask>, QString);
     void buildUi();
+    void syncViewFrom(RingImageWidget *source);
+    void setViewSyncEnabled(bool enabled, RingImageWidget *source);
     void applyRangeToAll(int index, const RingImageWidget::Range &r);
     void syncBarHeights();       // 尺寸/状态变化后，让色标高度跟随图像正方形
     // 按 (nx, m_spacingMm, 当前 enabled/radius) 重建掩膜 LUT 并替换 m_mask。
@@ -119,6 +123,8 @@ protected:
     QLabel             *m_lblStatus = nullptr;
     QLabel             *m_lblTitle1 = nullptr;
     QLabel             *m_lblTitle2 = nullptr;
+    bool m_syncView = true;
+    bool m_syncingView = false;
 
     RingImageWidget::Range m_range1{0.0, 500.0};
     RingImageWidget::Range m_range2{0.0, 500.0};

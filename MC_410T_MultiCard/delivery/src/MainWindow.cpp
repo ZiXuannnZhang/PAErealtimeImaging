@@ -1,4 +1,5 @@
 #include "PaimageAcquisition/SettingsPath.h"
+#include "PaimageAcquisition/BuildIdentity.h"
 #include "MainWindow.h"
 #include "ui_MainWindow.h"
 #include "NetworkController.h"
@@ -224,6 +225,14 @@ static paimage::TimeoutPresentation::Target pngTargetForRound(
     return {QDir(directory).filePath("recon_png"), intent.suffix, intent.requestId, intent.listenId};
 }
 
+QString MainWindow::formatWindowTitle(QStringView gitSha, bool trackedDirty)
+{
+    const QStringView sha = gitSha.trimmed();
+    const QString head = sha.isEmpty() ? QStringLiteral("unknown") : sha.left(7).toString();
+    return QStringLiteral("光声内窥实时成像系统-") + head
+           + (trackedDirty ? QStringLiteral("-dirty") : QString());
+}
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
@@ -273,7 +282,7 @@ MainWindow::MainWindow(QWidget *parent)
         }
 
     ui->setupUi(this);
-    setWindowTitle(QStringLiteral("PAimage接收诊断版 — receiver-diagnostics"));
+    setWindowTitle(formatWindowTitle(QString::fromLatin1(PAIMAGE_GIT_SHA), PAIMAGE_TRACKED_DIRTY));
     // 工作七：主窗口可自由缩小，内容超出时自动出现滚动条
     {
         QScrollArea *scrollArea = new QScrollArea(this);
