@@ -1,6 +1,6 @@
 # Repository Baseline and Branch Governance
 
-> Updated 2026-11-07 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
+> Updated 2026-12-03 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
 
 ## Canonical integration
 
@@ -34,12 +34,36 @@ accepted build. Both refs fast-forward to the same documentation-only descendant
 merge commit or history rewrite. The accepted production/test tree is preserved.
 See [the acceptance receipt](CODEX_REPORTS/ring-realtime-acceptance-20261107/README.md). Historical refs and the divergent local `main` stay unchanged.
 
+### 2026-12-03 reliability, operator-log, and frontend-filter integration
+
+On 2026-12-03 the user confirmed that live hardware testing based on `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926`
+resolved the frontend zero-phase filter distortion issue and observed no issues across the previously
+unaccepted features accumulated on `codex/operator-log-raw-sidecar-20261119` (72 linear commits ahead of
+previous remote `main` `106fa5dfaa90b199a0f66d50aca3243fd36fe3fc`). The user explicitly authorized
+fast-forwarding `c6f8bc1` to remote `main` and updating the top-level project documentation.
+
+The accepted `MC_410T_MultiCard` tree is `d76cbcb42a2ff8e66f4a58a97336f132d273df28`. Previous remote `main`
+`106fa5dfaa90b199a0f66d50aca3243fd36fe3fc` is a direct ancestor of `c6f8bc1`. Both `origin/main` and
+`origin/codex/operator-log-raw-sidecar-20261119` fast-forward to the same top-level documentation-only
+descendant without a merge commit, force push, rebase, or history rewrite. The accepted production/test
+subtree is preserved unchanged. Historical remote refs (including superseded review ref
+`codex/save-ring-review-20261119@ac33de0`) and the execution workstation's divergent local `main`
+(`d3054d51e19570a6ef38774b8a82326738dce53b`) stay unchanged.
+
 ## Current branch roles
 
 | Branch | Role |
 |---|---|
-| main | Canonical source/docs; hardware-accepted ring exact FBP, realtime queue, and motor direction baseline |
-| codex/ring-realtime-performance-20261104 | Accepted ring realtime implementation; retained at the main closeout revision |
+| main | Canonical source/docs; hardware-tested baseline covering ring exact FBP, R1–R8 reliability & diagnostic quotas, save/ring review fixes, operator log tiering, sidecar pause, and frontend zero-phase filter / head-spike sanitization (`c6f8bc1`) |
+| codex/operator-log-raw-sidecar-20261119 | Accepted integration branch (`c6f8bc1`); retained at the 2026-12-03 main closeout revision |
+| codex/save-ring-review-068e424-20261119 | Intermediate review-fix tip `44cc5e6`; ancestor contained by main |
+| codex/save-ring-review-followup-20261119 | Intermediate review-fix tip `068e424`; ancestor contained by main |
+| codex/r8-export-retention-20261118 | Diagnostic export isolation & LoopLog verification tip `33cebc2`; ancestor contained by main |
+| codex/audit-risk-fixes-20261118 | Audit risk fixes tip `00daa35`; ancestor contained by main |
+| codex/independent-audit-repair-20261111 | Independent audit R1–R8 repair tip `3a2bb1a`; ancestor contained by main |
+| codex/diagnostic-storage-cleanup-20261108 | Diagnostic quota/cleanup & maskOutOfRange removal tip `52bfb2a`; ancestor contained by main |
+| codex/save-ring-review-20261119 | Diverged earlier review branch (`ac33de0` from `33cebc2`), superseded by `save-ring-review-followup-20261119`; retained read-only, do not implicitly merge |
+| codex/ring-realtime-performance-20261104 | Historical 2026-11-07 ring realtime baseline (`106fa5d`); ancestor contained by main |
 | codex/ring-exact-fbp-20261104 | Local exact-FBP phase tip `21d60c0`, contained by the published implementation branch |
 | codex/ring-lowpass-motor-linkage-20261029 | Hardware-accepted integration; retained at the main closeout revision |
 | codex/ring-timevar-lowpass-20261016 | Original ref retained at 3340fbf; contained by main |
@@ -69,8 +93,12 @@ count-boundary passed on 2026-10-01. Legacy bipolar/low-frequency enhancement ha
 and discovery B awaits a decision. Main integration does not create new hardware evidence.
 The existing count-boundary .log-to-.txt evidence gap remains separately recorded.
 The user confirmed hardware acceptance of the lowpass/FilteredDAS/motor delivery on 2026-11-04;
-see PROJECT_STATUS.md and CODEX_REPORTS/main-acceptance-20261104. This does not supply a
-formal T_arr measurement or resolve FPGA/LabVIEW root-cause attribution.
+see PROJECT_STATUS.md and CODEX_REPORTS/main-acceptance-20261104. The user confirmed hardware
+acceptance of the ring realtime delivery (`4c83ecf`) on 2026-11-07; see CODEX_REPORTS/ring-realtime-acceptance-20261107.
+On 2026-12-03 the user confirmed live hardware testing on `c6f8bc1` resolved the frontend filter head distortion
+and showed no issues in the accumulated post-`106fa5d` features within the tested scope. None of these
+integrations supply a formal Layer 2b `T_arr` measurement or establish hardware root-cause attribution for
+extra triggers or the head demodulation spike (`idx=1`).
 
 ## Source of truth and development
 

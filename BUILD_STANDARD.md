@@ -87,8 +87,15 @@ latest origin/main exact SHA，tracked-clean，重新 configure/build 并记录�
 2026-11-07 环形实时成像接入：用户确认环形实时成像分支 `codex/ring-realtime-performance-20261104` 的未验收工作通过。
 已验收 BuildIdentity 为 `4c83ecf7b0dc0e0be8ca901ca952b7521f79393a`，本地 ZIP 为
 `artifacts/build-delivery/20261107-215839_4c83ecf7_ring_queue_direction_local.zip`；见 [验收记录](CODEX_REPORTS/ring-realtime-acceptance-20261107/README.md)。
-用户授权将已验收实现分支普通快进接入远端 `main`。默认构建目标仍为 latest `origin/main`；
-文档收尾不替换已验收 BuildIdentity。
+用户授权将已验收实现分支普通快进接入远端 `main`（`106fa5d`），保留历史追溯。
+
+2026-12-03 可靠性/日志/前端滤波接入：用户确认基于 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926`
+的实机测试中滤波失真问题已解决，且实现分支 `codex/operator-log-raw-sidecar-20261119` 上自 `106fa5d`
+以来的未验收功能均暂未发现问题，授权将 `c6f8bc1` 普通快进接入远端 `main`。
+已验收源码/BuildIdentity 为 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926`，
+`MC_410T_MultiCard` tree 为 `d76cbcb42a2ff8e66f4a58a97336f132d273df28`。
+默认构建目标仍为 latest `origin/main`；本次一级文档收尾不生成新二进制、不替换已验收 BuildIdentity。
+以后生成 `main` 新交付包仍须在最新 `origin/main` exact SHA、tracked-clean 状态下重新 configure/build 并记录独立 BuildIdentity。
 
 ### 2.3 最终交付构建必须在最终 commit 上重新 configure
 
@@ -225,7 +232,7 @@ build/mingw_debug/bin/ring_udp_replay.exe
 
 ---
 
-## 7. ZeroMQ 依赖
+## 7. ZeroMQ 与诊断压缩依赖
 
 MinGW 正式构建使用仓库内：
 
@@ -236,6 +243,9 @@ MC_410T_MultiCard/delivery/third_party/zeromq/bin
 ```
 
 运行时应随 `bin` 部署 `libzmq-v141-mt-4_3_5.dll`。
+
+诊断日志压缩导出由 `MC_410T_MultiCard/delivery/cmake/DiagnosticZlib.cmake`（`PAimageDiagnosticZlib`）配置，
+在标准 MinGW 工具链下直接链接其 sysroot 自带的 `libz`（不引入工作站私有路径）。
 
 ---
 
@@ -310,6 +320,8 @@ pa_recon_core.dll SHA256
 
 主工程 CMake 在 Windows 上使用 `windeployqt` 部署 Qt runtime/plugin。若构建成功但 `windeployqt` 未执行，不得把裸 exe 作为正式交付包。
 
+独立 `MainWindow` 集成测试通过 `MC_410T_MultiCard/delivery/tests/mainwindow_start_integration.cmake` 从当前配置的 Qt SDK 部署匹配的 Qt runtime 及 `offscreen` platform 插件，不依赖宿主机继承的 Qt 插件环境变量。
+
 ---
 
 ## 10. 原生构建输出目录
@@ -320,7 +332,7 @@ pa_recon_core.dll SHA256
 MC_410T_MultiCard/delivery/build/mingw_debug/bin
 ```
 
-应至少包含主程序、ImagingSvc、自检/回放工具、ZeroMQ、CUDA/Imaging runtime、Qt runtime/plugins 和 `diagnostic-tools/`。
+应至少包含主程序、ImagingSvc、自检/回放工具、ZeroMQ、CUDA/Imaging runtime、Qt runtime/plugins 和 `diagnostic-tools/`（当前包含 `paimage_trace_analyze.py`、`startup_diagnostics_analyze.py`、`paimage-trace-schema.md` 与 `startup-looplog-schema.md`；旧系统级抓包脚本已退役）。
 
 ---
 

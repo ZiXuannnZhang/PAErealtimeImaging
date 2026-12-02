@@ -4,14 +4,15 @@ Windows 多卡实时光声采集与成像项目。当前正式源码与开发基
 
 ## Current status
 
-用户于 2026-11-07 确认此前未验收的环形实时成像工作通过实机验收。
-已验收源码及测试包 BuildIdentity 为 `4c83ecf7b0dc0e0be8ca901ca952b7521f79393a`。用户另行确认将
-`codex/ring-realtime-performance-20261104` 普通快进到远端 `main`；后续开发从最新 `origin/main` 开始。
+用户于 2026-12-03 确认基于 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926` 的实机测试中，前端零相位滤波引起的头部波形失真问题已解决，
+且实现分支 `codex/operator-log-raw-sidecar-20261119` 上自 2026-11-07（`106fa5d`）以来累积的未验收功能在本轮实机测试中均暂未发现问题。
+用户授权将 `c6f8bc1` 普通快进接入远端 `main`；后续开发从最新 `origin/main` 开始。
 
-本轮包括同心圆折射精确核 FBP、分段和融合 GPU 预处理、按轮次和触发序号有界多卡配对、
-顺逆九点钟起步，以及方向联动按物理轮生效、纯换向不重启成像服务。退役旧 FilteredDAS 和可选
-DAS 权重控件；时变低通仍可用。实机验收按用户测试范围记录，八通道性能专项仍暂缓。
-详见 [验收记录](CODEX_REPORTS/ring-realtime-acceptance-20261107/README.md)。
+当前 `main` 在 2026-11-07 环形实时成像基线（同心圆折射精确核 FBP、融合/分段 GPU 预处理、有界多卡配对、顺逆九点钟起步与方向联动）
+之上，纳入了诊断存储配额与压缩导出、独立审核 R1–R8 修复、保存与环形成像对抗审查加固（独立线程 PNG 交付、参数锁定、多卡尾帧排水）、
+主页面日志分级与生产端标定旁车默认暂停，以及前端零相位带通滤波边界修正与滤波前前段孤立坏点清理。
+实机确认限用户测试范围，八通道性能专项仍暂缓。
+详见 [PROJECT_STATUS.md](PROJECT_STATUS.md)、[独立审核索引](CODEX_REPORTS/independent-audit-20261111/README.md) 及 [2026-11-07 历史验收记录](CODEX_REPORTS/ring-realtime-acceptance-20261107/README.md)。
 
 ## Canonical documentation
 
@@ -37,7 +38,7 @@ FPGA cards
       -> CardFrame -> FileSaver
       -> SyncFrame -> DataProcessor::deliverAssembled
            -> FramePublisher (raw group, optional)
-           -> FrontendPreprocessor (async clone / filter / display preparation)
+           -> FrontendPreprocessor (async clone / head-spike sanitize when filtering / zero-phase filter / display preparation)
                 -> DisplayBuffer
                 -> Ring feed -> RingBlockAssembler
                      -> ImagingController -> ImagingSvc -> ring_recon_cuda

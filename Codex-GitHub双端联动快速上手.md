@@ -49,18 +49,18 @@ git show origin/codex/task-docs:TASKS/<任务文件名>
 
 ## 2. Current project state
 
-用户于 2026-11-07 确认此前未验收的环形实时成像工作通过实机验收。
-已验收源码及测试包 BuildIdentity 为 `4c83ecf7b0dc0e0be8ca901ca952b7521f79393a`。用户另行确认将
-`codex/ring-realtime-performance-20261104` 普通快进到远端 `main`；后续开发从最新 `origin/main` 开始。
+用户于 2026-12-03 确认基于 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926` 的实机测试中，前端零相位滤波失真问题已解决，
+且实现分支 `codex/operator-log-raw-sidecar-20261119` 上自 2026-11-07（`106fa5d`）以来累积的未验收功能在本轮实机测试中均暂未发现问题。
+用户授权将 `c6f8bc1` 普通快进接入远端 `main`；后续开发从最新 `origin/main` 开始。
 
-本轮包括同心圆折射精确核 FBP、分段和融合 GPU 预处理、按轮次和触发序号有界多卡配对、
-顺逆九点钟起步，以及方向联动按物理轮生效、纯换向不重启成像服务。退役旧 FilteredDAS 和可选
-DAS 权重控件；时变低通仍可用。实机验收按用户测试范围记录，八通道性能专项仍暂缓。
-详见 [验收记录](CODEX_REPORTS/ring-realtime-acceptance-20261107/README.md)。
+当前 `main` 在 2026-11-07 环形实时成像基线之上，进一步纳入诊断存储配额与压缩导出、独立审核 R1–R8 修复、
+保存与环形成像对抗审查加固、主页面日志分级与生产端标定旁车默认暂停，以及前端零相位带通滤波边界修正与滤波前前段孤立坏点清理。
+实机确认限用户实际测试范围，八通道性能专项仍暂缓。
+详见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [独立审核索引](CODEX_REPORTS/independent-audit-20261111/README.md)。
 
-`PROJECT_STATUS.md` 记录当前基线及验收范围。本轮两个远端引用快进到同一文档后代，
-保持已验收的生产/测试子树；授权和集成方式见 `REPOSITORY_BASELINE.md`。
-本地旧 `main`（`d3054d5`）含独有文档/开发配置提交，保留原样，不作为实施基线。
+`PROJECT_STATUS.md` 记录当前基线及验收范围。本轮两个远端引用（`origin/main` 与 `origin/codex/operator-log-raw-sidecar-20261119`）
+普通快进到同一一级文档收尾后代，保持已验收的生产/测试子树（`d76cbcb42a2ff8e66f4a58a97336f132d273df28`）不变；授权和集成方式见 `REPOSITORY_BASELINE.md`。
+执行端本地旧 `main`（`d3054d5`）含独有文档/开发配置提交，保留原样，不作为实施基线。
 
 ## 3. New implementation task
 
@@ -127,10 +127,11 @@ git show origin/codex/task-docs:TASKS/<task>.md
 
 ## 7. Build / delivery
 
-正式 Windows build 统一：
+正式 Windows build 统一（含改进 FBP 的正式构建需先构建本地 Ring CUDA 依赖，详见 `BUILD_STANDARD.md` §8.4–§8.5）：
 
 ```powershell
 Set-Location "<repo>\MC_410T_MultiCard\delivery"
+cmd /c build_ring_fbp_cuda.cmd
 cmd /c build_mingw_debug.cmd
 ```
 
@@ -148,8 +149,8 @@ real hardware validation
 hardware root-cause attribution
 ```
 
-当前项目已经接受的是“当前实机验证范围通过”；额外 trigger 的底层精确来源仍未证明。
-如果以后出现新的硬件行为，只记录可观察事实，不把 7/4007 硬编码成协议真值。
+当前项目已经接受的是“当前实机验证范围通过”；额外 trigger 及前段解调坏点（`idx=1`）的底层精确来源仍未证明。
+如果以后出现新的硬件行为，只记录可观察事实，不把 7/4007 硬编码成协议真值，也不将软件兜底等同于硬件根因已消除。
 
 ## 9. Historical material
 
