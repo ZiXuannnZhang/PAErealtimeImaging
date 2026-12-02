@@ -1,6 +1,10 @@
 # Codex Task Channel
 
-## 当前派发（2026-10-19）
+## 当前派发（2026-12-03）
+
+- [主窗口标题版本化与双波长同步缩放](./主窗口标题版本化与双波长同步缩放_20261203-014500.md)：从最新 origin/main@60ee19f 新建实现分支 codex/window-title-and-dual-sync-zoom-20261203；包含两项 UI/显示层小改：（1）主窗口标题统一为 光声内窥实时成像系统-<head>；（2）双波长实时成像窗口（ImagingDisplayWindow）默认开启 532nm/1064nm 双向同步缩放与视图联动。不改采集/保存/滤波/重建及 PNG 导出。
+
+## 既有派发（2026-10-19）
 
 - [FilteredDAS 滤波反投影实时移植](./FilteredDAS滤波反投影实时移植_20261019-184012.md)：继续 codex/ring-timevar-lowpass-20261016，精确起点 eed98f0；旧增强移除、时变低通和启动拒绝修复已获软件审查通过，两项增强由用户联合实机验收。仅 Ring 实时链路，默认 Order=0.5、Reference=5 MHz、Pass=40 MHz、Stop=60 MHz、PadFactor=4、BatchColumns=64。不开新实现分支，不合并 main。
 
