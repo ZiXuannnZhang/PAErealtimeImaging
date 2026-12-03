@@ -50,12 +50,29 @@ subtree is preserved unchanged. Historical remote refs (including superseded rev
 `codex/save-ring-review-20261119@ac33de0`) and the execution workstation's divergent local `main`
 (`d3054d51e19570a6ef38774b8a82326738dce53b`) stay unchanged.
 
+### 2026-12-03 window title versioning and dual-wavelength sync zoom integration
+
+Later on 2026-12-03 the user confirmed live hardware testing with `光声内窥实时成像系统-0889454`
+(`0889454eb306520508fb74147aa15af76da38426`, 1 linear commit ahead of previous remote `main`
+`60ee19fc78570a2f0dda88c60acd63ec5693ef93` on `codex/window-title-and-dual-sync-zoom-20261203`),
+confirming that the versioned main window title and dual-wavelength synchronized zoom both worked as expected,
+and authorized updating remote `main`.
+
+The accepted `MC_410T_MultiCard` tree is `4e4aa586199b6775a7d31d9adc06c4e7195c4c76`. Previous remote `main`
+`60ee19fc78570a2f0dda88c60acd63ec5693ef93` is a direct ancestor of `0889454`. Both `origin/main` and
+`origin/codex/window-title-and-dual-sync-zoom-20261203` fast-forward to the same top-level documentation-only
+descendant without a merge commit, force push, rebase, or history rewrite. The accepted production/test
+subtree is preserved unchanged. Task specification provenance lives on
+`origin/codex/task-docs:TASKS/主窗口标题版本化与双波长同步缩放_20261203-014500.md` (`dd758fc`). Historical remote refs
+and the execution workstation's divergent local `main` (`d3054d51e19570a6ef38774b8a82326738dce53b`) stay unchanged.
+
 ## Current branch roles
 
 | Branch | Role |
 |---|---|
-| main | Canonical source/docs; hardware-tested baseline covering ring exact FBP, R1–R8 reliability & diagnostic quotas, save/ring review fixes, operator log tiering, sidecar pause, and frontend zero-phase filter / head-spike sanitization (`c6f8bc1`) |
-| codex/operator-log-raw-sidecar-20261119 | Accepted integration branch (`c6f8bc1`); retained at the 2026-12-03 main closeout revision |
+| main | Canonical source/docs; hardware-tested baseline covering ring exact FBP, R1–R8 reliability & diagnostic quotas, save/ring review fixes, operator log tiering, sidecar pause, frontend zero-phase filter / head-spike sanitization (`c6f8bc1`), versioned main window title, and dual-wavelength synchronized zoom (`0889454`) |
+| codex/window-title-and-dual-sync-zoom-20261203 | Accepted UI/display integration branch (`0889454`); retained at the 2026-12-03 main closeout revision |
+| codex/operator-log-raw-sidecar-20261119 | Historical 2026-12-03 reliability/filter baseline (`60ee19f`); ancestor contained by main |
 | codex/save-ring-review-068e424-20261119 | Intermediate review-fix tip `44cc5e6`; ancestor contained by main |
 | codex/save-ring-review-followup-20261119 | Intermediate review-fix tip `068e424`; ancestor contained by main |
 | codex/r8-export-retention-20261118 | Diagnostic export isolation & LoopLog verification tip `33cebc2`; ancestor contained by main |
@@ -96,9 +113,10 @@ The user confirmed hardware acceptance of the lowpass/FilteredDAS/motor delivery
 see PROJECT_STATUS.md and CODEX_REPORTS/main-acceptance-20261104. The user confirmed hardware
 acceptance of the ring realtime delivery (`4c83ecf`) on 2026-11-07; see CODEX_REPORTS/ring-realtime-acceptance-20261107.
 On 2026-12-03 the user confirmed live hardware testing on `c6f8bc1` resolved the frontend filter head distortion
-and showed no issues in the accumulated post-`106fa5d` features within the tested scope. None of these
-integrations supply a formal Layer 2b `T_arr` measurement or establish hardware root-cause attribution for
-extra triggers or the head demodulation spike (`idx=1`).
+and showed no issues in the accumulated post-`106fa5d` features within the tested scope, and subsequently confirmed
+live hardware testing on `0889454` (`光声内窥实时成像系统-0889454`) for the versioned main window title and
+dual-wavelength synchronized zoom. None of these integrations supply a formal Layer 2b `T_arr` measurement or
+establish hardware root-cause attribution for extra triggers or the head demodulation spike (`idx=1`).
 
 ## Source of truth and development
 

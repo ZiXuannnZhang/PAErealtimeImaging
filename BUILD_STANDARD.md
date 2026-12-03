@@ -91,9 +91,15 @@ latest origin/main exact SHA，tracked-clean，重新 configure/build 并记录�
 
 2026-12-03 可靠性/日志/前端滤波接入：用户确认基于 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926`
 的实机测试中滤波失真问题已解决，且实现分支 `codex/operator-log-raw-sidecar-20261119` 上自 `106fa5d`
-以来的未验收功能均暂未发现问题，授权将 `c6f8bc1` 普通快进接入远端 `main`。
-已验收源码/BuildIdentity 为 `c6f8bc1d7396be0dc5ab9d0f8b92cda9060b7926`，
-`MC_410T_MultiCard` tree 为 `d76cbcb42a2ff8e66f4a58a97336f132d273df28`。
+以来的未验收功能均暂未发现问题，授权将 `c6f8bc1` 普通快进接入远端 `main`（`60ee19f`），保留历史追溯。
+
+2026-12-03 主窗口版本标识与双波长同步缩放接入：用户使用 `光声内窥实时成像系统-0889454`
+完成实机测试，确认双波长图像同步放大功能与主窗口标题版本化正常，授权将实现分支
+`codex/window-title-and-dual-sync-zoom-20261203` 普通快进接入远端 `main`。
+已验收源码/BuildIdentity 为 `0889454eb306520508fb74147aa15af76da38426`，
+`MC_410T_MultiCard` tree 为 `4e4aa586199b6775a7d31d9adc06c4e7195c4c76`。
+正式 tracked-clean 构建在最终 commit 重新 configure 后，主窗口标题栏自动呈现
+`光声内窥实时成像系统-<PAIMAGE_GIT_SHA前7位>`（脏树构建追加 `-dirty`），便于现场核对 BuildIdentity。
 默认构建目标仍为 latest `origin/main`；本次一级文档收尾不生成新二进制、不替换已验收 BuildIdentity。
 以后生成 `main` 新交付包仍须在最新 `origin/main` exact SHA、tracked-clean 状态下重新 configure/build 并记录独立 BuildIdentity。
 
