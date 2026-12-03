@@ -42,6 +42,11 @@ QJsonArray interfaceIdentity(const std::string& localIp){
 }
 }
 
+QString NetworkController::lookupAutoSaveRoundDirectory(quint64 measurementSession, quint64 roundGeneration) const
+{
+    return m_autoSaveCoordinator.peekRoundDirectory(measurementSession, roundGeneration);
+}
+
 bool NetworkController::createPaimageBackend(QString& error){
     paimage::Backend::Settings settings;
     // Single configuration source: AcqConfig.startupIdleMs decides the

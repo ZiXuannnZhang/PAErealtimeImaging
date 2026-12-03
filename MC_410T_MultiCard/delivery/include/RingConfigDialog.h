@@ -6,6 +6,7 @@
 #include "FrontendFilter.h"
 #include "RingTimevarLowpassConfig.h"
 #include "RingFbpSettings.h"
+#include "RingVideoConfig.h"
 #include "ring_recon_cuda.h"
 
 class ImagingController;
@@ -16,6 +17,8 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QTabWidget;
+class QGroupBox;
 
 // 环形扫描参数设定窗口（工作三：替代原环形扫描控制台）
 // “扫描参数”选项卡：采集与数据格式（采样率/采样深度只读，来源与线性一致）
@@ -52,6 +55,8 @@ public:
     // group 中读取已保存的前端滤波默认值。MainWindow 在弹窗尚未 lazy-create 时
     // 也经由此处取得同一份持久化值；无历史键时回退出厂默认。
     static frontend_filter::Config loadFrontendFilterDefaults();
+    static RingVideoConfig loadVideoRecordDefaults();
+    void setVideoSettingsOnly(bool videoOnly);
 
     // ══ 电机参数联动（LabVIEW → 本程序，只读消费端见 MotorScanLinkage）══
     // 联动状态行（“电机联动”标签文本；未联动/已联动/拒绝原因）。
@@ -73,6 +78,7 @@ signals:
     // RingReconCudaConfig / 不进 ring JSON / ImagingSvc；MainWindow 持有最新值
     // 并转发给 ImagingDisplayWindow::setDisplayMask（窗口未创建则缓存）。
     void displayMaskChanged(bool enabled, double radiusMm);
+    void videoRecordConfigChanged(const RingVideoConfig& config);
 
 protected:
     void showEvent(QShowEvent *event) override;   // 每次显示时套用记忆的大小
@@ -84,6 +90,9 @@ private:
     void saveDefaults();                  // 将当前参数保存为默认（底部“设为默认”按钮）
     // 前端滤波：启停开关与该路截止/阶数控件的 disabled 联动（数值保留不清空）。
     void syncFrontendFilterControls();
+    RingVideoConfig videoRecordConfig() const;
+    void setVideoRecordDraft(const RingVideoConfig& config);
+    void applyVideoRecordConfig();
 
     ImagingController *m_controller;
 
@@ -155,6 +164,7 @@ private:
         quint64 startupFilterCount;
         bool disableCountBoundary;
         frontend_filter::Config frontend;
+        bool operator==(const MeasurementConfig& other) const;
     };
     bool activateMeasurementConfig(const MeasurementConfig &config, QString *error);
     void publishMeasurementConfig(const MeasurementConfig &config);
@@ -170,6 +180,14 @@ private:
     // Apply/OK 成功后经 displayMaskChanged 下发（MainWindow → 显示窗口）。
     QDoubleSpinBox  *m_spnDisplayMaskRadiusMm;   // 显示掩膜半径(mm)，默认 6.57（环阵半径）
     QCheckBox       *m_chkDisplayMask;           // 启用显示掩膜（默认不勾=与现状一致）
+    QCheckBox *m_chkVideoRecord = nullptr;
+    QComboBox *m_cmbVideoResolution = nullptr;
+    QComboBox *m_cmbVideoFps = nullptr;
+    RingVideoConfig m_videoRecordAccepted;
+    QTabWidget *m_configTabs = nullptr;
+    QWidget *m_reconPage = nullptr;
+    QGroupBox *m_videoSettingsGroup = nullptr;
+    bool m_videoSettingsOnly = false;
     QLineEdit       *m_edtSosRadii;    // 分层声速边界 [mm]（空/0=单一声速，多个用逗号分隔）
     QLineEdit       *m_edtSosSpeeds;   // 各层声速 [m/s]（元素数=边界数+1，逗号分隔）
     QSpinBox        *m_spnMaskLen;

@@ -5,6 +5,7 @@
 #include "NetworkController.h"
 #include "ImagingController.h"
 #include "RingConfigDialog.h"
+#include "RingVideoRecorder.h"
 #include "RoundPolicySettings.h"
 #include "ImagingDisplayWindow.h"
 #include "RingBlockAssembler.h"
@@ -273,6 +274,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_chkRealtimeImaging(nullptr)
     , m_grpImaging(nullptr)
 {
+    m_ringVideoConfig = RingConfigDialog::loadVideoRecordDefaults();
     // 0xFFFF 保证触发序号从 0 开始时首触发不被去重跳过
     for (int i = 0; i < MAX_CARDS; ++i) m_lastFeedSeq[i] = 0xFFFF;
     for (int c = 0; c < CARDS_PER_DISPLAY_GROUP; ++c)
@@ -538,6 +540,8 @@ MainWindow::MainWindow(QWidget *parent)
                     owner->m_timeoutPresentation.publish(measurementSession, roundGeneration,
                         win->capturePngRender(win->lastSeq()));
                 }
+                if (owner->m_ringVideoConfig.enabled)
+                    owner->submitRingVideoFrame(round, image1, image2, roundComplete);
                 if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
                 owner->updateRingImagingStatus();
                 if (roundComplete)
@@ -735,6 +739,7 @@ MainWindow::MainWindow(QWidget *parent)
             m_chkRealtimeImaging->setChecked(false);
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
+            finalizeRingVideo(QStringLiteral("imaging_stopped"));
             m_imagingEnabled = false;
             m_lblImagingStatus->setText(QStringLiteral("成像已停止"));
         }
@@ -820,6 +825,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    m_ringVideoRecorder.reset();
     m_imagingServiceReady.store(false, std::memory_order_release);
     settlePendingTerminalPngs(QStringLiteral("application_closed"));
     QMetaObject::invokeMethod(m_pngControl, [this] { closePngDelivery(); }, Qt::BlockingQueuedConnection);
@@ -2057,6 +2063,7 @@ void MainWindow::onStartListenClicked()
                 ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
                 ui->btnToggleSave->style()->polish(ui->btnToggleSave);
                 m_reconSaveEnabled = false;   // 重建图像保存随监听停止而关闭
+                finalizeRingVideo(QStringLiteral("listen_stopped"));
         syncTimeoutPngSettings();
                 m_autoSavePresentation.reset();
                 {
@@ -2288,6 +2295,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             QMetaObject::invokeMethod(this, [this, source, event, uiBefore, autoCommit,
                                              hasAutoCommit, captured, resetFailed] {
                 if (m_netController != source) return;
+                if (m_ringVideoConfig.enabled && m_ringVideoRecorder && event.roundGeneration > 0)
+                    m_ringVideoRecorder->finalizeRound({event.measurementSession, event.roundGeneration - 1});
                 updateRingImagingStatus();
                 if (hasAutoCommit && !autoCommit.failed)
                     applyAutoSaveCommitToUi(autoCommit);
@@ -2395,6 +2404,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     connect(m_netController, &NetworkController::measurementStopped,
             this, [this](const QString& sessionId, bool) {
         m_isMeasuring = false;
+        finalizeRingVideo(QStringLiteral("measurement_stopped"));
         freezeMeasurementConfig(false);
         setBtnText(ui->btnStartMeasure, "开始测量");
         ui->btnStartMeasure->setProperty("state", QVariant());
@@ -2624,6 +2634,7 @@ void MainWindow::onToggleSaveClicked()
         ui->edtTriggersPerFile->setEnabled(true);
         ui->edtFileSuffix->setEnabled(true);
         m_reconSaveEnabled = false;   // 停止保存时同时停止重建图像保存
+        finalizeRingVideo(QStringLiteral("save_stopped"));
         syncTimeoutPngSettings();
         logMessage("已请求停止保存");
     } else {
@@ -2747,6 +2758,7 @@ void MainWindow::queueAutoSaveFailure(const AutoSaveCommit& commit, NetworkContr
 
         source->stopSaving();
         source->disableAutoSave();
+        finalizeRingVideo(QStringLiteral("save_stopped"));
         m_autoSaveEnabled = false;
         m_reconSaveEnabled = false;
         syncTimeoutPngSettings();
@@ -2832,6 +2844,7 @@ void MainWindow::onAutoSaveToggled(bool checked)
         initAutoSaveSavers();
         logMessage(QString("自动保存已开启：基线目录 %1").arg(base));
     } else {
+        finalizeRingVideo(QStringLiteral("save_stopped"));
         m_autoSaveEnabled = false;
         // 先关闭本次接纳。写端继续按该请求的目录结算既有数据。
         if (m_netController) {
@@ -2953,6 +2966,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
         }
     } else {
         // 停止成像
+        finalizeRingVideo(QStringLiteral("imaging_stopped"));
         m_chkRealtimeImaging->setEnabled(false);
         stopRingFeedWorker();
         // 取消勾选时清除参数变更的自动重启意图，避免停止过程中服务又自动重启、
@@ -2996,8 +3010,12 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
 
 void MainWindow::setImagingParamControlsEnabled(bool enable)
 {
-    if (m_btnImagingConfig)
-        m_btnImagingConfig->setEnabled(enable && (!m_chkRealtimeImaging || !m_chkRealtimeImaging->isChecked()));
+    if (m_btnImagingConfig) {
+        const bool realtimeChecked = m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
+        const bool videoSettings = m_ringVideoConfig.enabled && realtimeChecked &&
+            m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1;
+        m_btnImagingConfig->setEnabled((enable && !realtimeChecked) || videoSettings);
+    }
     enable = enable && !m_measurementConfigFrozen;
     if (ui->edtDataTime)    ui->edtDataTime->setEnabled(enable);
     if (ui->edtADelay)      ui->edtADelay->setEnabled(enable);
@@ -3353,6 +3371,7 @@ void MainWindow::onUpdateStatistics()
             ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
             ui->btnToggleSave->style()->polish(ui->btnToggleSave);
             m_reconSaveEnabled = false;
+            finalizeRingVideo(QStringLiteral("save_stopped"));
         syncTimeoutPngSettings();
             logMessage("警告：数据保存已意外停止，请检查磁盘空间");
         }
@@ -4228,6 +4247,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (m_closing) return;
     m_closing = true;
     m_restartRingOnSvcStop = false;
+    if (m_ringVideoRecorder && !m_ringVideoRecorder->stopped()) {
+        m_ringVideoClosePending = true;
+        m_ringVideoRecorder->requestShutdown();
+        pollRingVideoClose(QDeadlineTimer(RingVideoRecorder::kShutdownGraceMs, Qt::PreciseTimer));
+    }
     const QDeadlineTimer pngDeadline(ring_png::kShutdownGraceMs, Qt::PreciseTimer);
     QMetaObject::invokeMethod(m_pngControl, [this, pngDeadline] {
         const auto remaining = pngDeadline.remainingTime();
@@ -4285,8 +4309,24 @@ void MainWindow::finishWindowClose()
         }
         return;
     }
+    if (m_ringVideoClosePending) return;
     m_closeReady = true;
     QApplication::quit();
+}
+
+void MainWindow::pollRingVideoClose(QDeadlineTimer deadline)
+{
+    if (m_ringVideoRecorder->stopped() || deadline.hasExpired()) {
+        if (!m_ringVideoRecorder->stopped()) {
+            recordDiagnosticAction(QStringLiteral("ring_video_failed"),
+                                   {{QStringLiteral("result"), QStringLiteral("shutdown_timeout")}});
+            logMessage(QStringLiteral("实时成像视频封口超时"));
+        }
+        m_ringVideoClosePending = false;
+        finishWindowClose();
+        return;
+    }
+    QTimer::singleShot(25, Qt::PreciseTimer, this, [this, deadline] { pollRingVideoClose(deadline); });
 }
 
 // =====================================================================
@@ -4336,6 +4376,14 @@ void MainWindow::ensureRingConfigDialog()
     connect(m_ringConfigDialog, &RingConfigDialog::roundTimeoutChanged, this, [this](double seconds) {
         if (m_netController) m_netController->setPhysicalRoundTimeout(seconds);
     });
+    connect(m_ringConfigDialog, &RingConfigDialog::videoRecordConfigChanged,
+            this, [this](const RingVideoConfig& config) {
+        if (m_ringVideoConfig == config) return;
+        m_ringVideoConfig = config;
+        if (m_ringVideoRecorder) m_ringVideoRecorder->setConfig(config);
+        if (m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked())
+            setImagingParamControlsEnabled(false);
+    });
     // 显示掩膜（工作一，仅显示层）：持有最新值；显示窗口已存在则即时下发，
     // 未创建则缓存（创建窗口时注入）。applyConfig 每次成功都会发出该信号，
     // 顺带重推网格几何（fov/nx 变更后下一帧生效）。
@@ -4372,9 +4420,14 @@ void MainWindow::onImagingConfigClicked()
     // 成像方式=环形扫描时，成像参数按钮打开环形扫描参数设定窗口
     if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
         ensureRingConfigDialog();
-        m_ringConfigDialog->setAcquisitionParams(
-            m_sampleIntervalNs, ui->edtDataTime->text().toInt());
+        const bool videoOnly = m_ringVideoConfig.enabled &&
+            ((m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked()) ||
+             (m_imagingController && m_imagingController->hasActiveService()));
+        if (videoOnly) m_ringConfigDialog->setVideoSettingsOnly(true);
+        else m_ringConfigDialog->setAcquisitionParams(
+                m_sampleIntervalNs, ui->edtDataTime->text().toInt());
         m_ringConfigDialog->exec();
+        if (videoOnly) m_ringConfigDialog->setVideoSettingsOnly(false);
         return;
     }
 
@@ -4940,6 +4993,7 @@ void MainWindow::onImagingStarted()
 
 void MainWindow::onImagingStopped()
 {
+    finalizeRingVideo(QStringLiteral("imaging_stopped"));
     // 保存当前像素图色条范围（切回频率颜色图前）并持久化
     if (m_colorMap) {
         m_pixelColorRange = m_colorMap->dataRange();
@@ -5051,6 +5105,7 @@ void MainWindow::onImagingImageReady(const QImage &image, int seq)
 
 void MainWindow::onImagingError(const QString &error)
 {
+    finalizeRingVideo(QStringLiteral("imaging_stopped"));
     m_imagingServiceReady.store(false, std::memory_order_release);
     settlePendingTerminalPngs(QStringLiteral("service_error"));
     if (m_imagingBypass) m_imagingBypass->setServiceReady(false);
@@ -5793,4 +5848,79 @@ void MainWindow::prepareRingMeasurement(quint64 session)
 void MainWindow::syncTimeoutPngSettings()
 {
     m_timeoutPresentation.configure(m_reconSaveEnabled, m_reconSaveDir, m_reconSaveSuffix);
+}
+
+void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage& image532,
+                                      const QImage& image1064, bool roundComplete)
+{
+    if (!m_ringVideoConfig.enabled || m_closing || !m_isMeasuring || !m_netController ||
+        !m_netController->isSaving() || !m_chkRealtimeImaging->isChecked() ||
+        (!m_autoSaveEnabled && !m_reconSaveEnabled)) return;
+
+    QString directory;
+    if (m_autoSaveEnabled) {
+        if (!m_netController->autoSaveEnabled()) return;
+        const auto request = m_netController->autoSaveRequestId();
+        if (m_ringVideoDirectoryRound == round && m_ringVideoDirectoryRequest == request) {
+            directory = m_ringVideoDirectory;
+        } else {
+            const auto bound = m_netController->lookupAutoSaveRoundDirectory(
+                round.measurementSession, round.roundGeneration);
+            if (bound.isEmpty()) return;
+            directory = QDir(bound).filePath(QStringLiteral("recon_png"));
+            m_ringVideoDirectoryRound = round;
+            m_ringVideoDirectoryRequest = request;
+            m_ringVideoDirectory = directory;
+        }
+    } else {
+        directory = m_reconSaveDir;
+    }
+    if (directory.isEmpty()) return;
+
+    try {
+        if (!m_ringVideoRecorder) {
+            m_ringVideoRecorder = std::make_unique<RingVideoRecorder>([this](RingVideoRecorder::Result result) {
+                QMetaObject::invokeMethod(this, [this, result = std::move(result)] {
+                    const auto& a = result.tracks[0];
+                    const auto& b = result.tracks[1];
+                    const bool saved = result.saved();
+                    if (auto* recorder = DiagnosticRecorder::instance()) {
+                        recorder->recordEvent(QStringLiteral("ui.action"),
+                            saved ? QStringLiteral("ring_video_saved") : QStringLiteral("ring_video_failed"),
+                            saved ? DiagnosticRecorder::Severity::Info : DiagnosticRecorder::Severity::Warning,
+                            {{"source", "ui"},
+                             {"measurementSession", QString::number(result.round.measurementSession)},
+                             {"roundGeneration", QString::number(result.round.roundGeneration)},
+                             {"directory", result.directory}, {"resolution", result.config.resolution},
+                             {"fps", result.config.fps}, {"wallDurationMs", result.wallDurationMs},
+                             {"inputFrames", result.inputFrames}, {"overwrittenInputFrames", result.overwrittenInputFrames},
+                             {"droppedInputFrames", result.droppedInputFrames}, {"catchUpLimits", result.catchUpLimits},
+                             {"wallClockResets", result.wallClockResets}, {"reason", result.reason},
+                             {"result", saved ? QStringLiteral("saved") : QStringLiteral("failed")},
+                             {"path532nm", a.path}, {"path1064nm", b.path}, {"frames532nm", a.frames},
+                             {"frames1064nm", b.frames}, {"error532nm", a.error}, {"error1064nm", b.error}});
+                    }
+                    if (!saved)
+                        logMessage(QStringLiteral("实时成像视频保存失败 · 会话 %1 轮次 %2 · %3")
+                            .arg(result.round.measurementSession).arg(result.round.roundGeneration)
+                            .arg(a.error.isEmpty() ? b.error : a.error));
+                }, Qt::QueuedConnection);
+            });
+            m_ringVideoRecorder->setConfig(m_ringVideoConfig);
+        }
+        m_ringVideoRecorder->submitFrame(round, directory, m_reconSaveSuffix, image532, image1064, roundComplete);
+    } catch (...) {
+        recordDiagnosticAction(QStringLiteral("ring_video_failed"),
+                               {{QStringLiteral("result"), QStringLiteral("submit_video_exception")}});
+        logMessage(QStringLiteral("实时成像视频无法接收图像"));
+    }
+}
+
+void MainWindow::finalizeRingVideo(const QString& reason)
+{
+    if (!m_ringVideoConfig.enabled || !m_ringVideoRecorder) return;
+    m_ringVideoRecorder->finalizeActive(reason);
+    m_ringVideoDirectory.clear();
+    m_ringVideoDirectoryRound = {};
+    m_ringVideoDirectoryRequest = 0;
 }

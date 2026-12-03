@@ -32,6 +32,7 @@
 #include <QMessageBox>
 #include <QFileDialog>
 #include <algorithm>
+#include <tuple>
 
 namespace {
 
@@ -113,6 +114,26 @@ const QString kKeyFeHpOrder    = QStringLiteral("feHpOrder");
 const QString kKeyFeLpEnable   = QStringLiteral("feLpEnable");
 const QString kKeyFeLpCutoff   = QStringLiteral("feLpCutoffMhz");
 const QString kKeyFeLpOrder    = QStringLiteral("feLpOrder");
+const QString kKeyVideoEnabled = QStringLiteral("ringVideoEnabled");
+const QString kKeyVideoResolution = QStringLiteral("ringVideoResolution");
+const QString kKeyVideoFps = QStringLiteral("ringVideoFps");
+
+RingVideoConfig readVideoDefaults(const QSettings& settings)
+{
+    const RingVideoConfig defaults;
+    return RingVideoConfig{
+        settings.value(kKeyVideoEnabled, defaults.enabled).toBool(),
+        settings.value(kKeyVideoResolution, defaults.resolution).toInt(),
+        settings.value(kKeyVideoFps, defaults.fps).toInt()
+    }.normalized();
+}
+
+void writeVideoDefaults(QSettings& settings, const RingVideoConfig& video)
+{
+    settings.setValue(kKeyVideoEnabled, video.enabled);
+    settings.setValue(kKeyVideoResolution, video.resolution);
+    settings.setValue(kKeyVideoFps, video.fps);
+}
 }  // namespace
 
 RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *parent)
@@ -128,6 +149,7 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     restoreDefaults();
     m_timevarAccepted = timevarConfig();
     m_fbpAccepted=fbpSettings();
+    m_videoRecordAccepted = videoRecordConfig();
 
     // 记忆上次关闭前的大小
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
@@ -140,7 +162,7 @@ void RingConfigDialog::buildUi()
 {
     auto *root = new QVBoxLayout(this);
 
-    auto *tabs = new QTabWidget(this);
+    auto *tabs = m_configTabs = new QTabWidget(this);
     root->addWidget(tabs);
 
     // ══ 扫描参数：采集与数据格式 + 通道勾选与扇区 ══
@@ -329,7 +351,7 @@ void RingConfigDialog::buildUi()
     tabs->addTab(scanScroll, "扫描参数");
 
     // ══ 重建参数：成像网格与DAS + 声速模型 + 预处理 + 显示 ══
-    auto *reconPage = new QWidget;
+    auto *reconPage = m_reconPage = new QWidget;
     auto *reconLayout = new QVBoxLayout(reconPage);
 
     auto *grpGrid = new QGroupBox("成像网格与重建");
@@ -383,6 +405,31 @@ void RingConfigDialog::buildUi()
     fGrid->addRow("", applyMask);
     connect(applyMask, &QPushButton::clicked, this, &RingConfigDialog::applyDisplayMask);
     reconLayout->addWidget(grpGrid);
+
+    m_videoSettingsGroup = new QGroupBox(QStringLiteral("实时成像视频"));
+    auto *videoRow = new QHBoxLayout(m_videoSettingsGroup);
+    m_chkVideoRecord = new QCheckBox(QStringLiteral("保存实时成像视频"));
+    m_chkVideoRecord->setObjectName(kKeyVideoEnabled);
+    m_videoSettingsGroup->setToolTip(QStringLiteral(
+        "勾选并开启手动保存或自动保存后，每轮按实际时间录制 532nm 和 1064nm 两个独立 MP4，"
+        "保存在对应轮次的 recon_png 文件夹。未勾选时关闭录制。"));
+    m_cmbVideoResolution = new QComboBox;
+    m_cmbVideoResolution->setObjectName(kKeyVideoResolution);
+    m_cmbVideoResolution->setAccessibleName(QStringLiteral("视频分辨率"));
+    for (int edge : RingVideoConfig::resolutions)
+        m_cmbVideoResolution->addItem(QStringLiteral("%1×%1").arg(edge), edge);
+    m_cmbVideoFps = new QComboBox;
+    m_cmbVideoFps->setObjectName(kKeyVideoFps);
+    m_cmbVideoFps->setAccessibleName(QStringLiteral("视频帧率"));
+    for (int fps : RingVideoConfig::frameRates)
+        m_cmbVideoFps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
+    videoRow->addWidget(m_chkVideoRecord);
+    videoRow->addWidget(m_cmbVideoResolution);
+    videoRow->addWidget(m_cmbVideoFps);
+    videoRow->addStretch();
+    connect(m_chkVideoRecord, &QCheckBox::toggled, m_cmbVideoResolution, &QWidget::setEnabled);
+    connect(m_chkVideoRecord, &QCheckBox::toggled, m_cmbVideoFps, &QWidget::setEnabled);
+    reconLayout->addWidget(m_videoSettingsGroup);
 
     auto *grpEnhance = new QGroupBox("重建增强");
     auto *fEnhance = new QFormLayout(grpEnhance);
@@ -532,9 +579,14 @@ void RingConfigDialog::buildUi()
 
     connect(m_btnSaveDefault, &QPushButton::clicked, this, &RingConfigDialog::saveDefaults);
     connect(m_btnRestore, &QPushButton::clicked, this, &RingConfigDialog::restoreDefaults);
-    connect(m_btnApply, &QPushButton::clicked, this, [this]() { applyConfig(); });
-    connect(m_btnOk, &QPushButton::clicked, this, [this]() {
-        if (applyConfig()) accept();
+    const auto apply = [this] {
+        if (!m_videoSettingsOnly) return applyConfig();
+        applyVideoRecordConfig();
+        return true;
+    };
+    connect(m_btnApply, &QPushButton::clicked, this, apply);
+    connect(m_btnOk, &QPushButton::clicked, this, [this, apply] {
+        if (apply()) accept();
     });
     connect(m_btnCancel, &QPushButton::clicked, this, &QDialog::reject);
 }
@@ -567,6 +619,10 @@ void RingConfigDialog::setAcquisitionParams(double sampleIntervalNs, int acqTime
 
 void RingConfigDialog::restoreDefaults()
 {
+    if (m_videoSettingsOnly) {
+        setVideoRecordDraft(loadVideoRecordDefaults());
+        return;
+    }
     // 采样率/采样深度不参与恢复默认：数据来源固定为线性采集参数
     // 优先使用“设为默认”保存的参数；未保存过则回退到出厂硬编码默认值
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
@@ -618,6 +674,7 @@ void RingConfigDialog::restoreDefaults()
     // 无历史键时回退出厂默认（不启用、6.57mm）。
     m_chkDisplayMask->setChecked(val("displayMaskEnabled", false).toBool());
     m_spnDisplayMaskRadiusMm->setValue(val("displayMaskRadiusMm", 6.57).toDouble());
+    setVideoRecordDraft(readVideoDefaults(s));
     m_edtSosRadii->setText(val("sosRadii", "0").toString());
     m_edtSosSpeeds->setText(val("sosSpeeds", "1490,1540").toString());
     // 双波长延时截断已改为每通道独立：旧全局键 sysDelay1/sysDelay2 作为各通道迁移回退值
@@ -649,6 +706,13 @@ void RingConfigDialog::restoreDefaults()
 
 void RingConfigDialog::saveDefaults()
 {
+    if (m_videoSettingsOnly) {
+        QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
+        settings.beginGroup(QStringLiteral("RingConfigDialog/Defaults"));
+        writeVideoDefaults(settings, videoRecordConfig());
+        settings.sync();
+        return;
+    }
     QString draftError;
     if (!validateDraft(&draftError)) {
         QMessageBox::warning(this,"参数错误",draftError); return;
@@ -680,6 +744,7 @@ void RingConfigDialog::saveDefaults()
     // 显示掩膜（工作一）与其他默认参数同一次“设为默认”落盘（同一 Defaults group）
     s.setValue("displayMaskEnabled", m_chkDisplayMask->isChecked());
     s.setValue("displayMaskRadiusMm", m_spnDisplayMaskRadiusMm->value());
+    writeVideoDefaults(s, videoRecordConfig());
     s.setValue("sosRadii", m_edtSosRadii->text());
     s.setValue("sosSpeeds", m_edtSosSpeeds->text());
     for (int c = 0; c < 8; ++c) {
@@ -796,6 +861,7 @@ void RingConfigDialog::reject()
 {
     setFbpDraft(m_fbpAccepted);
     setTimevarDraft(m_timevarAccepted);
+    setVideoRecordDraft(m_videoRecordAccepted);
     QDialog::reject();
 }
 void RingConfigDialog::editTimevarAdvanced()
@@ -868,6 +934,37 @@ void RingConfigDialog::sysDelayPerChannel(int out[8][2]) const
             out[c][w] = m_spnSysDelayCh[c][w]->value();
 }
 
+bool RingConfigDialog::MeasurementConfig::operator==(const MeasurementConfig& other) const
+{
+    // Compare the fields populated by config() and prepareMeasurement().
+    const auto fields = [](const RingReconCudaConfig& c) {
+        return std::tie(c.sampDepth, c.reconDepth, c.daqHz, c.radius, c.multiRadius,
+            c.spliceMode, c.spliceBlendDeg, c.shiftWL2, c.alinesPerFrame, c.alinesPerBlock,
+            c.enabledChannelCount, c.alinesPerChannelPerBlock, c.alinesPerChannelPerFrame,
+            c.sectorStartDeg, c.sectorCcw, c.triggerWlOdd, c.timeoutResetSec,
+            c.soundSpeedRadiiCount, c.soundSpeedsCount, c.fov, c.gridSize, c.fovDeg,
+            c.fovTheta0Deg, c.interpolation, c.dbrSigRemove, c.maskLength, c.singalImpair, c.delayCut);
+    };
+    const auto equalArray = [](const auto& a, const auto& b) {
+        return std::equal(std::begin(a), std::end(a), std::begin(b));
+    };
+    if (fields(ring) != fields(other.ring) ||
+        !equalArray(ring.enabledChannels, other.ring.enabledChannels) ||
+        !equalArray(ring.radiusPerChannel, other.ring.radiusPerChannel) ||
+        !equalArray(ring.soundSpeedRadii, other.ring.soundSpeedRadii) ||
+        !equalArray(ring.soundSpeeds, other.ring.soundSpeeds) ||
+        !equalArray(ring.imValue, other.ring.imValue) ||
+        !equalArray(ring.sysDelay, other.ring.sysDelay) ||
+        startupFilterCount != other.startupFilterCount ||
+        disableCountBoundary != other.disableCountBoundary || frontend != other.frontend)
+        return false;
+    for (int channel = 0; channel < 8; ++channel) {
+        if (!equalArray(delays[channel], other.delays[channel])) return false;
+    }
+    return ring_timevar::toJson(timevar) == ring_timevar::toJson(other.timevar) &&
+           ring_fbp_settings::toJson(fbp) == ring_fbp_settings::toJson(other.fbp);
+}
+
 bool RingConfigDialog::applyConfig(QString *error)
 {
     if (!m_controller) return false;
@@ -930,6 +1027,13 @@ bool RingConfigDialog::applyConfig(QString *error)
     MeasurementConfig requested{config(), timevarConfig(), fbpSettings(), {},
         startupFilterTriggerCount(), disableCountBoundary(), frontendFilterConfig()};
     sysDelayPerChannel(requested.delays);
+    if (!(videoRecordConfig() == m_videoRecordAccepted) && !m_measurementConfigPending &&
+        m_controller->isRingMode() && m_requestedMeasurementConfig &&
+        *m_requestedMeasurementConfig == requested) {
+        applyDisplayMask();
+        applyVideoRecordConfig();
+        return true;
+    }
     if (!m_measurementConfigFrozen &&
         !activateMeasurementConfig(requested, &draftError))
         return rejectConfig(draftError);
@@ -940,6 +1044,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
     applyDisplayMask();
+    applyVideoRecordConfig();
     return true;
 }
 
@@ -1096,6 +1201,44 @@ frontend_filter::Config RingConfigDialog::loadFrontendFilterDefaults()
     cfg.lpOrder     = val(kKeyFeLpOrder, 2).toInt();
     s.endGroup();
     return cfg;
+}
+
+RingVideoConfig RingConfigDialog::loadVideoRecordDefaults()
+{
+    QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
+    settings.beginGroup(QStringLiteral("RingConfigDialog/Defaults"));
+    return readVideoDefaults(settings);
+}
+
+RingVideoConfig RingConfigDialog::videoRecordConfig() const
+{
+    return {m_chkVideoRecord->isChecked(), m_cmbVideoResolution->currentData().toInt(),
+            m_cmbVideoFps->currentData().toInt()};
+}
+
+void RingConfigDialog::setVideoRecordDraft(const RingVideoConfig& config)
+{
+    m_chkVideoRecord->setChecked(config.enabled);
+    m_cmbVideoResolution->setCurrentIndex(m_cmbVideoResolution->findData(config.resolution));
+    m_cmbVideoFps->setCurrentIndex(m_cmbVideoFps->findData(config.fps));
+    m_cmbVideoResolution->setEnabled(config.enabled);
+    m_cmbVideoFps->setEnabled(config.enabled);
+}
+
+void RingConfigDialog::applyVideoRecordConfig()
+{
+    m_videoRecordAccepted = videoRecordConfig();
+    emit videoRecordConfigChanged(m_videoRecordAccepted);
+}
+
+void RingConfigDialog::setVideoSettingsOnly(bool videoOnly)
+{
+    m_videoSettingsOnly = videoOnly;
+    m_configTabs->setTabEnabled(0, !videoOnly);
+    for (auto* group : m_reconPage->findChildren<QGroupBox*>(QString(), Qt::FindDirectChildrenOnly)) {
+        if (group != m_videoSettingsGroup) group->setEnabled(!videoOnly);
+    }
+    if (videoOnly) m_configTabs->setCurrentIndex(1);
 }
 
 void RingConfigDialog::showEvent(QShowEvent *event)

@@ -2,6 +2,7 @@
 #define MAINWINDOW_H
 #include "TimeoutPresentation.h"
 #include "RingPngWriter.h"
+#include "RingVideoConfig.h"
 
 #include <QMainWindow>
 #include <QTimer>
@@ -51,6 +52,8 @@ class MainWindow;
 class NetworkController;
 class ImagingController;
 class RingConfigDialog;
+class RingVideoRecorder;
+class QDeadlineTimer;
 class ImagingDisplayWindow;
 class RingBlockAssembler;
 class ImagingBypass;
@@ -372,6 +375,7 @@ private:
     void finishNetworkClose();
     void finishImagingClose();
     void finishWindowClose();
+    void pollRingVideoClose(QDeadlineTimer deadline);
     QThreadPool m_previewRenderPool;
     QThreadPool m_timeoutPngPool;
     QThreadPool m_terminalRenderPool;
@@ -424,6 +428,15 @@ private:
     bool    m_reconSaveEnabled = false;
     QString m_reconSaveDir;
     QString m_reconSaveSuffix;
+    void submitRingVideoFrame(paimage::RoundIdentity round, const QImage& image532,
+                              const QImage& image1064, bool roundComplete);
+    void finalizeRingVideo(const QString& reason);
+    RingVideoConfig m_ringVideoConfig;
+    std::unique_ptr<RingVideoRecorder> m_ringVideoRecorder;
+    paimage::RoundIdentity m_ringVideoDirectoryRound;
+    quint64 m_ringVideoDirectoryRequest = 0;
+    QString m_ringVideoDirectory;
+    bool m_ringVideoClosePending = false;
 
     // 显示掩膜缓存（工作一）：对话框 displayMaskChanged 信号的最新值；显示窗口
     // 未创建时缓存、创建后注入。仅显示层，不进 RingReconCudaConfig/JSON/ImagingSvc。

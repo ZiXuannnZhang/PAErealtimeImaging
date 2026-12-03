@@ -21,6 +21,7 @@
 #include "PaimageAcquisition/SourceCore.h"
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileDialog>
 #include <QPushButton>
@@ -48,6 +49,13 @@
 int runReceiverForTest(int argc, char** argv, const std::function<void(MainWindow&)>& configureWindow);
 static void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+static bool videoModulesUnloaded() {
+    return !GetModuleHandleW(L"mfplat.dll") && !GetModuleHandleW(L"mfreadwrite.dll");
+}
+static void checkNoVideoFiles(const QString& root) {
+    QDirIterator files(root, {"*.mp4", "*.mp4.tmp"}, QDir::Files, QDirIterator::Subdirectories);
+    check(!files.hasNext(), "default capture created an MP4 or video temporary file");
 }
 static void checkWindowTitle(const MainWindow& window) {
     const QString sha = QString::fromLatin1(PAIMAGE_GIT_SHA).trimmed();
@@ -500,6 +508,12 @@ public:
     }
 
     static void pngShutdownChild(MainWindow& window, const QString& directory, const QString& scenario) {
+        check(!window.m_ringVideoConfig.enabled && !window.m_ringVideoRecorder && videoModulesUnloaded(),
+              "default receiver started a video backend");
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, &window, [&window, directory] {
+            if (!window.m_ringVideoRecorder && !window.m_ringVideoClosePending && videoModulesUnloaded())
+                writeMarker(QDir(directory), "video-isolated");
+        });
         using Mode = ring_png::Channel::TestMode;
         const bool timeout = scenario.startsWith("timeout-");
         const bool deadline = scenario.endsWith("-deadline");
@@ -718,6 +732,8 @@ public:
                     fields.value("failed") == QStringLiteral("0") &&
                     fields.value("discarded") == QStringLiteral("0"))
                     ++rawConfirmations;
+                check(!event.value("message").toString().startsWith("ring_video_"),
+                      "default receiver emitted a video event");
                 if (fields.value("requestId").toString() != "782") continue;
                 ++matched;
                 check(fields.value("result").toString() == expected, "PNG has expected terminal outcome");
@@ -733,6 +749,10 @@ public:
             const auto pngs = QDir(output.path()).entryList({"*.png"}, QDir::Files);
             check(pngs.size() == (expected == "saved" ? 2 : expected == "writer_exited_unconfirmed" ? 1 : 0),
                   "published files match the receipt");
+            check(QFile::exists(output.filePath("video-isolated")), "default close started a video backend or wait");
+            checkNoVideoFiles(output.path());
+            if (!info.value("rawDirectory").toString().isEmpty())
+                checkNoVideoFiles(info.value("rawDirectory").toString());
             std::cout << "PASS " << scenario.toStdString() << " [" << expected.toStdString()
                       << ", close " << hostMs << " ms]" << std::endl;
         }
@@ -1144,6 +1164,8 @@ public:
             check(!operatorLog.contains("[RingInput]") && !operatorLog.contains("[RingSHMObs]") &&
                   !operatorLog.contains(QStringLiteral("自动保存会话目录")),
                   "real listener, save and reconstruction counters stay out of the operator log");
+            check(!window.m_ringVideoRecorder && videoModulesUnloaded(), "default listener/PNG chain started video");
+            checkNoVideoFiles(save.path());
         }
         QFile::remove(paimageSettingsPath());
         std::cout << "PASS listener restart, exact FBP with optional calibration and raw/PNG delivery during GUI pause\n";
@@ -1330,6 +1352,36 @@ public:
             start();
             check(controller.ringConfig().sampDepth == 1500 && controller.ringTimevarConfig().p2 == 1400,
                   "corrected parameters not accepted");
+            const auto lifecycle = controller.serviceLifecycleToken();
+            auto* video = widget<QCheckBox>(dialog, "ringVideoEnabled");
+            video->setChecked(true);
+            QString videoError;
+            check(dialog.applyConfig(&videoError) && window.m_ringVideoConfig.enabled &&
+                  window.m_btnImagingConfig->isEnabled() && !depth->isEnabled() &&
+                  controller.serviceLifecycleToken() == lifecycle &&
+                  controller.ringConfig().sampDepth == 1500,
+                  "video-only apply restarted ImagingSvc or unlocked reconstruction");
+            bool videoOnlyControls = false;
+            QTimer::singleShot(0, &dialog, [&] {
+                auto* resolution = widget<QComboBox>(dialog, "ringVideoResolution");
+                videoOnlyControls = resolution->isEnabled() &&
+                    !widget<QComboBox>(dialog, "ringReconAlgorithm")->isEnabled();
+                resolution->setCurrentIndex(0);
+                video->setChecked(false);
+                for (auto* button : dialog.findChildren<QPushButton*>()) {
+                    if (button->text() == QStringLiteral("确定")) {
+                        button->click();
+                        return;
+                    }
+                }
+                dialog.reject();
+            });
+            window.m_btnImagingConfig->click();
+            check(videoOnlyControls && window.m_ringVideoConfig == RingVideoConfig{false, 640, 30} &&
+                  controller.serviceLifecycleToken() == lifecycle && controller.isRunning() &&
+                  !window.m_btnImagingConfig->isEnabled() && !window.m_ringVideoRecorder &&
+                  videoModulesUnloaded(), "live video controls affected ImagingSvc or activated an unsaved recording");
+            std::cout << "PASS video-only controls preserve the real ImagingSvc lifecycle and lock\n";
             stop();
             std::cout << "PASS corrected parameters -> normal startup/stop\n";
 
@@ -1550,6 +1602,7 @@ int main(int argc, char** argv) {
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     try {
+        check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
         if (app.arguments().contains("--png-production-smoke"))
             MainWindowStartIntegrationTest::pngShutdown(true);
         else if (app.arguments().contains("--png-shutdown"))
@@ -1562,6 +1615,8 @@ int main(int argc, char** argv) {
             MainWindowStartIntegrationTest::operatorLog();
         else
             MainWindowStartIntegrationTest::run();
+        check(videoModulesUnloaded(), "MainWindow integration unexpectedly loaded MF");
+        std::cout << "PASS MainWindow video backend stayed unloaded\n";
         return 0;
     }
     catch (const std::exception& e) { std::cerr << "FAIL " << e.what() << '\n'; return 1; }

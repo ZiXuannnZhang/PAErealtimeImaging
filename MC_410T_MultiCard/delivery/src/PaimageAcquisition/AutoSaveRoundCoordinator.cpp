@@ -473,6 +473,16 @@ AutoSaveRoundCoordinator::ResolveResult AutoSaveRoundCoordinator::resolveRound(
     return result;
 }
 
+QString AutoSaveRoundCoordinator::peekRoundDirectory(std::uint64_t measurementSession,
+                                                    std::uint64_t roundGeneration) const
+{
+    const auto key = makeRoundKey(measurementSession, roundGeneration);
+    const std::unique_lock<std::mutex> lock(*mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return {};
+    const auto binding = roundBindings_.constFind(key);
+    return binding == roundBindings_.constEnd() ? QString{} : directories_->value(binding.value());
+}
+
 std::uint64_t AutoSaveRoundCoordinator::currentGeneration() const noexcept
 {
     return currentGeneration_.load(std::memory_order_acquire);

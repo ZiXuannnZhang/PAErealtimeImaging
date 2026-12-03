@@ -145,6 +145,7 @@ public:
     // coordinator's fail-closed sentinel for an enabled lookup failure.
     uint64_t resolveAutoSaveRound(uint64_t measurementSession,
                                   uint64_t roundGeneration) const;
+    QString lookupAutoSaveRoundDirectory(quint64 measurementSession, quint64 roundGeneration) const;
     // 方案A：请求全部保存器在队列排空后刷盘关闭当前会话文件（会话边界主动落盘）
     void     requestCloseSavers();
     // 更新生产输出边界使用的逻辑轮次计数（环形模式由 Ring 配置覆盖）。

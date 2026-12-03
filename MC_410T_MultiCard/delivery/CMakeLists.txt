@@ -54,6 +54,7 @@ set(SOURCES
     src/RingTimevarLowpassSettings.cpp
     src/ImagingDisplayWindow.cpp
     src/RingPngWriter.cpp
+    src/RingVideoRecorder.cpp
     src/RingImageWidget.cpp
     src/RingColorBarWidget.cpp
     src/RingBlockAssembler.cpp
@@ -89,6 +90,8 @@ set(HEADERS
     include/ImagingController.h
     include/ImagingBypass.h
     include/RingConfigDialog.h
+    include/RingVideoConfig.h
+    include/RingVideoRecorder.h
     include/RingTimevarLowpassConfig.h
     include/RingTimevarLowpass.h
     include/ImagingDisplayWindow.h
@@ -185,7 +188,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # ============================================================
 if(WIN32)
     # Winsock2（MultiPortReceiver 依赖）
-    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 iphlpapi dbghelp)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 iphlpapi dbghelp mfuuid)
 
     # 抑制 Windows CRT 安全警告
     target_compile_definitions(${PROJECT_NAME} PRIVATE
@@ -330,4 +333,5 @@ endif()
 # Keep the CPU DSP kernel optimized in Debug too; preserve symbols and no fast-math.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(src/RingTimevarLowpass.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    set_source_files_properties(src/RingVideoRecorder.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 endif()

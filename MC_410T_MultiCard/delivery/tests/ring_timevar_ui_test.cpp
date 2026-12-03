@@ -27,6 +27,83 @@ void click(RingConfigDialog& d,const QString& name) {
     throw std::runtime_error("button not found");
 }
 void dismissMessage(){QTimer::singleShot(10,[]{for(auto* w:QApplication::topLevelWidgets())if(auto* box=qobject_cast<QMessageBox*>(w))box->accept();});}
+
+void checkVideoSettings(RingConfigDialog& dialog, ImagingController& controller)
+{
+    auto* enabled = widget<QCheckBox>(dialog, "ringVideoEnabled");
+    auto* resolution = widget<QComboBox>(dialog, "ringVideoResolution");
+    auto* fps = widget<QComboBox>(dialog, "ringVideoFps");
+    check(!enabled->isChecked() && !resolution->isEnabled() && !fps->isEnabled(), "recording factory enable state");
+    check(resolution->count() == 5 && resolution->currentIndex() == 2 &&
+          resolution->currentText() == QStringLiteral("1280×1280"), "recording factory resolution");
+    check(fps->count() == 3 && fps->currentIndex() == 1 && fps->currentText() == "30 fps", "recording factory fps");
+    for (int index = 0; index < resolution->count(); ++index)
+        check(resolution->itemData(index).toInt() == RingVideoConfig::resolutions[index], "resolution option");
+    for (int index = 0; index < fps->count(); ++index)
+        check(fps->itemData(index).toInt() == RingVideoConfig::frameRates[index], "fps option");
+    check(enabled->parentWidget() == resolution->parentWidget() && enabled->parentWidget() == fps->parentWidget(),
+          "recording controls are not on one row");
+
+    enabled->setChecked(true);
+    check(resolution->isEnabled() && fps->isEnabled(), "recording controls stayed disabled");
+    resolution->setCurrentIndex(4);
+    fps->setCurrentIndex(2);
+    enabled->setChecked(false);
+    check(!resolution->isEnabled() && !fps->isEnabled() && resolution->currentIndex() == 4 &&
+          fps->currentIndex() == 2, "disabled recording dropped the selected values");
+    click(dialog, "设为默认");
+    check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{false, 1920, 60},
+          "disabled preferences did not persist");
+    enabled->setChecked(true);
+    click(dialog, "设为默认");
+    check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{true, 1920, 60}, "startup defaults differ");
+    {
+        RingConfigDialog reopened(&controller);
+        check(widget<QCheckBox>(reopened, "ringVideoEnabled")->isChecked() &&
+              widget<QComboBox>(reopened, "ringVideoResolution")->currentData().toInt() == 1920 &&
+              widget<QComboBox>(reopened, "ringVideoFps")->currentData().toInt() == 60, "new dialog lost video defaults");
+    }
+
+    int applications = 0;
+    int measurements = 0;
+    RingVideoConfig received;
+    const auto videoConnection = QObject::connect(&dialog, &RingConfigDialog::videoRecordConfigChanged,
+        [&](const RingVideoConfig& config) { ++applications; received = config; });
+    const auto measurementConnection = QObject::connect(&dialog, &RingConfigDialog::ringRoundTriggersChanged,
+        [&](quint64) { ++measurements; });
+    const auto lifecycle = controller.serviceLifecycleToken();
+    const auto scanSize = controller.ringConfig().alinesPerFrame;
+    click(dialog, "应用");
+    check(applications == 1 && received == RingVideoConfig{true, 1920, 60} &&
+          measurements == 0 && controller.ringConfig().alinesPerFrame == scanSize &&
+          controller.serviceLifecycleToken() == lifecycle, "video-only apply touched measurement configuration");
+    resolution->setCurrentIndex(0);
+    fps->setCurrentIndex(0);
+    enabled->setChecked(false);
+    dialog.reject();
+    check(enabled->isChecked() && resolution->currentIndex() == 4 && fps->currentIndex() == 2 &&
+          applications == 1, "cancel changed accepted video config");
+    resolution->setCurrentIndex(0);
+    click(dialog, "恢复默认");
+    check(resolution->currentIndex() == 4 && fps->currentIndex() == 2, "restore video defaults");
+    fps->setCurrentIndex(0);
+    click(dialog, "确定");
+    check(applications == 2 && received == RingVideoConfig{true, 1920, 24} &&
+          measurements == 0 && controller.serviceLifecycleToken() == lifecycle, "video-only OK changed measurement");
+    QObject::disconnect(videoConnection);
+    QObject::disconnect(measurementConnection);
+
+    QSettings ini(paimageSettingsPath(), QSettings::IniFormat);
+    ini.beginGroup("RingConfigDialog/Defaults");
+    ini.setValue("ringVideoResolution", "broken");
+    ini.setValue("ringVideoFps", 25);
+    ini.sync();
+    check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{true, 1280, 30}, "invalid video INI fallback");
+    for (const auto* key : {"ringVideoEnabled", "ringVideoResolution", "ringVideoFps"}) ini.remove(key);
+    ini.sync();
+    std::cout << "PASS video UI 5x3 defaults, disable retains values, INI restart/restore/fallback, apply/OK/cancel\n";
+}
+
 int main(int argc,char** argv) {
     QApplication app(argc,argv);
     QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc");
@@ -90,6 +167,7 @@ int main(int argc,char** argv) {
         widget<QSpinBox>(restarted,"timevarP2")->setValue(2300);click(restarted,"恢复默认");
         check(restarted.timevarConfig().p2==2100,"restore defaults differs");
         check(restarted.applyConfig(),"first imaging config rejected");
+        checkVideoSettings(restarted, controller);
         ini.sync();check(!ini.contains("RingConfigDialog/Defaults/enhanceFreq"),"legacy key not cleaned");
         widget<QSpinBox>(restarted,"timevarP2")->setValue(6000);dismissMessage();click(restarted,"设为默认");
         ini.sync();check(ini.value("RingConfigDialog/Defaults/timevarLpP2").toInt()==2100,"invalid draft saved");

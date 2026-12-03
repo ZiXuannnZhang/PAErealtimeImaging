@@ -138,6 +138,10 @@ public:
     ResolveResult resolveRound(std::uint64_t measurementSession,
                                std::uint64_t roundGeneration,
                                const QString& phase = QStringLiteral("host_output_save_stamp")) const;
+    // Optional presentation lookup. An empty value also covers a concurrent
+    // directory commit, since this observer must never wait for filesystem IO.
+    QString peekRoundDirectory(std::uint64_t measurementSession,
+                               std::uint64_t roundGeneration) const;
 
     // This is the hot-path read used while stamping a LogicalScan.  It is an
     // acquire load of the generation published only after its directory has
