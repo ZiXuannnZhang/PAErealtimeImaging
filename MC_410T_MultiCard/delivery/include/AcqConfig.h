@@ -1,5 +1,6 @@
 #pragma once
 #include "Constants.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,19 @@ inline int ringLogicalTriggersPerRound(int alinesPerFrame, int enabledChannelCou
     if (alinesPerFrame <= 0 || enabledChannelCount <= 0) return 0;
     if (alinesPerFrame % enabledChannelCount != 0) return 0;
     return alinesPerFrame / enabledChannelCount;
+}
+
+// Both predicates use the logical trigger cap from the physical-round normalizer.
+inline bool isBeyondFrontendImagingGate(std::int64_t logicalTriggerIndex,
+                                       std::uint64_t configuredLogicalTriggersPerRound) noexcept {
+    return configuredLogicalTriggersPerRound > 0 && logicalTriggerIndex >= 0 &&
+           static_cast<std::uint64_t>(logicalTriggerIndex) >= configuredLogicalTriggersPerRound;
+}
+
+inline bool isLastTriggerBeforeFrontendImagingGate(
+    std::int64_t logicalTriggerIndex, std::uint64_t configuredLogicalTriggersPerRound) noexcept {
+    return configuredLogicalTriggersPerRound > 0 && logicalTriggerIndex >= 0 &&
+           static_cast<std::uint64_t>(logicalTriggerIndex) + 1 == configuredLogicalTriggersPerRound;
 }
 
 struct AcqConfig {

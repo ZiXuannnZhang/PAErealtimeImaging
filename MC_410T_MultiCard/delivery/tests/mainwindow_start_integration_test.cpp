@@ -1171,7 +1171,235 @@ public:
         std::cout << "PASS listener restart, exact FBP with optional calibration and raw/PNG delivery during GUI pause\n";
     }
 
+    static void videoGateSeal(bool record, bool timeoutOnly = false) {
+        check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"), "isolated video settings");
+        QFile::remove(paimageSettingsPath());
+        QTemporaryDir output, logs;
+        check(output.isValid() && logs.isValid(), "video fixture folders");
+        DiagnosticRecorder::Options options;
+        options.rootDirectory = logs.path();
+        auto* diagnostics = DiagnosticRecorder::initialize(options);
+        check(diagnostics != nullptr, "capture video diagnostic events");
+        const auto diagnosticsLifetime = std::shared_ptr<void>(nullptr, [](void*) { DiagnosticRecorder::shutdown(); });
+        LoopbackCard card;
+        MainWindow window;
+        window.m_localBindIP = "127.0.0.1";
+        window.m_bitsPerChannel = 32;
+        window.m_sampleIntervalNs = 4;
+        // Change CONFIG length to force a PAimage backend rebuild before START.
+        widget<QLineEdit>(window, "edtDataTime")->setText("6000");
+        window.startListeningWithIPs({"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
+        check(window.m_isListening && window.m_netController, "video loopback listener started");
+        auto& network = *window.m_netController;
+        {
+            const QSignalBlocker blocker(window.m_chkRealtimeImaging);
+            window.m_chkRealtimeImaging->setChecked(true);
+        }
+        constexpr int durationNs = 640;
+        constexpr int cap = 4;
+        network.setStartupFilterTriggerCount(0);
+        network.setLogicalTriggersPerRound(cap);
+        network.setDisableCountBoundary(true);
+        network.setPhysicalRoundTimeout(timeoutOnly ? 0.85 : 2.6);
+        check(network.sendConfigCommand(durationNs, 1000, 1000) && network.sendStartMeasure(),
+              "queue video fixture CONFIG and START");
+        card.expectCommand(paimage::configCommand(durationNs, 1000, 1000));
+        card.send(8000, std::vector<unsigned char>(60));
+        card.expectCommand(paimage::startCommand());
+        waitFor([&] { return window.m_isMeasuring; }, "video fixture START");
+        check(QDir(output.path()).mkpath("raw"), "create the raw fixture directory");
+        network.startSaving(output.filePath("raw"), 100, "video-gate", false);
+        check(network.isSaving(), "video fixture manual raw save active");
+        window.m_autoSaveEnabled = false;
+        window.m_reconSaveEnabled = true;
+        window.m_reconSaveDir = output.filePath("recon_png");
+        const auto snapshot = network.physicalRoundSnapshot();
+        const auto session = snapshot.measurementSession;
+        check(session != 0 && snapshot.disableCountBoundary &&
+              snapshot.configuredLogicalTriggersPerRound == cap, "real backend acquired the shared gate threshold");
+
+        int trigger = 0;
+        const auto send = [&](int count) {
+            for (int i = 0; i < count; ++i) {
+                std::vector<unsigned char> bytes(4 + durationNs * 2);
+                bytes[2] = static_cast<unsigned char>(++trigger);
+                card.send(8001, bytes);
+            }
+        };
+        const auto waitClosed = [&](paimage::RoundIdentity round) {
+            waitFor([&] { return window.m_ringVideoGateClosedRound == round; }, "queued frontend gate notification");
+        };
+        const auto nextRound = [&](paimage::RoundIdentity round) {
+            waitFor([&] { return network.physicalRoundSnapshot().roundGeneration == round.roundGeneration + 1; },
+                    "real loopback TimeoutBoundary");
+            pump(25);
+            return paimage::RoundIdentity{round.measurementSession, round.roundGeneration + 1};
+        };
+        const auto stopListener = [&] {
+            window.onStartListenClicked();
+            card.expectCommand(paimage::stopCommand());
+            waitFor([&] { return !window.m_isListening && !window.m_netController; }, "video fixture listener stopped");
+        };
+        const paimage::RoundIdentity initial{session, 0};
+        check(!window.m_ringVideoConfig.enabled && !window.m_ringVideoRecorder &&
+              !window.m_ringVideoGateDrainTimer, "fixture starts with the default video isolation");
+        if (!record) {
+            send(cap + 2);
+            waitClosed(initial);
+            check(window.m_ringVideoGateSealedRound == initial && !window.m_ringVideoRecorder &&
+                  !window.m_ringVideoGateDrainTimer && videoModulesUnloaded(),
+                  "default recording does not create a recorder, timer or MF modules across the gate");
+            checkNoVideoFiles(output.path());
+            stopListener();
+            std::cout << "PASS real PAimage gate crossing with default video and MF isolation\n";
+            return;
+        }
+
+        QImage preview(64, 64, QImage::Format_Grayscale8);
+        QImage terminal532(64, 64, QImage::Format_Grayscale8);
+        QImage terminal1064(64, 64, QImage::Format_Grayscale8);
+        preview.fill(24);
+        terminal532.fill(150);
+        terminal1064.fill(205);
+        const auto present = [&](paimage::RoundIdentity round, quint64 index, bool last = false) {
+            window.submitRingVideoFrame(round, index, last ? terminal532 : preview,
+                                        last ? terminal1064 : preview, false);
+        };
+        const auto markLastBlock = [&](paimage::RoundIdentity round, quint64 submitIndex) {
+            const std::lock_guard<std::mutex> lock(window.m_ringAssemblerMutex);
+            check(window.m_ringVideoGateShared.round == round &&
+                  window.m_ringVideoGateShared.configuredLogicalTriggersPerRound == cap,
+                  "real RoundStarted published the cap to the block callback");
+            window.recordRingVideoGateBlockLocked(round, submitIndex, cap - 1);
+        };
+        const auto receipts = [&] {
+            check(diagnostics->flush(), "flush video diagnostic events");
+            QFile file(QDir(diagnostics->runDirectory()).filePath("events.jsonl"));
+            std::vector<QJsonObject> saved;
+            if (!file.open(QIODevice::ReadOnly)) return saved;
+            while (!file.atEnd()) {
+                const auto event = QJsonDocument::fromJson(file.readLine()).object();
+                if (event.value("message") == QJsonValue(QStringLiteral("ring_video_failed"))) {
+                    throw std::runtime_error(QJsonDocument(event).toJson(QJsonDocument::Compact).toStdString());
+                }
+                if (event.value("message") == QJsonValue(QStringLiteral("ring_video_saved")))
+                    saved.push_back(event.value("fields").toObject());
+            }
+            return saved;
+        };
+        const auto expectPair = [&](paimage::RoundIdentity round, const char* reason, int inputFrames) {
+            QJsonObject result;
+            waitFor([&] {
+                for (const auto& event : receipts()) {
+                    if (event.value("measurementSession").toString().toULongLong() == round.measurementSession &&
+                        event.value("roundGeneration").toString().toULongLong() == round.roundGeneration) {
+                        result = event;
+                        return true;
+                    }
+                }
+                return false;
+            }, "video pair diagnostic receipt");
+            check(result.value("reason").toString() == QString::fromLatin1(reason) &&
+                  result.value("inputFrames").toInt() == inputFrames && result.value("fps").toInt() == 15 &&
+                  result.value("encoderWorkerThreads").toInt() ==
+                      RingVideoConfig::encoderWorkerThreads({true, 640, 15}) &&
+                  result.value("encoderWorkerThreadsApplied").isBool(), "real video seal and worker diagnostics");
+            const auto pattern = QStringLiteral("_session%1_round%2_").arg(round.measurementSession).arg(round.roundGeneration);
+            for (const char* wavelength : {"532nm", "1064nm"}) {
+                const auto path = result.value(QStringLiteral("path") + QString::fromLatin1(wavelength)).toString();
+                check(path.contains(pattern) && path.endsWith(QString::fromLatin1(wavelength) + ".mp4") &&
+                      QFileInfo(path).size() > 0 &&
+                      result.value(QStringLiteral("frames") + QString::fromLatin1(wavelength)).toInt() >= 1,
+                      "saved MP4 owns the correct round and wavelength");
+            }
+            std::cout << "ring_video_saved " << QJsonDocument(result).toJson(QJsonDocument::Compact).constData() << '\n';
+        };
+
+        if (timeoutOnly) {
+            window.applyRingVideoConfig({true, 640, 15});
+            send(1);
+            waitFor([&] { return network.physicalRoundSnapshot().currentLogicalDistinctCount == 1; }, "round zero first trigger");
+            present(initial, 1);
+            const auto second = nextRound(initial);
+            expectPair(initial, "timeout_boundary", 1);
+            send(cap + 1);
+            waitClosed(second);
+            present(second, 2);
+            check(window.m_ringVideoGateTimerRound == second && window.m_ringVideoGateDrainTimer->isActive(),
+                  "new round has its own drain timer");
+            window.onRingVideoTimeoutBoundary(initial);
+            check(window.m_ringVideoGateTimerRound == second && window.m_ringVideoGateDrainTimer->isActive(),
+                  "late previous timeout leaves the current round and timer intact");
+            nextRound(second);
+            expectPair(second, "timeout_boundary", 1);
+            check(receipts().size() == 2 && !window.m_ringVideoGateDrainTimer->isActive(),
+                  "consecutive physical timeouts saved separate pairs and stopped the drain");
+            stopListener();
+            std::cout << "PASS (d) consecutive real TimeoutBoundary rounds\n";
+            return;
+        }
+
+        send(cap + 2);
+        waitClosed(initial);
+        window.applyRingVideoConfig({true, 640, 15});
+        present(initial, 1, true);
+        check(!window.m_ringVideoRecorder && !window.m_ringVideoGateDrainTimer && receipts().empty(),
+              "enabling video after the gate does not reopen an already frozen round");
+        const auto single = nextRound(initial);
+        send(cap + 1);
+        waitClosed(single);
+        check(!window.m_ringVideoRecorder && !window.m_ringVideoGateDrainTimer &&
+              window.m_ringVideoGateSealedRound < single, "closing before the first frame leaves the round eligible");
+        markLastBlock(single, 2);
+        present(single, 2, true);
+        expectPair(single, "imaging_frozen", 1);
+        check(!window.m_ringVideoGateDrainTimer, "single late terminal frame needs no fallback timer");
+        std::cout << "PASS (b, e) first block after gate and next round after late enable\n";
+
+        const auto late = nextRound(single);
+        send(2);
+        waitFor([&] { return network.physicalRoundSnapshot().currentLogicalDistinctCount == 2; }, "late block preview trigger");
+        present(late, 3);
+        send(3);
+        waitClosed(late);
+        check(window.m_ringVideoGateTimerRound == late && window.m_ringVideoGateDrainTimer->isActive(),
+              "upstream close waits for the in-flight block");
+        pump(120);
+        check(window.m_ringVideoGateSealedRound < late, "gate notification did not truncate the late block");
+        markLastBlock(late, 4);
+        present(late, 4, true);
+        expectPair(late, "imaging_frozen", 2);
+        send(2);
+        present(late, 5);
+        pump(80);
+        check(!window.m_ringVideoGateDrainTimer->isActive() && receipts().size() == 2,
+              "post-gate packets and presentations do not reopen recording");
+        std::cout << "PASS (a) late last block saved, later inputs cannot reopen it\n";
+
+        const auto missing = nextRound(late);
+        send(cap + 1);
+        waitClosed(missing);
+        present(missing, 6);
+        check(window.m_ringVideoGateTimerRound == missing && window.m_ringVideoGateDrainTimer->isActive(),
+              "first in-flight preview arms the drain even when the last block is missing");
+        const auto deadline = window.m_ringVideoGateHardDeadline.deadline();
+        pump(250);
+        present(missing, 7);
+        check(window.m_ringVideoGateHardDeadline.deadline() == deadline,
+              "new progress refreshes the idle timer without extending the hard drain deadline");
+        QElapsedTimer idle;
+        idle.start();
+        waitFor([&] { return window.m_ringVideoGateSealedRound == missing; }, "no-progress drain seals the missing tail");
+        check(idle.elapsed() >= 1450 && !window.m_ringVideoGateDrainTimer->isActive(),
+              "drain waited for the 1500 ms idle budget");
+        expectPair(missing, "imaging_frozen", 2);
+        check(receipts().size() == 3, "exactly one receipt for each admitted frozen round");
+        stopListener();
+        std::cout << "PASS (c) missing last block sealed after 1500 ms without progress\n";
+    }
+
     static void run() {
+        videoGateSeal(false);
         const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
         check(MainWindow::formatWindowTitle(sha) == QStringLiteral("光声内窥实时成像系统-60ee19f"),
               "title uses seven SHA characters");
@@ -1377,7 +1605,7 @@ public:
                 dialog.reject();
             });
             window.m_btnImagingConfig->click();
-            check(videoOnlyControls && window.m_ringVideoConfig == RingVideoConfig{false, 640, 30} &&
+            check(videoOnlyControls && window.m_ringVideoConfig == RingVideoConfig{false, 640, 15} &&
                   controller.serviceLifecycleToken() == lifecycle && controller.isRunning() &&
                   !window.m_btnImagingConfig->isEnabled() && !window.m_ringVideoRecorder &&
                   videoModulesUnloaded(), "live video controls affected ImagingSvc or activated an unsaved recording");
@@ -1441,7 +1669,7 @@ public:
                 paimage::PhysicalRoundNormalizer normalizer(8, [&](const paimage::PhysicalRoundEvent& event) {
                     window.m_motorScanMonitor->onPhysicalRoundEvent(event);
                     if (event.kind == paimage::PhysicalRoundEvent::Kind::RoundStarted)
-                        window.bindRingRoundDirection({event.measurementSession, event.roundGeneration});
+                        window.bindRingRoundDirection(event);
                 });
                 const auto session = ++motorTestSession;
                 normalizer.setStartupFilterTriggerCount(0); normalizer.beginSession(session);
@@ -1603,6 +1831,11 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
+        if (app.arguments().contains("--video-gate-seal")) {
+            MainWindowStartIntegrationTest::videoGateSeal(true);
+            MainWindowStartIntegrationTest::videoGateSeal(true, true);
+            return 0;
+        }
         if (app.arguments().contains("--png-production-smoke"))
             MainWindowStartIntegrationTest::pngShutdown(true);
         else if (app.arguments().contains("--png-shutdown"))

@@ -32,6 +32,8 @@ public:
         qint64 wallDurationMs = 0;
         qint64 catchUpLimits = 0;
         qint64 wallClockResets = 0;
+        int encoderWorkerThreads = 0;
+        bool encoderWorkerThreadsApplied = false;
 
         bool saved() const
         {
@@ -50,8 +52,8 @@ public:
     void setConfig(const RingVideoConfig& config);
     void submitFrame(paimage::RoundIdentity round, const QString& reconPngDir,
                      const QString& suffix, const QImage& img532, const QImage& img1064,
-                     bool roundComplete);
-    void finalizeRound(paimage::RoundIdentity round);
+                     bool roundComplete, const QString& terminalReason = QStringLiteral("terminal_frame"));
+    void finalizeRound(paimage::RoundIdentity round, const QString& reason = QStringLiteral("timeout_boundary"));
     void finalizeActive(const QString& reason);
     void requestShutdown();
     bool stopped() const;
@@ -59,6 +61,7 @@ public:
 
 #ifdef RING_VIDEO_RECORDER_TEST
     void simulateMissingMediaFoundation() { m_simulateMissingMf = true; }
+    void simulateRejectedEncoderParams() { m_simulateRejectedEncoderParams = true; }
     bool workerStarted() const { return bool(m_state); }
 #endif
 
@@ -72,5 +75,6 @@ private:
     bool m_shutdownRequested = false;
 #ifdef RING_VIDEO_RECORDER_TEST
     bool m_simulateMissingMf = false;
+    bool m_simulateRejectedEncoderParams = false;
 #endif
 };

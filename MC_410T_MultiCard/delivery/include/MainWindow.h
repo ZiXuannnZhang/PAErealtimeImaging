@@ -6,6 +6,7 @@
 
 #include <QMainWindow>
 #include <QTimer>
+#include <QDeadlineTimer>
 #include <QVector>
 #include <QSettings>
 #include <QStringView>
@@ -53,7 +54,6 @@ class NetworkController;
 class ImagingController;
 class RingConfigDialog;
 class RingVideoRecorder;
-class QDeadlineTimer;
 class ImagingDisplayWindow;
 class RingBlockAssembler;
 class ImagingBypass;
@@ -303,7 +303,7 @@ private:
     bool m_motorDirectionApplied = false;
     bool m_motorDirectionCcw = true;
     paimage::RingRoundDirection m_ringRoundDirection;
-    void bindRingRoundDirection(const paimage::RoundIdentity &round);
+    void bindRingRoundDirection(const paimage::PhysicalRoundEvent& event);
     std::uint64_t m_pendingRingDirectionRevision = 0; // UI thread
     paimage::RoundIdentity m_ringDirectionTarget;    // UI thread
     ImagingDisplayWindow *m_imagingDisplayWindow = nullptr;   // 线性扫描实时成像独立弹窗
@@ -428,9 +428,34 @@ private:
     bool    m_reconSaveEnabled = false;
     QString m_reconSaveDir;
     QString m_reconSaveSuffix;
-    void submitRingVideoFrame(paimage::RoundIdentity round, const QImage& image532,
-                              const QImage& image1064, bool roundComplete);
+    void connectRingVideoGate();
+    void syncRingVideoGateRoundLocked(const paimage::PhysicalRoundEvent& event);
+    void recordRingVideoGateBlockLocked(paimage::RoundIdentity round, quint64 submitIndex,
+                                        std::int64_t lastTriggerIndex);
+    void onFrontendImagingGateClosed(paimage::RoundIdentity round, std::uint64_t threshold);
+    void onRingVideoTimeoutBoundary(paimage::RoundIdentity oldRound);
+    void startRingVideoGateDrain(paimage::RoundIdentity round);
+    void stopRingVideoGateDrain();
+    void applyRingVideoConfig(const RingVideoConfig& config);
+    void submitRingVideoFrame(paimage::RoundIdentity round, quint64 submitIndex,
+                              const QImage& image532, const QImage& image1064, bool roundComplete);
     void finalizeRingVideo(const QString& reason);
+
+    struct RingVideoGateShared {
+        bool disableCountBoundary = false;
+        std::uint64_t configuredLogicalTriggersPerRound = 0;
+        paimage::RoundIdentity round;
+        quint64 freezeTargetSubmitIndex = 0;
+    };
+    RingVideoGateShared m_ringVideoGateShared; // guarded by m_ringAssemblerMutex
+    QTimer* m_ringVideoGateDrainTimer = nullptr;
+    QMetaObject::Connection m_ringVideoGateDrainConnection;
+    quint64 m_ringVideoGateTimerToken = 0;
+    paimage::RoundIdentity m_ringVideoGateTimerRound;
+    QDeadlineTimer m_ringVideoGateHardDeadline;
+    paimage::RoundIdentity m_ringVideoActiveRound;
+    paimage::RoundIdentity m_ringVideoGateClosedRound;
+    paimage::RoundIdentity m_ringVideoGateSealedRound;
     RingVideoConfig m_ringVideoConfig;
     std::unique_ptr<RingVideoRecorder> m_ringVideoRecorder;
     paimage::RoundIdentity m_ringVideoDirectoryRound;

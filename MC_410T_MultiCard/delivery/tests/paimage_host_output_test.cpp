@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 using namespace paimage;
 using namespace std::chrono_literals;
@@ -54,6 +55,14 @@ void stopFrontends(std::vector<std::unique_ptr<FrontendPreprocessor>>& frontends
     for(auto& stage:frontends)stage->stop();
 }
 int main(int argc,char** argv){QCoreApplication app(argc,argv);
+    for (const auto& [index, threshold, beyond, last] :
+         std::vector<std::tuple<std::int64_t, std::uint64_t, bool, bool>>{
+             {0, 4, false, false}, {3, 4, false, true}, {4, 4, true, false},
+             {5, 4, true, false}, {0, 1, false, true}, {0, 0, false, false},
+             {4, 0, false, false}, {-1, 4, false, false}, {-1, 0, false, false}}) {
+        require(isBeyondFrontendImagingGate(index, threshold) == beyond, "beyond frontend gate boundary");
+        require(isLastTriggerBeforeFrontendImagingGate(index, threshold) == last, "last trigger boundary");
+    }
     for(int samples:{5000,12500}){
         QTemporaryDir dir(QDir::currentPath()+"/host-output-XXXXXX");require(dir.isValid());
         std::vector<std::unique_ptr<DisplayBuffer>> displays;
@@ -559,8 +568,18 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         // Designed N=4 triggers/round, 「禁用计数重置」 checked, one startup
         // control identity (Drop), and a 1s physical idle timeout so the
         // expired-round Drop can be exercised deterministically.
+        using GateNotice = std::pair<RoundIdentity, std::uint64_t>;
+        std::vector<GateNotice> gateNotices;
+        HostOutput* host = nullptr;
         HostOutput output(32,50,{&processor},{&saver},nullptr,nullptr,4,
-            {},1.0,1,true);
+            {},1.0,1,true,[&](RoundIdentity round, std::uint64_t threshold) {
+                // captureId also acquires normalizationMutex_.
+                require(!host->captureId().isEmpty() &&
+                        host->normalizerSnapshot().configuredLogicalTriggersPerRound == threshold,
+                        "gate callback runs outside normalizationMutex and carries the current cap");
+                gateNotices.emplace_back(round, threshold);
+            });
+        host = &output;
         wireFrontends(output,frontends);
         output.beginSession(9100);output.start();
         const auto save=output.startSaving(root.path(),100,"frontend-only");
@@ -598,8 +617,13 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         // FO3 beyond the count boundary (N+1..N+k): the frontend keeps
         // refreshing (time/frequency windows) while both imaging publishers
         // stay frozen at N and raw save continues.
+        require(gateNotices.empty(), "the last admitted logical trigger did not close the gate");
+        output.sync(105, {make(9100, 100, 1000000000LL), make(9100, 105, 1000000105LL)}, false);
+        require(gateNotices.empty(), "startup Drop outranks FrontendOnly in a mixed group");
         for(std::uint16_t trigger=105;trigger<=106;++trigger)
             send(trigger,1000000000LL+trigger);
+        require(gateNotices == std::vector<GateNotice>{{{9100, 0}, 4}},
+                "first frontend-only group emits once with the same cap");
         require(until([&]{return frontends[0]->snapshot().displayUpdates==6&&
                                   saver.acceptedCount()==6;}),
                 "FO3 display keeps refreshing and save continues beyond the boundary");
@@ -614,7 +638,8 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         // publisher.
         require(output.pollPhysicalRoundTimeout(4000000000LL),
                 "FO4 physical idle timeout fired");
-        output.sync(104,{make(9100,104,1000000000LL+104)},false);
+        output.sync(106,{make(9100,106,1000000000LL+106)},false);
+        require(gateNotices.size() == 1, "expired beyond-cap group does not send a gate notification");
         require(frontends[0]->snapshot().displayUpdates==6&&ringArrivals.load()==4&&
                 publisherFrames.load()==4,
                 "FO4 expired-round late sync reaches neither frontend nor publisher");
@@ -628,6 +653,10 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
                                   ringArrivals.load()==5&&publisherFrames.load()==5&&
                                   saver.acceptedCount()==7;}),
                 "FO5 new round passes again after the timeout boundary");
+        for (std::uint16_t trigger = 202; trigger <= 206; ++trigger)
+            send(trigger, 4000000000LL + trigger);
+        require(gateNotices == std::vector<GateNotice>{{{9100, 0}, 4}, {{9100, 1}, 4}},
+                "new round emits one independent gate notification");
         const auto stopped=output.stopSaving();require(until([&]{return output.savingApplied(stopped);}));
         output.stop();stopFrontends(frontends);
         publisher.requestInterruption();publisher.wait();
@@ -654,7 +683,9 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         DataProcessor processor2(0,nullptr,&publisher2,config,
             [stage=frontends2.back().get()](const TriggerGroupPtr& frame){return stage->submit(frame);});
         HostOutput output2(32,50,{&processor2},{&saver2},nullptr,nullptr,4,
-            {},0.0,1,false);
+            {},0.0,1,false,[](RoundIdentity, std::uint64_t) {
+                require(false, "count-boundary mode cannot close the frontend gate");
+            });
         wireFrontends(output2,frontends2);
         output2.beginSession(9200);output2.start();
         const auto save2=output2.startSaving(root.path(),100,"identity");

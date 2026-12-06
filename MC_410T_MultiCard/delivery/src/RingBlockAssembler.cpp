@@ -50,6 +50,7 @@ void RingBlockAssembler::configure(const int enabledChannels[8],
 
 void RingBlockAssembler::reset()
 {
+    m_lastEmittedLogicalTriggerIndex = -1;
     m_pending.clear();
     m_orderedPending.clear();
     m_nextLogicalTrigger = m_highLogicalTrigger = 0;
@@ -134,6 +135,7 @@ void RingBlockAssembler::resetRoundState(bool requireNewIdentity)
 
 void RingBlockAssembler::resetPhaseAndResidual(bool countResidual)
 {
+    m_lastEmittedLogicalTriggerIndex = -1;
     const std::size_t pendingCount = m_pending.size() + m_orderedPending.size();
     const int blockTriggers = m_blockTriggers.load(std::memory_order_relaxed);
     if (countResidual && hasResidual(pendingCount, blockTriggers)) {
@@ -314,7 +316,8 @@ void RingBlockAssembler::drainOrderedTriggers()
                 lines[ch] = {data.data(), data.size()};
             }
             const auto index = m_nextLogicalTrigger++;
-            appendCompletedTrigger(*m_activeRound, lines, index, trigger.sourceRoundComplete);
+            appendCompletedTrigger(*m_activeRound, lines, index, static_cast<std::int64_t>(index),
+                                   trigger.sourceRoundComplete);
             if (trigger.sourceRoundComplete)
                 return;
             continue;
@@ -412,7 +415,7 @@ void RingBlockAssembler::pushChannelLine(int channelId, uint16_t triggerSeq,
         Lines lines{};
         for (int c = 0; c < 8; ++c)
             lines[c] = {done.lines[c].data(), done.lines[c].size()};
-        appendCompletedTrigger(done.round, lines, m_globalTrigger++, done.sourceRoundComplete);
+        appendCompletedTrigger(done.round, lines, m_globalTrigger++, -1, done.sourceRoundComplete);
     }
 }
 
@@ -427,6 +430,7 @@ void RingBlockAssembler::pushChannelLine(int channelId, uint16_t triggerSeq,
 
 void RingBlockAssembler::appendCompletedTrigger(const paimage::RoundIdentity &round,
                                                  const Lines &lines, std::uint64_t g,
+                                                 std::int64_t logicalTriggerIndex,
                                                  bool sourceRoundComplete)
 {
     if (!m_activeRound.has_value() || round != *m_activeRound) {
@@ -480,6 +484,7 @@ void RingBlockAssembler::appendCompletedTrigger(const paimage::RoundIdentity &ro
             resetPhaseAndResidual(true);
             m_requireNewIdentityAfterTimeout = true;
         }
+        m_lastEmittedLogicalTriggerIndex = logicalTriggerIndex;
         if (m_callback)
             m_callback(std::move(m_raw), std::move(m_angles),
                        std::move(m_channels), seq, blockRound, sourceRoundComplete);

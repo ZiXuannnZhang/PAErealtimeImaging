@@ -412,7 +412,8 @@ void RingConfigDialog::buildUi()
     m_chkVideoRecord->setObjectName(kKeyVideoEnabled);
     m_videoSettingsGroup->setToolTip(QStringLiteral(
         "勾选并开启手动保存或自动保存后，每轮按实际时间录制 532nm 和 1064nm 两个独立 MP4，"
-        "保存在对应轮次的 recon_png 文件夹。未勾选时关闭录制。"));
+        "保存在对应轮次的 recon_png 文件夹。禁用计数重置时，前端画面停刷后自动封尾保存。"
+        "未勾选时关闭录制。"));
     m_cmbVideoResolution = new QComboBox;
     m_cmbVideoResolution->setObjectName(kKeyVideoResolution);
     m_cmbVideoResolution->setAccessibleName(QStringLiteral("视频分辨率"));

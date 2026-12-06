@@ -24,6 +24,8 @@ public:
     // existing measurement session and PhysicalRoundNormalizer boundary facts
     // classified here; no independent round inference is introduced.
     // measurementSession == 0 means "measurement stopped / disarmed".
+    using FrontendImagingGateClosedSink = std::function<void(
+        RoundIdentity round, std::uint64_t configuredLogicalTriggersPerRound)>;
     using FrontendSessionSink = std::function<void(std::uint64_t measurementSession)>;
     using FrontendBarrierSink =
         std::function<void(std::uint64_t measurementSession,
@@ -37,7 +39,8 @@ public:
                 PhysicalRoundNormalizer::Observer = {},
                 double physicalRoundTimeoutSec = 0.0,
                 std::uint64_t startupFilterTriggerCount = 1,
-                bool disableCountBoundary = false);
+                bool disableCountBoundary = false,
+                FrontendImagingGateClosedSink = {});
     ~HostOutput();
     void start(){workers_.start();}
     void stop();
@@ -47,6 +50,7 @@ public:
         cancelTailState(true);
         expireFailedBoundary(0, nullptr, true);
         closedFailedCountRound_ = {};
+        lastFrontendGateClosedRound_ = {};
         captureSession_ = s;
         captureId_ = std::make_shared<const std::string>(
             QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
@@ -64,6 +68,7 @@ public:
         std::lock_guard<std::mutex> lock(normalizationMutex_);
         cancelTailState(true);
         expireFailedBoundary(0, nullptr, true);
+        lastFrontendGateClosedRound_ = {};
         if(frontendSessionSink_)frontendSessionSink_(0);
     }
     void setFrontendSessionSink(FrontendSessionSink sink){
@@ -202,6 +207,8 @@ private:
     std::function<bool()> saveBoundaryFaulted_;
     SaveTailSink saveTailSink_;
     MeasurementSessionBinder measurementSessionBinder_;
+    FrontendImagingGateClosedSink frontendImagingGateClosedSink_;
+    RoundIdentity lastFrontendGateClosedRound_;
     FrontendSessionSink frontendSessionSink_;
     FrontendBarrierSink frontendBarrierSink_;
     std::atomic<bool> configurationRestart_{false};

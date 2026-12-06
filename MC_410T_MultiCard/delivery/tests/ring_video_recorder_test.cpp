@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -211,10 +212,15 @@ std::array<Decoded, 2> checkPair(Decoder& decoder, const Result& result)
 void verifyConfigAndIsolation(const QTemporaryDir& work)
 {
     const RingVideoConfig defaults;
-    require(!defaults.enabled && defaults.resolution == 1280 && defaults.fps == 30, "factory defaults");
-    require(RingVideoConfig{true, 641, 25}.normalized() == RingVideoConfig{true, 1280, 30}, "invalid defaults");
-    constexpr int rates[5][3] = {{1'080'000, 1'200'000, 1'620'000}, {1'980'000, 2'200'000, 2'970'000},
-        {2'970'000, 3'300'000, 4'455'000}, {4'500'000, 5'000'000, 6'750'000}, {6'300'000, 7'000'000, 9'450'000}};
+    require(!defaults.enabled && defaults.resolution == 1280 && defaults.fps == 15, "factory defaults");
+    require(RingVideoConfig{true, 641, 25}.normalized() == RingVideoConfig{true, 1280, 15}, "invalid defaults");
+    constexpr int rates[5][5] = {
+        {660'000, 840'000, 1'080'000, 1'200'000, 1'620'000},
+        {1'210'000, 1'540'000, 1'980'000, 2'200'000, 2'970'000},
+        {1'815'000, 2'310'000, 2'970'000, 3'300'000, 4'455'000},
+        {2'750'000, 3'500'000, 4'500'000, 5'000'000, 6'750'000},
+        {3'850'000, 4'900'000, 6'300'000, 7'000'000, 9'450'000}
+    };
     for (std::size_t edge = 0; edge < RingVideoConfig::resolutions.size(); ++edge) {
         for (std::size_t fps = 0; fps < RingVideoConfig::frameRates.size(); ++fps) {
             const RingVideoConfig config{true, RingVideoConfig::resolutions[edge], RingVideoConfig::frameRates[fps]};
@@ -234,7 +240,31 @@ void verifyConfigAndIsolation(const QTemporaryDir& work)
     recorder.submitFrame({1, 2}, directory, {}, image, {}, false);
     require(recorder.shutdown(0) && !recorder.workerStarted() && !mfLoaded() && !QFile::exists(directory),
             "zero-frame/unsaved round created a worker, DLL or disk output");
-    std::cout << "PASS defaults, 15 bitrates, disabled zero worker/MF/files, empty and unsaved rounds\n";
+    std::cout << "PASS defaults, 25 bitrates, disabled zero worker/MF/files, empty and unsaved rounds\n";
+}
+
+void verifyEncoderWorkerThreads()
+{
+    const RingVideoConfig low{true, 1280, 15};
+    const RingVideoConfig medium{true, 1280, 30};
+    const RingVideoConfig high{true, 1920, 60};
+    const auto maxCores = std::numeric_limits<unsigned>::max();
+    const auto detected = std::thread::hardware_concurrency();
+    require(RingVideoConfig::encoderWorkerThreads(low, 0) ==
+            RingVideoConfig::encoderWorkerThreads(low, detected ? detected : 4),
+            "automatic logical-core selection");
+    require(RingVideoConfig::encoderWorkerThreads(low, 1) == 1 &&
+            RingVideoConfig::encoderWorkerThreads(low, maxCores) == 2 &&
+            RingVideoConfig::encoderWorkerThreads(medium, 7) == 1 &&
+            RingVideoConfig::encoderWorkerThreads(medium, 8) == 2,
+            "medium and low throughput encoder limits");
+    require(RingVideoConfig::encoderWorkerThreads(high, 1) == 2 &&
+            RingVideoConfig::encoderWorkerThreads(high, maxCores) == 4 &&
+            RingVideoConfig::encoderWorkerThreads({true, 1280, 60}, 9) == 3 &&
+            RingVideoConfig::encoderWorkerThreads({true, 1920, 15}, 9) == 3 &&
+            RingVideoConfig::encoderWorkerThreads({true, 641, 25}, maxCores) == 2,
+            "high throughput and normalized encoder limits");
+    std::cout << "PASS adaptive H.264 encoder worker limits\n";
 }
 
 void verifyFailures(const QTemporaryDir& work)
@@ -261,7 +291,10 @@ void verifyFailures(const QTemporaryDir& work)
         recorder.setConfig({true, 640, 24});
         recorder.submitFrame({2, 1}, occupied.fileName() + "/recon_png", {}, image, image, true);
         const auto failed = receipts.wait();
-        require(!failed.saved() && failed.tracks[1].error == "create_video_directory_failed", "invalid directory receipt");
+        require(!failed.saved() && failed.tracks[1].error == "create_video_directory_failed" &&
+                !failed.encoderWorkerThreadsApplied &&
+                failed.encoderWorkerThreads == RingVideoConfig::encoderWorkerThreads(failed.config),
+                "invalid directory receipt has no opened tracks");
         require(recorder.shutdown(3000), "failed-directory shutdown");
         require(QDir(work.path()).entryList({"*.tmp", "*.mp4"}, QDir::Files).isEmpty(), "failed path left output");
     }
@@ -282,7 +315,9 @@ void verifyModes(Decoder& decoder, const QTemporaryDir& work)
             const auto dir = work.filePath(QStringLiteral("mode-%1-%2/recon_png").arg(edge).arg(fps));
             recorder.submitFrame({3, round}, dir, QStringLiteral("probe"), image532, image1064, true);
             const auto result = receipts.wait(round++);
-            require(result.config == config, "recorded preset differs");
+            require(result.config == config &&
+                    result.encoderWorkerThreads == RingVideoConfig::encoderWorkerThreads(config),
+                    "recorded preset or planned encoder worker count differs");
             const auto decoded = checkPair(decoder, result);
             require(decoded[1].lastLuma > decoded[0].lastLuma + 80, "wavelengths did not keep independent pixels");
             std::cout << "PASS MF decoded " << edge << "x" << edge << " @ " << fps
@@ -315,13 +350,47 @@ void verifyWallClock(Decoder& decoder, const QTemporaryDir& work, int fps)
     require(recorder.shutdown(3000), "wall-clock shutdown");
     const auto decoded = checkPair(decoder, result);
     const auto expected = result.wallDurationMs * fps / 1000;
-    require(result.inputFrames == 5 && expected >= 20 && std::abs(decoded[0].frames - expected) <= 3 &&
+    require(result.inputFrames == 5 && expected >= std::max<qint64>(5, fps * 600 / 1000) &&
+            std::abs(decoded[0].frames - expected) <= 3 &&
             decoded[0].frames == decoded[1].frames, "wall-clock frame count differs");
     for (const auto& video : decoded)
         require(video.lastLuma > video.firstLuma + 100, "terminal image is absent from the last decoded frame");
     std::cout << "PASS wall-clock " << fps << " fps, " << result.wallDurationMs << " ms, "
               << result.inputFrames << " inputs -> " << decoded[0].frames
               << " decoded frames per wavelength, terminal pixels confirmed\n";
+}
+
+void verifyFrozenSealAndEncoderFallback(Decoder& decoder, const QTemporaryDir& work)
+{
+    Receipts receipts;
+    RingVideoRecorder recorder(receipts.callback());
+    recorder.simulateRejectedEncoderParams();
+    const RingVideoConfig config{true, 640, 15};
+    recorder.setConfig(config);
+    const auto preview = gradient(640, 640, 20);
+    const auto terminal532 = gradient(640, 640, 155);
+    const auto terminal1064 = gradient(640, 640, 195);
+    for (quint64 generation : {0, 1}) {
+        const Round round{6, generation};
+        const auto dir = work.filePath(QStringLiteral("frozen-%1/recon_png").arg(generation));
+        if (generation == 0) {
+            recorder.submitFrame(round, dir, {}, preview, preview, false);
+            std::this_thread::sleep_for(180ms);
+            recorder.submitFrame(round, dir, {}, terminal532, terminal1064, true, QStringLiteral("imaging_frozen"));
+        } else {
+            recorder.submitFrame(round, dir, {}, terminal532, terminal1064, false);
+            recorder.finalizeRound(round, QStringLiteral("imaging_frozen"));
+        }
+        const auto result = receipts.wait(generation);
+        const auto pair = checkPair(decoder, result);
+        require(result.reason == "imaging_frozen" &&
+                result.encoderWorkerThreads == RingVideoConfig::encoderWorkerThreads(config) &&
+                !result.encoderWorkerThreadsApplied, "frozen seal and rejected encoder attributes reported");
+        require(pair[0].lastLuma > 135 && pair[1].lastLuma > 175 &&
+                pair[1].lastLuma > pair[0].lastLuma + 25, "both frozen videos kept their last input pixels");
+    }
+    require(recorder.shutdown(3000), "frozen fallback test shutdown");
+    std::cout << "PASS encoder parameters rejected, nullptr fallback decoded, both imaging_frozen paths sealed\n";
 }
 
 void verifyRoundRoutingAndPressure(Decoder& decoder, const QTemporaryDir& work)
@@ -391,11 +460,13 @@ int main(int argc, char** argv)
         const QTemporaryDir work;
         require(work.isValid(), "cannot create temp directory");
         verifyConfigAndIsolation(work);
+        verifyEncoderWorkerThreads();
         verifyFailures(work);
         Decoder decoder;
         verifyModes(decoder, work);
-        verifyWallClock(decoder, work, 30);
-        verifyWallClock(decoder, work, 60);
+        for (int fps : RingVideoConfig::frameRates)
+            verifyWallClock(decoder, work, fps);
+        verifyFrozenSealAndEncoderFallback(decoder, work);
         verifyRoundRoutingAndPressure(decoder, work);
         return 0;
     } catch (const std::exception& error) {

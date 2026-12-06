@@ -540,8 +540,7 @@ MainWindow::MainWindow(QWidget *parent)
                     owner->m_timeoutPresentation.publish(measurementSession, roundGeneration,
                         win->capturePngRender(win->lastSeq()));
                 }
-                if (owner->m_ringVideoConfig.enabled)
-                    owner->submitRingVideoFrame(round, image1, image2, roundComplete);
+                owner->submitRingVideoFrame(round, submitIndex, image1, image2, roundComplete);
                 if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
                 owner->updateRingImagingStatus();
                 if (roundComplete)
@@ -636,6 +635,7 @@ MainWindow::MainWindow(QWidget *parent)
                 // bounded local queue, even before its IPC notification.
                 if (submitIndex != 0)
                     m_roundUi.recordSubmitIndex(submitIndex);
+                recordRingVideoGateBlockLocked(round, submitIndex, m_ringAssembler->lastEmittedLogicalTriggerIndex());
                 if (m_imagingBypass) m_imagingBypass->observeBlockResult(submitted);
             } catch (...) {
                 if (m_imagingBypass) m_imagingBypass->observeBlockException();
@@ -825,6 +825,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    stopRingVideoGateDrain();
     m_ringVideoRecorder.reset();
     m_imagingServiceReady.store(false, std::memory_order_release);
     settlePendingTerminalPngs(QStringLiteral("application_closed"));
@@ -2152,12 +2153,13 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         [this](const TriggerGroupConstPtr& frame) {
             return ringFeedSink(frame);
         });
+    connectRingVideoGate();
     m_netController->setPhysicalRoundBoundarySink(
         [this, source = m_netController](const paimage::PhysicalRoundEvent& event) {
             // RoundStarted 不依赖 startupFilter 数量，首物理触发返回前关闸。
             if (m_motorScanMonitor) m_motorScanMonitor->onPhysicalRoundEvent(event);
             if (event.kind == paimage::PhysicalRoundEvent::Kind::RoundStarted) {
-                bindRingRoundDirection({event.measurementSession, event.roundGeneration});
+                bindRingRoundDirection(event);
                 return;
             }
             if (event.kind == paimage::PhysicalRoundEvent::Kind::CountBoundary) {
@@ -2295,8 +2297,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             QMetaObject::invokeMethod(this, [this, source, event, uiBefore, autoCommit,
                                              hasAutoCommit, captured, resetFailed] {
                 if (m_netController != source) return;
-                if (m_ringVideoConfig.enabled && m_ringVideoRecorder && event.roundGeneration > 0)
-                    m_ringVideoRecorder->finalizeRound({event.measurementSession, event.roundGeneration - 1});
+                if (event.roundGeneration > 0)
+                    onRingVideoTimeoutBoundary({event.measurementSession, event.roundGeneration - 1});
                 updateRingImagingStatus();
                 if (hasAutoCommit && !autoCommit.failed)
                     applyAutoSaveCommitToUi(autoCommit);
@@ -4239,6 +4241,7 @@ void MainWindow::updateNetworkInfoIndicator()
 // =====================================================================
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    stopRingVideoGateDrain();
     if (m_closeReady) {
         event->accept();
         return;
@@ -4379,8 +4382,7 @@ void MainWindow::ensureRingConfigDialog()
     connect(m_ringConfigDialog, &RingConfigDialog::videoRecordConfigChanged,
             this, [this](const RingVideoConfig& config) {
         if (m_ringVideoConfig == config) return;
-        m_ringVideoConfig = config;
-        if (m_ringVideoRecorder) m_ringVideoRecorder->setConfig(config);
+        applyRingVideoConfig(config);
         if (m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked())
             setImagingParamControlsEnabled(false);
     });
@@ -5555,13 +5557,15 @@ void MainWindow::onMotorScanLinkageParams(const motor_scan_linkage::Params &para
 // =====================================================================
 // 电机方向在采集侧锁定，轮次状态在 UI 线程更新。
 // =====================================================================
-void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
+void MainWindow::bindRingRoundDirection(const paimage::PhysicalRoundEvent& event)
 {
+    const paimage::RoundIdentity round{event.measurementSession, event.roundGeneration};
     const auto direction = m_ringRoundDirection.bind(round);
     bool admitted = false;
     bool skipped = false;
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        syncRingVideoGateRoundLocked(event);
         if (round.measurementSession == m_ringAdmissionSession && !m_ringReadyFromRound.valid()) {
             if (m_measurementRingImagingAvailable.load() && m_imagingServiceReady.load()) {
                 m_ringReadyFromRound = round;
@@ -5831,11 +5835,18 @@ void MainWindow::closePngDelivery()
 
 void MainWindow::prepareRingMeasurement(quint64 session)
 {
+    stopRingVideoGateDrain();
+    m_ringVideoActiveRound = {};
+    m_ringVideoGateClosedRound = {};
+    m_ringVideoGateSealedRound = {};
+    const auto snap = m_netController ? m_netController->physicalRoundSnapshot()
+                                     : paimage::PhysicalRoundNormalizer::Snapshot{};
     if (!m_firstRingMeasurementSession) m_firstRingMeasurementSession = session;
     if (m_imagingBypass) m_imagingBypass->beginSession(session);
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         m_ringAdmissionSession = session;
+        m_ringVideoGateShared = {snap.disableCountBoundary, snap.configuredLogicalTriggersPerRound, {}, 0};
         m_ringReadyFromRound = {};
         m_ringSkippedForReadiness = false;
         m_ringPresentation.reset();
@@ -5850,23 +5861,169 @@ void MainWindow::syncTimeoutPngSettings()
     m_timeoutPresentation.configure(m_reconSaveEnabled, m_reconSaveDir, m_reconSaveSuffix);
 }
 
-void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage& image532,
-                                      const QImage& image1064, bool roundComplete)
+void MainWindow::connectRingVideoGate()
 {
-    if (!m_ringVideoConfig.enabled || m_closing || !m_isMeasuring || !m_netController ||
-        !m_netController->isSaving() || !m_chkRealtimeImaging->isChecked() ||
-        (!m_autoSaveEnabled && !m_reconSaveEnabled)) return;
+    const QPointer<NetworkController> source(m_netController);
+    m_netController->setFrontendImagingGateClosedSink([this, source](paimage::RoundIdentity round,
+                                                                   std::uint64_t threshold) {
+        // START can replay ingress on the GUI thread under the receiver lock.
+        QMetaObject::invokeMethod(this, [this, source, round, threshold] {
+            if (!source || m_netController != source.data()) return;
+            onFrontendImagingGateClosed(round, threshold);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::syncRingVideoGateRoundLocked(const paimage::PhysicalRoundEvent& event)
+{
+    const paimage::RoundIdentity round{event.measurementSession, event.roundGeneration};
+    auto& shared = m_ringVideoGateShared;
+    if (shared.round.valid() && round < shared.round) return;
+    if (!shared.round.valid() || shared.round < round) {
+        shared.round = round;
+        shared.freezeTargetSubmitIndex = 0;
+    }
+    shared.disableCountBoundary = event.disableCountBoundary;
+    shared.configuredLogicalTriggersPerRound = event.configuredLogicalTriggersPerRound;
+}
+
+void MainWindow::recordRingVideoGateBlockLocked(paimage::RoundIdentity round, quint64 submitIndex,
+                                               std::int64_t lastTriggerIndex)
+{
+    if (!round.valid()) return;
+    auto& shared = m_ringVideoGateShared;
+    if (!shared.round.valid() || shared.round < round) {
+        shared.round = round;
+        shared.freezeTargetSubmitIndex = 0;
+    }
+    if (shared.round == round && shared.disableCountBoundary && submitIndex > 0 &&
+        isLastTriggerBeforeFrontendImagingGate(lastTriggerIndex, shared.configuredLogicalTriggersPerRound)) {
+        shared.freezeTargetSubmitIndex = submitIndex;
+    }
+}
+
+void MainWindow::onFrontendImagingGateClosed(paimage::RoundIdentity round, std::uint64_t /*threshold*/)
+{
+    if (!round.valid()) return;
+    {
+        const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        if (round.measurementSession != m_ringAdmissionSession) return;
+    }
+    m_ringVideoGateClosedRound = std::max(m_ringVideoGateClosedRound, round);
+    if (!m_ringVideoConfig.enabled) {
+        m_ringVideoGateSealedRound = std::max(m_ringVideoGateSealedRound, round);
+        return;
+    }
+    if (round <= m_ringVideoGateSealedRound) return;
+    if (m_ringVideoRecorder && m_ringVideoActiveRound == round)
+        startRingVideoGateDrain(round);
+}
+
+void MainWindow::startRingVideoGateDrain(paimage::RoundIdentity round)
+{
+    if (!m_ringVideoConfig.enabled || m_closing) return;
+    if (!m_ringVideoGateDrainTimer) {
+        m_ringVideoGateDrainTimer = new QTimer(this);
+        m_ringVideoGateDrainTimer->setSingleShot(true);
+        m_ringVideoGateDrainTimer->setTimerType(Qt::PreciseTimer);
+    }
+    if (m_ringVideoGateTimerRound != round) {
+        m_ringVideoGateTimerRound = round;
+        m_ringVideoGateHardDeadline = QDeadlineTimer(5000, Qt::PreciseTimer);
+    }
+    const auto token = ++m_ringVideoGateTimerToken;
+    disconnect(m_ringVideoGateDrainConnection);
+    m_ringVideoGateDrainConnection = connect(m_ringVideoGateDrainTimer, &QTimer::timeout,
+                                             this, [this, token, round] {
+        if (token != m_ringVideoGateTimerToken || round != m_ringVideoGateTimerRound ||
+            round <= m_ringVideoGateSealedRound) return;
+        m_ringVideoRecorder->finalizeRound(round, QStringLiteral("imaging_frozen"));
+        m_ringVideoGateSealedRound = std::max(m_ringVideoGateSealedRound, round);
+        stopRingVideoGateDrain();
+    });
+    const auto delay = std::clamp<qint64>(m_ringVideoGateHardDeadline.remainingTime(), 0, 1500);
+    m_ringVideoGateDrainTimer->start(static_cast<int>(delay));
+}
+
+void MainWindow::stopRingVideoGateDrain()
+{
+    if (m_ringVideoGateDrainTimer) {
+        m_ringVideoGateDrainTimer->stop();
+        disconnect(m_ringVideoGateDrainConnection);
+    }
+    ++m_ringVideoGateTimerToken;
+    m_ringVideoGateTimerRound = {};
+}
+
+void MainWindow::onRingVideoTimeoutBoundary(paimage::RoundIdentity oldRound)
+{
+    if (m_ringVideoGateTimerRound == oldRound) stopRingVideoGateDrain();
+    m_ringVideoGateSealedRound = std::max(m_ringVideoGateSealedRound, oldRound);
+    if (m_ringVideoConfig.enabled && m_ringVideoRecorder)
+        m_ringVideoRecorder->finalizeRound(oldRound, QStringLiteral("timeout_boundary"));
+}
+
+void MainWindow::applyRingVideoConfig(const RingVideoConfig& config)
+{
+    if (!config.enabled) {
+        stopRingVideoGateDrain();
+        delete m_ringVideoGateDrainTimer;
+        m_ringVideoGateDrainTimer = nullptr;
+        if (m_ringVideoGateClosedRound.valid())
+            m_ringVideoGateSealedRound = std::max(m_ringVideoGateSealedRound, m_ringVideoGateClosedRound);
+        m_ringVideoActiveRound = {};
+    }
+    m_ringVideoConfig = config;
+    if (m_ringVideoRecorder) m_ringVideoRecorder->setConfig(config);
+}
+
+void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, quint64 submitIndex,
+                                      const QImage& image532, const QImage& image1064, bool roundComplete)
+{
+    if (!m_ringVideoConfig.enabled || !round.valid() || round <= m_ringVideoGateSealedRound) return;
+
+    RingVideoGateShared shared;
+    {
+        const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        shared = m_ringVideoGateShared;
+    }
+    const bool freezeHit = !roundComplete && shared.disableCountBoundary && shared.round == round &&
+        shared.freezeTargetSubmitIndex > 0 && submitIndex >= shared.freezeTargetSubmitIndex;
+    const bool videoTerminal = roundComplete || freezeHit;
+    const auto terminalReason = roundComplete ? QStringLiteral("terminal_frame")
+                                              : QStringLiteral("imaging_frozen");
+    const auto sealRound = [&] {
+        m_ringVideoGateSealedRound = std::max(m_ringVideoGateSealedRound, round);
+        stopRingVideoGateDrain();
+    };
+    const auto sealIfTerminal = [&] {
+        if (videoTerminal && m_ringVideoRecorder && m_ringVideoActiveRound == round) {
+            m_ringVideoRecorder->finalizeRound(round, terminalReason);
+            sealRound();
+        }
+    };
+    if (m_closing || !m_isMeasuring || !m_netController || !m_netController->isSaving() ||
+        !m_chkRealtimeImaging->isChecked() || (!m_autoSaveEnabled && !m_reconSaveEnabled)) {
+        sealIfTerminal();
+        return;
+    }
 
     QString directory;
     if (m_autoSaveEnabled) {
-        if (!m_netController->autoSaveEnabled()) return;
+        if (!m_netController->autoSaveEnabled()) {
+            sealIfTerminal();
+            return;
+        }
         const auto request = m_netController->autoSaveRequestId();
         if (m_ringVideoDirectoryRound == round && m_ringVideoDirectoryRequest == request) {
             directory = m_ringVideoDirectory;
         } else {
             const auto bound = m_netController->lookupAutoSaveRoundDirectory(
                 round.measurementSession, round.roundGeneration);
-            if (bound.isEmpty()) return;
+            if (bound.isEmpty()) {
+                sealIfTerminal();
+                return;
+            }
             directory = QDir(bound).filePath(QStringLiteral("recon_png"));
             m_ringVideoDirectoryRound = round;
             m_ringVideoDirectoryRequest = request;
@@ -5875,7 +6032,10 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
     } else {
         directory = m_reconSaveDir;
     }
-    if (directory.isEmpty()) return;
+    if (directory.isEmpty()) {
+        sealIfTerminal();
+        return;
+    }
 
     try {
         if (!m_ringVideoRecorder) {
@@ -5893,6 +6053,8 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
                              {"roundGeneration", QString::number(result.round.roundGeneration)},
                              {"directory", result.directory}, {"resolution", result.config.resolution},
                              {"fps", result.config.fps}, {"wallDurationMs", result.wallDurationMs},
+                             {"encoderWorkerThreads", result.encoderWorkerThreads},
+                             {"encoderWorkerThreadsApplied", result.encoderWorkerThreadsApplied},
                              {"inputFrames", result.inputFrames}, {"overwrittenInputFrames", result.overwrittenInputFrames},
                              {"droppedInputFrames", result.droppedInputFrames}, {"catchUpLimits", result.catchUpLimits},
                              {"wallClockResets", result.wallClockResets}, {"reason", result.reason},
@@ -5908,7 +6070,14 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
             });
             m_ringVideoRecorder->setConfig(m_ringVideoConfig);
         }
-        m_ringVideoRecorder->submitFrame(round, directory, m_reconSaveSuffix, image532, image1064, roundComplete);
+        m_ringVideoRecorder->submitFrame(round, directory, m_reconSaveSuffix,
+                                         image532, image1064, videoTerminal, terminalReason);
+        m_ringVideoActiveRound = round;
+        if (videoTerminal) {
+            sealRound();
+        } else if (round <= m_ringVideoGateClosedRound) {
+            startRingVideoGateDrain(round);
+        }
     } catch (...) {
         recordDiagnosticAction(QStringLiteral("ring_video_failed"),
                                {{QStringLiteral("result"), QStringLiteral("submit_video_exception")}});
@@ -5918,6 +6087,8 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
 
 void MainWindow::finalizeRingVideo(const QString& reason)
 {
+    stopRingVideoGateDrain();
+    m_ringVideoActiveRound = {};
     if (!m_ringVideoConfig.enabled || !m_ringVideoRecorder) return;
     m_ringVideoRecorder->finalizeActive(reason);
     m_ringVideoDirectory.clear();

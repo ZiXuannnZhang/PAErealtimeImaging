@@ -20,6 +20,7 @@ struct CapturedBlock {
     std::vector<uint8_t> channels;
     int blockSeq = -1;
     paimage::RoundIdentity round;
+    std::int64_t logicalTriggerIndex = -1;
 };
 
 struct Runner {
@@ -82,7 +83,8 @@ struct Fixture {
                                           int blockSeq,
                                           const paimage::RoundIdentity &round, bool roundComplete) {
             blocks.push_back({std::move(raw), std::move(angles),
-                              std::move(channelIds), blockSeq, round});
+                              std::move(channelIds), blockSeq, round,
+                              assembler.lastEmittedLogicalTriggerIndex()});
         });
         assembler.setProgressCallback([this] { ++progress; });
         assembler.setTimeoutCallback([this] { ++timeouts; });
@@ -123,6 +125,7 @@ bool testNormalFullLength(Runner &r)
     r.equal(b.angles, {10.0f, 30.0f}, "normal angles changed");
     r.equal(b.channels, {uint8_t(1), uint8_t(3)}, "selected channels changed");
     r.check(b.blockSeq == 0, "first block sequence must be zero");
+    r.check(b.logicalTriggerIndex == -1, "pushChannelLine has no normalized trigger index");
     r.check(f.progress == 1, "one trigger completion expected");
     return true;
 }
@@ -494,6 +497,29 @@ bool testNormalGoldenRegression(Runner &r)
     return true;
 }
 
+bool testLastEmittedLogicalTriggerIndex(Runner &r)
+{
+    Fixture f;
+    f.configure({1}, 2, 1);
+    for (int index = 0; index < 4; ++index) {
+        auto group = std::make_shared<TriggerGroup>();
+        group->cardId = 0;
+        group->measurementSession = 1;
+        group->logicalTriggerIndex = index;
+        group->triggerSeq = uint16_t(index);
+        group->freqA = {1.f};
+        group->isFinalLogicalTrigger = index == 3;
+        f.assembler.pushCardGroup(group, 1);
+    }
+    r.check(f.blocks.size() == 2, "one preview block and one terminal block");
+    if (f.blocks.size() != 2) return false;
+    r.check(f.blocks[0].logicalTriggerIndex == 1, "preview block exposes its last trigger in callback");
+    r.check(f.blocks[1].logicalTriggerIndex == 3, "terminal block exposes its last trigger after phase reset");
+    f.assembler.reset();
+    r.check(f.assembler.lastEmittedLogicalTriggerIndex() == -1, "assembler reset clears the trigger index");
+    return true;
+}
+
 bool testOrderedCardGroups(Runner &r)
 {
     Fixture f;
@@ -566,6 +592,7 @@ int main()
         {"R4 generation gap/session floor", testGenerationGapAndSessionFloor},
         {"R10 measurement session restart", testMeasurementSessionRestart},
         {"multi-card order, ownership, gap and reverse", testOrderedCardGroups},
+        {"last emitted logical trigger index", testLastEmittedLogicalTriggerIndex},
     };
 
     for (const auto &test : tests) {

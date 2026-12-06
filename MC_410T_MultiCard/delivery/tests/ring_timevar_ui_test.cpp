@@ -36,21 +36,23 @@ void checkVideoSettings(RingConfigDialog& dialog, ImagingController& controller)
     check(!enabled->isChecked() && !resolution->isEnabled() && !fps->isEnabled(), "recording factory enable state");
     check(resolution->count() == 5 && resolution->currentIndex() == 2 &&
           resolution->currentText() == QStringLiteral("1280×1280"), "recording factory resolution");
-    check(fps->count() == 3 && fps->currentIndex() == 1 && fps->currentText() == "30 fps", "recording factory fps");
+    check(fps->count() == 5 && fps->currentIndex() == 1 && fps->currentText() == "15 fps", "recording factory fps");
     for (int index = 0; index < resolution->count(); ++index)
         check(resolution->itemData(index).toInt() == RingVideoConfig::resolutions[index], "resolution option");
+    const QStringList fpsLabels{"10 fps", "15 fps", "24 fps", "30 fps", "60 fps"};
     for (int index = 0; index < fps->count(); ++index)
-        check(fps->itemData(index).toInt() == RingVideoConfig::frameRates[index], "fps option");
+        check(fps->itemData(index).toInt() == RingVideoConfig::frameRates[index] &&
+              fps->itemText(index) == fpsLabels[index], "fps option");
     check(enabled->parentWidget() == resolution->parentWidget() && enabled->parentWidget() == fps->parentWidget(),
           "recording controls are not on one row");
 
     enabled->setChecked(true);
     check(resolution->isEnabled() && fps->isEnabled(), "recording controls stayed disabled");
     resolution->setCurrentIndex(4);
-    fps->setCurrentIndex(2);
+    fps->setCurrentIndex(4);
     enabled->setChecked(false);
     check(!resolution->isEnabled() && !fps->isEnabled() && resolution->currentIndex() == 4 &&
-          fps->currentIndex() == 2, "disabled recording dropped the selected values");
+          fps->currentIndex() == 4, "disabled recording dropped the selected values");
     click(dialog, "设为默认");
     check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{false, 1920, 60},
           "disabled preferences did not persist");
@@ -81,12 +83,12 @@ void checkVideoSettings(RingConfigDialog& dialog, ImagingController& controller)
     fps->setCurrentIndex(0);
     enabled->setChecked(false);
     dialog.reject();
-    check(enabled->isChecked() && resolution->currentIndex() == 4 && fps->currentIndex() == 2 &&
+    check(enabled->isChecked() && resolution->currentIndex() == 4 && fps->currentIndex() == 4 &&
           applications == 1, "cancel changed accepted video config");
     resolution->setCurrentIndex(0);
     click(dialog, "恢复默认");
-    check(resolution->currentIndex() == 4 && fps->currentIndex() == 2, "restore video defaults");
-    fps->setCurrentIndex(0);
+    check(resolution->currentIndex() == 4 && fps->currentIndex() == 4, "restore video defaults");
+    fps->setCurrentIndex(2);
     click(dialog, "确定");
     check(applications == 2 && received == RingVideoConfig{true, 1920, 24} &&
           measurements == 0 && controller.serviceLifecycleToken() == lifecycle, "video-only OK changed measurement");
@@ -95,13 +97,20 @@ void checkVideoSettings(RingConfigDialog& dialog, ImagingController& controller)
 
     QSettings ini(paimageSettingsPath(), QSettings::IniFormat);
     ini.beginGroup("RingConfigDialog/Defaults");
+    for (int legacyFps : {24, 30, 60}) {
+        ini.setValue("ringVideoFps", legacyFps);
+        ini.sync();
+        RingConfigDialog reopened(&controller);
+        check(widget<QComboBox>(reopened, "ringVideoFps")->currentData().toInt() == legacyFps,
+              "legacy INI frame rate was not retained");
+    }
     ini.setValue("ringVideoResolution", "broken");
     ini.setValue("ringVideoFps", 25);
     ini.sync();
-    check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{true, 1280, 30}, "invalid video INI fallback");
+    check(RingConfigDialog::loadVideoRecordDefaults() == RingVideoConfig{true, 1280, 15}, "invalid video INI fallback");
     for (const auto* key : {"ringVideoEnabled", "ringVideoResolution", "ringVideoFps"}) ini.remove(key);
     ini.sync();
-    std::cout << "PASS video UI 5x3 defaults, disable retains values, INI restart/restore/fallback, apply/OK/cancel\n";
+    std::cout << "PASS video UI 5x5 defaults, disable retains values, INI restart/restore/fallback, apply/OK/cancel\n";
 }
 
 int main(int argc,char** argv) {

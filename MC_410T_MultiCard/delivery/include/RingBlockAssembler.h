@@ -127,6 +127,7 @@ public:
     // older session until the new normalized identity is observed.
     void beginMeasurementSession(std::uint64_t measurementSession);
 
+    std::int64_t lastEmittedLogicalTriggerIndex() const noexcept { return m_lastEmittedLogicalTriggerIndex; }
     void setBlockCallback(BlockCallback cb) { m_callback = std::move(cb); }
     void setProgressCallback(ProgressCallback cb) { m_progressCallback = std::move(cb); }
     void setTimeoutCallback(TimeoutCallback cb) { m_timeoutCallback = std::move(cb); }
@@ -173,12 +174,14 @@ private:
     using Lines = std::array<std::pair<const float *, std::size_t>, 8>;
     void drainOrderedTriggers();
     void appendCompletedTrigger(const paimage::RoundIdentity &round, const Lines &lines,
-                                std::uint64_t logicalIndex, bool sourceRoundComplete);
+                                std::uint64_t index, std::int64_t logicalTriggerIndex,
+                                bool sourceRoundComplete);
     void resetRoundState(bool requireNewIdentity); // physical timeout reset
     void resetPhaseAndResidual(bool countResidual);
     bool acceptRound(const paimage::RoundIdentity &round);
     void notifyRoundTransition(const RoundTransition &event) const;
 
+    std::int64_t m_lastEmittedLogicalTriggerIndex = -1;
     BlockCallback m_callback;
     ProgressCallback m_progressCallback;
     bool m_configured = false;

@@ -8,6 +8,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <codecapi.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -176,6 +177,8 @@ struct Track {
     QString tempPath;
     ComPtr<IMFSinkWriter> writer;
     DWORD stream = 0;
+    bool opened = false;
+    bool workerThreadsApplied = false;
     QByteArray nv12;
 
     void discard()
@@ -192,7 +195,8 @@ struct Track {
         discard();
     }
 
-    void open(const MediaFoundation& mf, const RingVideoConfig& config, const QString& path)
+    void open(const MediaFoundation& mf, const RingVideoConfig& config, const QString& path,
+              bool simulateRejectedEncoderParams)
     {
         result.path = path;
         QFile reservation(path + QStringLiteral(".tmp"));
@@ -215,8 +219,20 @@ struct Track {
         checkHr(writer->AddStream(output.Get(), &stream), "AddStream");
         const auto input = videoType(mf, config, MFVideoFormat_NV12);
         checkHr(input->SetUINT32(MF_MT_DEFAULT_STRIDE, config.resolution), "MF_MT_DEFAULT_STRIDE");
-        checkHr(writer->SetInputMediaType(stream, input.Get(), nullptr), "SetInputMediaType");
+        constexpr GUID kEncNumWorkerThreads = {STATIC_CODECAPI_AVEncNumWorkerThreads};
+        const int workerThreads = RingVideoConfig::encoderWorkerThreads(config, 0);
+        ComPtr<IMFAttributes> encodingParams;
+        if (SUCCEEDED(mf.attributes(encodingParams.GetAddressOf(), 1)) &&
+            SUCCEEDED(encodingParams->SetUINT32(kEncNumWorkerThreads, static_cast<UINT32>(workerThreads)))) {
+            const HRESULT setInput = simulateRejectedEncoderParams
+                ? E_INVALIDARG
+                : writer->SetInputMediaType(stream, input.Get(), encodingParams.Get());
+            workerThreadsApplied = SUCCEEDED(setInput);
+        }
+        if (!workerThreadsApplied)
+            checkHr(writer->SetInputMediaType(stream, input.Get(), nullptr), "SetInputMediaType");
         checkHr(writer->BeginWriting(), "BeginWriting");
+        opened = true;
         const int yBytes = config.resolution * config.resolution;
         nv12.resize(yBytes + yBytes / 2);
         std::memset(nv12.data() + yBytes, 128, yBytes / 2);
@@ -294,7 +310,7 @@ class Recording {
 public:
     explicit Recording(const RoundInfo& info) : m_anchor(info.start), m_config(info.config) {}
 
-    void open(const RoundInfo& info, const MediaFoundation& mf)
+    void open(const RoundInfo& info, const MediaFoundation& mf, bool simulateRejectedEncoderParams)
     {
         QDir directory(info.directory);
         if (!directory.mkpath(QStringLiteral(".")))
@@ -321,7 +337,7 @@ public:
         for (int index = 0; index < int(m_tracks.size()); ++index) {
             auto& track = m_tracks[index];
             try {
-                track.open(mf, m_config, trackPath(m_stem, m_fileNumber, index));
+                track.open(mf, m_config, trackPath(m_stem, m_fileNumber, index), simulateRejectedEncoderParams);
             } catch (const VideoFailure& failure) {
                 track.fail(failure.message);
             } catch (...) {
@@ -404,6 +420,11 @@ public:
             end.when - inbox.info.start).count();
         result.catchUpLimits = m_catchUpLimits;
         result.wallClockResets = m_wallResets;
+        result.encoderWorkerThreads = RingVideoConfig::encoderWorkerThreads(m_config, 0);
+        result.encoderWorkerThreadsApplied = std::any_of(m_tracks.begin(), m_tracks.end(),
+            [](const Track& track) { return track.opened; }) &&
+            std::all_of(m_tracks.begin(), m_tracks.end(),
+            [](const Track& track) { return !track.opened || track.workerThreadsApplied; });
         for (int index = 0; index < int(m_tracks.size()); ++index) {
             auto& track = m_tracks[index];
             if (track.writer.Get()) {
@@ -438,7 +459,8 @@ private:
 } // namespace
 
 struct RingVideoRecorder::State {
-    State(const Completion& callback, bool failLoad) : completion(callback), simulateMissingMf(failLoad) {}
+    State(const Completion& callback, bool failLoad, bool rejectEncoderParams)
+        : completion(callback), simulateMissingMf(failLoad), simulateRejectedEncoderParams(rejectEncoderParams) {}
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -453,9 +475,10 @@ struct RingVideoRecorder::State {
 
     std::mutex completionMutex;
     Completion completion;
-    bool simulateMissingMf;
+    const bool simulateMissingMf;
+    const bool simulateRejectedEncoderParams;
 
-    void submit(RoundInfo info, Images images, bool terminal)
+    void submit(RoundInfo info, Images images, bool terminal, const QString& terminalReason)
     {
         const auto when = info.start;
         std::optional<Images> replaced;
@@ -482,7 +505,8 @@ struct RingVideoRecorder::State {
             ++newest->inputFrames;
             if (terminal) {
                 newest->terminal = std::move(images);
-                newest->end = RoundEnd{when, QStringLiteral("terminal_frame")};
+                newest->end = RoundEnd{when, terminalReason.isEmpty()
+                    ? QStringLiteral("terminal_frame") : terminalReason};
                 sealedThrough = std::max(sealedThrough, newest->info.round);
             } else {
                 replaced = std::move(newest->latest);
@@ -573,7 +597,7 @@ struct RingVideoRecorder::State {
                             throw;
                         }
                     }
-                    recording->open(batch.info, *mf);
+                    recording->open(batch.info, *mf, simulateRejectedEncoderParams);
                 }
                 if (batch.latest) recording->cache(*batch.latest);
                 recording->writeDue(*mf, batch.end ? batch.end->when : cutoff);
@@ -635,7 +659,8 @@ void RingVideoRecorder::setConfig(const RingVideoConfig& config)
 }
 
 void RingVideoRecorder::submitFrame(Round round, const QString& directory, const QString& suffix,
-                                   const QImage& img532, const QImage& img1064, bool roundComplete)
+                                   const QImage& img532, const QImage& img1064, bool roundComplete,
+                                   const QString& terminalReason)
 {
     if (!m_config.enabled || directory.isEmpty() || img532.isNull() || img1064.isNull() ||
         !round.valid() || m_shutdownRequested || m_threadStartFailure == round) return;
@@ -647,10 +672,12 @@ void RingVideoRecorder::submitFrame(Round round, const QString& directory, const
     if (!m_state) {
         try {
             bool simulateMissingMf = false;
+            bool simulateRejectedEncoderParams = false;
 #ifdef RING_VIDEO_RECORDER_TEST
             simulateMissingMf = m_simulateMissingMf;
+            simulateRejectedEncoderParams = m_simulateRejectedEncoderParams;
 #endif
-            auto state = std::make_shared<State>(m_completion, simulateMissingMf);
+            auto state = std::make_shared<State>(m_completion, simulateMissingMf, simulateRejectedEncoderParams);
             m_worker = std::thread([state] {
                 try {
                     state->run();
@@ -672,18 +699,20 @@ void RingVideoRecorder::submitFrame(Round round, const QString& directory, const
             result.config = m_config;
             result.directory = directory;
             result.reason = QStringLiteral("worker_start_failed");
+            result.encoderWorkerThreads = RingVideoConfig::encoderWorkerThreads(m_config, 0);
             result.inputFrames = 1;
             for (auto& track : result.tracks) track.error = result.reason;
             if (m_completion) m_completion(std::move(result));
             return;
         }
     }
-    if (!stopped()) m_state->submit(std::move(info), {img532, img1064}, roundComplete);
+    if (!stopped()) m_state->submit(std::move(info), {img532, img1064}, roundComplete, terminalReason);
 }
 
-void RingVideoRecorder::finalizeRound(Round round)
+void RingVideoRecorder::finalizeRound(Round round, const QString& reason)
 {
-    if (m_state && round.valid()) m_state->seal(round, QStringLiteral("timeout_boundary"));
+    if (m_state && round.valid())
+        m_state->seal(round, reason.isEmpty() ? QStringLiteral("timeout_boundary") : reason);
 }
 
 void RingVideoRecorder::finalizeActive(const QString& reason)
