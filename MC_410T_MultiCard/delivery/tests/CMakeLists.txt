@@ -63,6 +63,8 @@ add_test(NAME ring_fbp_controller_burst_test COMMAND ring_fbp_controller_test --
 add_test(NAME ring_fbp_controller_faults_test COMMAND ring_fbp_controller_test --faults)
 add_test(NAME ring_layout_lifecycle_test COMMAND ring_fbp_controller_test --layout)
 add_test(NAME ring_terminal_delivery_test COMMAND ring_fbp_controller_test --terminal)
+add_test(NAME ring_preview_lock_timeout_test COMMAND ring_fbp_controller_test --preview-lock-timeout)
+set_tests_properties(ring_preview_lock_timeout_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 add_test(NAME ring_late_ack_test COMMAND ring_fbp_controller_test --late-ack)
 set_tests_properties(ring_late_ack_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 15)
 set_tests_properties(ring_terminal_delivery_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 15)
@@ -151,7 +153,7 @@ add_test(NAME ring_display_mapping_test COMMAND ring_display_mapping_test)
 # offscreen 平台先例同 diagnostic_dialog_test。
 add_executable(ring_display_render_test
     ring_display_render_test.cpp
-    ../src/ImagingDisplayWindow.cpp ../src/RingPngWriter.cpp
+    ../src/ImagingDisplayWindow.cpp ../src/RingDisplayRender.cpp ../src/RingPngWriter.cpp
     ../src/RingImageWidget.cpp
     ../src/RingColorBarWidget.cpp
     # 头文件显式列出（沿主工程 add_executable 先例）：AUTOMOC 需要
@@ -501,6 +503,7 @@ endif()
 # Keep the CPU DSP kernel optimized in Debug too; preserve symbols and no fast-math.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../src/RingTimevarLowpass.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../src/RingDisplayRender.cpp PROPERTIES COMPILE_OPTIONS "-O2")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../src/RingFractionalDelay.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 endif()
 

@@ -1,5 +1,6 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "ImagingDisplayWindow.h"
+#include "RingDisplayRender.h"
 
 #include <algorithm>
 #include <cmath>
@@ -290,53 +291,29 @@ void ImagingDisplayWindow::syncViewFrom(RingImageWidget *source)
     target->syncViewFrom(source->viewZoom(), source->viewCenter(), source->image().size());
 }
 
+namespace {
+
+const ringdisplay::RowSpan *matchingMaskRows(
+    const std::shared_ptr<const ImagingDisplayWindow::DisplayMask> &mask, int dn)
+{
+    if (mask && mask->enabled && mask->nx == dn && static_cast<int>(mask->rows.size()) == dn)
+        return mask->rows.data();
+    return nullptr;
+}
+
+} // namespace
+
 QImage ImagingDisplayWindow::renderFrame(const float *buf, int dn, double lo, double hi,
                                          const std::shared_ptr<const DisplayMask> &mask)
 {
-    if (!buf || dn <= 0) return QImage();
-    const double span = hi - lo;
-    // 显示掩膜（工作一）：仅在 LUT 与该帧尺寸匹配时生效；mask 为空（默认）时
-    // 与基线渲染逐位一致。掩膜内像素渲染期置零，不改任何缓存数据。
-    const std::vector<ringdisplay::RowSpan> *maskRows = nullptr;
-    if (mask && mask->enabled && mask->nx == dn &&
-        static_cast<int>(mask->rows.size()) == dn)
-        maskRows = &mask->rows;
-    // 缓冲区布局：x-major（索引 = xIdx*dn + yIdx，与 MATLAB column-major 参考一致）。
-    // 屏幕映射：列 = x 轴（右），行自顶向下对应 y 由小到大。首通道起点
-    // （9 点钟方向 = 数学角 180°，x 最小、y 居中）落在图像左侧中心，
-    // 且重建随角度沿顺时针方向展开。
-    QImage img(dn, dn, QImage::Format_Grayscale8);
-    if (img.isNull()) return img;
-    // 分块转置读取：源缓冲按列存放（xIdx 固定、yIdx 连续）。逐块读取可完全
-    // 利用缓存行，避免逐像素跨 3600×4 字节步长导致的缓存行失效（旧实现每
-    // 像素一次缓存未命中，两幅 3600² 图转换耗时秒级，阻塞信号显示刷新）。
-    constexpr int kBlock = 32;
-    for (int x0 = 0; x0 < dn; x0 += kBlock) {
-        const int xEnd = qMin(x0 + kBlock, dn);
-        for (int r0 = 0; r0 < dn; r0 += kBlock) {
-            const int rEnd = qMin(r0 + kBlock, dn);
-            uchar *lines[kBlock];
-            for (int r = r0; r < rEnd; ++r)
-                lines[r - r0] = img.scanLine(r);
-            for (int x = x0; x < xEnd; ++x) {
-                const float *col = buf + static_cast<size_t>(x) * dn;
-                for (int r = r0; r < rEnd; ++r) {
-                    double v = col[r];
-                    if (maskRows) {
-                        const ringdisplay::RowSpan &s = (*maskRows)[static_cast<size_t>(r)];
-                        if (s.covers(x))
-                            v = 0.0;   // 渲染期置零：环内显示为 0（可逆，缓存保持原始数据）
-                    }
-                    double t = 0.0;
-                    if (std::isfinite(v) && span > 0.0)
-                        t = (v - lo) / span;
-                    t = qBound(0.0, t, 1.0);
-                    lines[r - r0][x] = static_cast<uchar>(t * 255.0);
-                }
-            }
-        }
-    }
-    return img;
+    return ringdisplay::renderFrame(buf, dn, lo, hi, matchingMaskRows(mask, dn));
+}
+
+std::array<QImage, 2> ImagingDisplayWindow::renderPair(
+    const float *dualPlane, int dn, double lo1, double hi1, double lo2, double hi2,
+    const std::shared_ptr<const DisplayMask> &mask, QThreadPool *auxPool)
+{
+    return ringdisplay::renderPair(dualPlane, dn, lo1, hi1, lo2, hi2, matchingMaskRows(mask, dn), auxPool);
 }
 
 void ImagingDisplayWindow::applyRingFrame(std::shared_ptr<std::vector<float>> frame,
@@ -430,11 +407,11 @@ void ImagingDisplayWindow::rerenderCurrentFrame()
     if (m_lastDn <= 0 || !m_ringFrame ||
         m_ringFrame->size() < static_cast<size_t>(m_lastDn) * m_lastDn * 2)
         return;
-    m_img1->setImage(renderFrame(m_ringFrame->data(), m_lastDn,
-                                 m_range1.lower, m_range1.upper, m_mask));
-    m_img2->setImage(renderFrame(m_ringFrame->data()
-                                     + static_cast<size_t>(m_lastDn) * m_lastDn,
-                                 m_lastDn, m_range2.lower, m_range2.upper, m_mask));
+    const auto images = renderPair(m_ringFrame->data(), m_lastDn,
+                                   m_range1.lower, m_range1.upper, m_range2.lower, m_range2.upper,
+                                   m_mask);
+    m_img1->setImage(images[0]);
+    m_img2->setImage(images[1]);
     emit presentationChanged();
 }
 

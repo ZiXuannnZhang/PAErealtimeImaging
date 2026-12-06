@@ -931,25 +931,30 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
 
     const bool terminal = completion.reconstructionComplete && m_ringTerminalLayout.mappingBytes;
     const uint32_t snapshotSeq = ++m_ringSnapshotSeq;
+    bool published = true;
     if (!terminal) {
         const auto outputLock = m_ringOutputMutex.lock(20);
         if (outputLock != ring_input::Result::Ok && outputLock != ring_input::Result::Abandoned) {
-            if (sourceRoundComplete) { m_ringRound.close(); resetRingRecon(); }
-            sendError(QStringLiteral("环形输出锁失败 session=%1 round=%2 submit=%3")
-                          .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2011);
-            return;
+            published = false;
+            auto diag = roundDiagnostic;
+            diag["submit_index"] = QString::number(submitIndex);
+            diag["seq"] = static_cast<qint64>(snapshotSeq);
+            diag["lock_result"] = static_cast<int>(outputLock);
+            sendRingObservation(outputLock == ring_input::Result::Timeout
+                                    ? "preview_output_lock_timeout" : "preview_output_lock_failed",
+                                m_ringObs.snapshot(), diag);
+        } else {
+            auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
+            h->frame_ready = 0;
+            float *fb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(h + 1) + ringFramesOffset(blockSize, alines));
+            std::memcpy(fb, m_ringDisplay0.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
+            std::memcpy(fb + m_ringFrameSize, m_ringDisplay1.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
+            h->frame_seq = snapshotSeq;
+            h->frame_ready = 1;
+            m_ringOutputMutex.unlock();
         }
-        auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
-        h->frame_ready = 0;
-        float *fb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(h + 1) + ringFramesOffset(blockSize, alines));
-        std::memcpy(fb, m_ringDisplay0.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
-        std::memcpy(fb + m_ringFrameSize, m_ringDisplay1.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
-        h->frame_seq = snapshotSeq;
-        h->frame_ready = 1;
-        m_ringOutputMutex.unlock();
     }
 
-    bool published = true;
     if (terminal) {
         const auto locked = m_ringTerminalMutex.lock(250);
         published = false;

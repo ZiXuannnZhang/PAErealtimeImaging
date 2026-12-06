@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QTimer>
 #include <QThread>
+#include <QElapsedTimer>
+#include <QSemaphore>
 #include <QProcess>
 #include <QFile>
 #include <QTemporaryDir>
@@ -293,6 +295,190 @@ static int faultsTest(QCoreApplication &app)
 
 // Real controller -> ZMQ -> deployed ImagingSvc -> CUDA -> SHM readiness test.
 struct RingLayoutRegression {
+    static int previewLockTimeout(QCoreApplication &app)
+    {
+        ImagingController controller;
+        RingReconCudaConfig config;
+        ring_recon_cuda_set_defaults(&config);
+        config.sampDepth = 512;
+        config.daqHz = 10e6;
+        config.fov = .02;
+        config.gridSize = .001;
+        config.alinesPerChannelPerBlock = 6;
+        config.alinesPerChannelPerFrame = 9;
+        config.alinesPerFrame = 72;
+        config.enabledChannelCount = 4;
+        config.soundSpeedRadiiCount = 1;
+        config.soundSpeedRadii[0] = .007;
+        config.soundSpeedsCount = 2;
+        config.soundSpeeds[0] = 1490;
+        config.soundSpeeds[1] = 1560;
+        config.dbrSigRemove = 0;
+        config.singalImpair = 0;
+        config.sysDelay[0] = 5;
+        config.sysDelay[1] = 7;
+        for (int ch = 0; ch < 8; ++ch) {
+            config.enabledChannels[ch] = ch < 4;
+            config.radiusPerChannel[ch] = .004;
+        }
+        RingTimevarLowpassConfig timevar;
+        timevar.fcMaxMhz = 4;
+        timevar.fcMinMhz = 1;
+        RingFbpSettings fbp;
+        fbp.enabled = true;
+        fbp.angularSamples = 129;
+
+        bool ready = false, diagnosticOnly = true, correctPixels = true;
+        int errors = 0, stops = 0;
+        std::vector<quint64> previews, terminals;
+        std::vector<QJsonObject> timeouts, completed, incomplete;
+        QObject::connect(&controller, &ImagingController::svcReady, &app, [&] { ready = true; });
+        QObject::connect(&controller, &ImagingController::svcStopped, &app, [&] { ++stops; });
+        QObject::connect(&controller, &ImagingController::svcError, &app, [&](const QString& error) {
+            ++errors;
+            std::cerr << error.toStdString() << '\n';
+        });
+        QObject::connect(&controller, &ImagingController::svcStatus, &app,
+            [&](const QString& status, float, bool diagnostic) {
+                const auto prefix = QStringLiteral("[RingSHMObs] ");
+                if (!status.startsWith(prefix)) return;
+                const auto obs = QJsonDocument::fromJson(status.mid(prefix.size()).toUtf8()).object();
+                const auto kind = obs.value("kind").toString();
+                if (kind == "preview_output_lock_timeout") {
+                    diagnosticOnly = diagnosticOnly && diagnostic;
+                    timeouts.push_back(obs);
+                } else if (kind == "round_reconstruction_complete") {
+                    completed.push_back(obs);
+                } else if (kind == "round_block_count_mismatch") {
+                    incomplete.push_back(obs);
+                }
+            });
+        QObject::connect(&controller, &ImagingController::ringSnapshotReady, &app,
+            [&](int seq, quint64 submit, bool valid, quint64 session, quint64 round, bool complete, int index) {
+                const int nx = controller.ringDisplayNx();
+                const auto count = size_t(nx) * nx * 2;
+                auto frame = complete ? controller.terminalSnapshotBuffer(index)
+                                      : controller.previewSnapshotBuffer(index);
+                correctPixels = correctPixels && seq > 0 && valid && session == 17 && round == 1 &&
+                    complete == (index >= ImagingController::kPreviewSlots) &&
+                    frame && frame->size() == count &&
+                    std::all_of(frame->begin(), frame->end(), [](float v) { return std::isfinite(v); }) &&
+                    std::any_of(frame->begin(), frame->end(), [](float v) { return v != 0.0f; });
+                (complete ? terminals : previews).push_back(submit);
+                frame.reset();
+                controller.releaseSnapshotBuffer(index);
+            });
+
+        const auto waitFor = [&](auto predicate) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!predicate() && !errors && !stops && timer.elapsed() < 8000) {
+                QCoreApplication::processEvents();
+                QThread::msleep(2);
+            }
+            return !errors && !stops && predicate();
+        };
+        const auto fail = [&](const char* message) {
+            std::cerr << message << '\n';
+            controller.stopSvc();
+            return 1;
+        };
+        const auto submit = [&](int block, quint64 round, bool complete, quint64& submitIndex) {
+            QVector<float> raw(24 * 512), angles(24);
+            QVector<quint8> channels(24);
+            for (int j = 0; j < 6; ++j) {
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int line = j * 4 + ch;
+                    channels[line] = ch;
+                    angles[line] = float(config.sectorStartDeg + ch * 90 + (block * 3 + j / 2) * 10);
+                    for (int t = 0; t < 512; ++t)
+                        raw[line * 512 + t] = float(std::sin(t * .27) * std::exp(-std::pow((t - 80.) / 30, 2)));
+                }
+            }
+            std::uint64_t id = 0;
+            const bool accepted = controller.submitRingBlock(raw, angles, channels, {17, round}, block, &id, complete);
+            submitIndex = id;
+            return accepted && id != 0;
+        };
+        if (!controller.configureRing(config, timevar, nullptr, fbp) || !controller.startSvc() ||
+            !waitFor([&] { return ready && controller.isRunning(); }))
+            return fail("could not start the real ImagingSvc child");
+
+        const auto timeOutBlock = [&](quint64 round, bool sourceComplete) {
+            auto *header = static_cast<RingImagingShmHeader *>(controller.m_ringMapping.data());
+            QSemaphore held, release;
+            bool acquired = false;
+            uint32_t oldSeq = 0, oldReady = 0;
+            std::thread blocker([&] {
+                ring_input::Mutex mutex{ring_input::kOutputMutexName};
+                const auto locked = mutex.lock(5000);
+                acquired = locked == ring_input::Result::Ok;
+                ring_input::Unlock unlock{mutex};
+                if (acquired) {
+                    oldSeq = header->frame_seq;
+                    oldReady = header->frame_ready;
+                }
+                held.release();
+                if (acquired) release.acquire();
+            });
+            const bool gotLock = held.tryAcquire(1, 6000) && acquired;
+            QElapsedTimer heldTime;
+            heldTime.start();
+            const auto before = timeouts.size();
+            quint64 index = 0;
+            const bool reported = gotLock && submit(0, round, sourceComplete, index) &&
+                waitFor([&] { return timeouts.size() > before; });
+            const auto elapsed = heldTime.elapsed();
+            if (gotLock && elapsed < 30) QThread::msleep(30 - elapsed);
+            release.release();
+            blocker.join();
+            if (!reported || !controller.isRunning()) return false;
+            if (controller.m_ringOutputMutex.lock(100) != ring_input::Result::Ok) return false;
+            ring_input::Unlock unlock{controller.m_ringOutputMutex};
+            const auto &obs = timeouts.back();
+            return timeouts.size() == before + 1 && diagnosticOnly &&
+                obs.value("submit_index").toString() == QString::number(index) &&
+                obs.value("measurement_session").toString() == "17" &&
+                obs.value("round_generation").toString() == QString::number(round) &&
+                obs.value("seq").toInt() > 0 &&
+                obs.value("lock_result").toInt(-1) == int(ring_input::Result::Timeout) &&
+                header->frame_seq == oldSeq && header->frame_ready == oldReady;
+        };
+
+        const auto cleanClose = [](const QJsonObject& obs, int blocks, bool complete) {
+            return obs.value("blocks_consumed").toInt() == blocks &&
+                obs.value("expected_blocks").toInt() == 3 &&
+                obs.value("source_round_complete").toBool() &&
+                obs.value("reconstruction_complete").isBool() &&
+                obs.value("reconstruction_complete").toBool() == complete &&
+                obs.value("physical_phase").toString() == "unverified" &&
+                !obs.contains("submit_index") && !obs.contains("seq") && !obs.contains("lock_result");
+        };
+        if (!timeOutBlock(1, false) || !previews.empty() || !terminals.empty())
+            return fail("blocked preview did not produce a diagnostic-only drop with unchanged SHM");
+
+        quint64 previewIndex = 0, terminalIndex = 0;
+        if (!submit(1, 1, false, previewIndex) || !waitFor([&] { return !previews.empty(); }) ||
+            previews != std::vector<quint64>{previewIndex})
+            return fail("preview did not recover after releasing the output lock");
+        if (!submit(2, 1, true, terminalIndex) ||
+            !waitFor([&] { return !terminals.empty() && !completed.empty(); }) ||
+            terminals != std::vector<quint64>{terminalIndex} || completed.size() != 1 ||
+            !cleanClose(completed.front(), 3, true) || !correctPixels)
+            return fail("terminal pixels or complete-round evidence were incorrect after preview timeout");
+
+        // The same source-final block emits a preview-lock diagnostic and then
+        // a round-close diagnostic. The latter must retain only round fields.
+        if (!timeOutBlock(2, true) || !waitFor([&] { return !incomplete.empty(); }) ||
+            incomplete.size() != 1 || !cleanClose(incomplete.front(), 1, false) ||
+            previews.size() != 1 || terminals.size() != 1 || !controller.isRunning())
+            return fail("source-final preview timeout polluted the round close or stopped ImagingSvc");
+
+        controller.stopSvc();
+        std::cout << "PASS diagnostic-only preview drops, unchanged SHM, resumed preview, terminal pixels and clean round close\n";
+        return 0;
+    }
+
     static int optionalCalibration() {
         QTemporaryDir files;
         if (!files.isValid()) return 1;
@@ -438,7 +624,8 @@ struct RingLayoutRegression {
         ctrl.m_svcResourcesActive = true;
         ctrl.m_ringWorkerStop = false;
         ctrl.m_ringAdmission = true;
-        ctrl.m_dispConsumed[0] = ctrl.m_dispConsumed[1] = false;
+        for (int i = 0; i < ImagingController::kPreviewSlots; ++i)
+            ctrl.m_dispConsumed[i] = false;
         layout = ctrl.m_ringLayout;
         int received = 0;
         bool correct = true;
@@ -447,7 +634,7 @@ struct RingLayoutRegression {
                 bool complete, int buffer) {
                 ++received;
                 const auto *p = ctrl.snapshotBuffer(buffer);
-                correct = correct && buffer >= 2 && seq == 10 + received && submit == quint64(20 + received)
+                correct = correct && buffer >= ImagingController::kPreviewSlots && seq == 10 + received && submit == quint64(20 + received)
                     && identified && session == 5 && round == quint64(received) && complete && p
                     && std::all_of(p, p + 9, [&](float v){ return v == float(10 + received); })
                     && std::all_of(p + 9, p + 18, [&](float v){ return v == float(20 + received); });
@@ -568,9 +755,9 @@ struct RingLayoutRegression {
             if (i == 0) ctrl.stopSvc();
             else ctrl.onSvcErrorOccurred(QProcess::FailedToStart);
             ctrl.m_testBeforeRingCopy = {};
-            const auto &old = ctrl.m_dispBuf[0];
-            if (!pending || old.size() != size_t(2 * oldNx * oldNx) ||
-                !std::all_of(old.begin(), old.end(), [oldSeq](float v){ return v == float(oldSeq); }))
+            const auto &old = ctrl.m_dispPool[0];
+            if (!pending || !old || old->size() != size_t(2 * oldNx * oldNx) ||
+                !std::all_of(old->begin(), old->end(), [oldSeq](float v){ return v == float(oldSeq); }))
                 return fail("in-flight request did not read precisely the old mapping");
             if (i == 1 && !configure(newNx, 2)) return fail("reconfigure after service error");
             if (ctrl.m_ringWorker.joinable() || ctrl.m_ringMapping.data() || !start())
@@ -602,6 +789,7 @@ int main(int argc,char**argv){
     if (app.arguments().contains(QStringLiteral("--calibration"))) return RingLayoutRegression::optionalCalibration();
     if (app.arguments().contains(QStringLiteral("--late-ack"))) return RingLayoutRegression::lateAck();
     if (app.arguments().contains(QStringLiteral("--terminal"))) return RingLayoutRegression::terminal();
+    if (app.arguments().contains(QStringLiteral("--preview-lock-timeout"))) return RingLayoutRegression::previewLockTimeout(app);
     if (app.arguments().contains(QStringLiteral("--layout"))) return RingLayoutRegression::run();
     if (app.arguments().contains(QStringLiteral("--burst"))) return burstTest(app);
     if (app.arguments().contains(QStringLiteral("--faults"))) return faultsTest(app);

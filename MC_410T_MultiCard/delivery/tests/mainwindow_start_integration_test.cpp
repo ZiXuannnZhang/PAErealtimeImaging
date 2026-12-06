@@ -315,27 +315,30 @@ public:
         std::cout << "PASS diagnostic-only counters, missing terminal with or without PNG, and one warning per affected round\n";
     }
 
+    static void setupPreviewTransport(MainWindow& window, int nx) {
+        auto& controller = *window.m_imagingController;
+        ImagingController::RingLayout layout{nx, 32, 4, nx * nx, {}, 0};
+        check(ring_snapshot::checkedLayout(32, 4, nx * nx, layout.bytes), "test preview layout");
+        const auto name = (QStringLiteral("Local\\ring-preview-") + QUuid::createUuid().toString()).toStdWString();
+        check(controller.setupRingSharedMemory(layout, name.c_str()), "test preview mapping");
+        controller.m_svcResourcesActive = true;
+        controller.m_ringWorkerStop = false;
+        controller.m_ringAdmission = true;
+        window.m_ringSnapshotAdmissionBlocked.store(false);
+        window.m_imagingEnabled = true;
+    }
+
     static void previewPressure() {
         check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"), "isolated settings");
         QFile::remove(paimageSettingsPath());
         pngCompletesWhileGuiPaused();
+        previewPngLargeCapture();
         MainWindow window;
         auto& controller = *window.m_imagingController;
         window.m_cmbImagingMode->setCurrentIndex(1);
-        auto setup = [&](int nx) {
-            ImagingController::RingLayout layout{nx, 32, 4, nx * nx, {}, 0};
-            check(ring_snapshot::checkedLayout(32, 4, nx * nx, layout.bytes), "test preview layout");
-            const auto name = (QStringLiteral("Local\\ring-preview-") + QUuid::createUuid().toString()).toStdWString();
-            check(controller.setupRingSharedMemory(layout, name.c_str()), "test preview mapping");
-            controller.m_svcResourcesActive = true;
-            controller.m_ringWorkerStop = false;
-            controller.m_ringAdmission = true;
-            window.m_ringSnapshotAdmissionBlocked.store(false);
-            window.m_imagingEnabled = true;
-        };
         constexpr int nx = 1024;
-        setup(nx);
-        const auto publish = [&](int seq) {
+        setupPreviewTransport(window, nx);
+        const auto publish = [&](int seq, quint64 round = 0) {
             const auto& layout = controller.m_ringLayout;
             auto* header = static_cast<RingImagingShmHeader*>(controller.m_ringMapping.data());
             check(controller.m_ringOutputMutex.lock(100) == ring_input::Result::Ok, "publish preview under output lock");
@@ -345,15 +348,44 @@ public:
             std::fill_n(pixels, layout.frameSize, float(seq));
             std::fill_n(pixels + layout.frameSize, layout.frameSize, float(seq + 50));
             controller.m_ringOutputMutex.unlock();
-            controller.startRingFrameWorker(seq, seq, true, {7, 0}, false);
+            controller.startRingFrameWorker(seq, seq, true, {7, round}, false);
         };
         const auto freeSlots = [&] {
-            return int(controller.m_dispConsumed[0].load()) + int(controller.m_dispConsumed[1].load());
+            return std::count_if(std::begin(controller.m_dispConsumed), std::end(controller.m_dispConsumed),
+                                 [](const auto& consumed) { return consumed.load(std::memory_order_acquire); });
         };
+        const auto waitWithoutGui = [&](auto predicate, const char* message) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!predicate() && timer.elapsed() < 8000) QThread::msleep(1);
+            check(predicate(), message);
+        };
+        const auto mailboxSubmit = [&]() -> quint64 {
+            const std::lock_guard<std::mutex> lock(window.m_ringGuiMailboxMutex);
+            return window.m_ringGuiPending ? window.m_ringGuiPending->submitIndex : 0;
+        };
+        constexpr int previewSlots = ImagingController::kPreviewSlots;
+        std::array<const float*, previewSlots> allocations{};
+        bool checkReuse = false;
+        bool reused = true;
         std::vector<quint64> previewSubmits;
+        std::vector<quint64> terminalSubmits;
         QObject::connect(&controller, &ImagingController::ringSnapshotReady, &window,
-            [&](int, quint64 submit, bool, quint64, quint64, bool complete, int) {
-                if (!complete) previewSubmits.push_back(submit);
+            [&](int, quint64 submit, bool, quint64, quint64, bool complete, int index) {
+                if (complete) {
+                    if (index >= previewSlots) terminalSubmits.push_back(submit);
+                    return;
+                }
+                previewSubmits.push_back(submit);
+                if (index < 0 || index >= previewSlots) {
+                    reused = false;
+                    return;
+                }
+                const auto& frame = controller.m_dispPool[index];
+                if (checkReuse)
+                    reused = reused && frame && allocations[index] == frame->data();
+                else if (frame)
+                    allocations[index] = frame->data();
             });
         auto blockPreview = [&] {
             const auto gate = std::make_shared<QSemaphore>();
@@ -363,48 +395,167 @@ public:
         };
         auto blocked = blockPreview();
         publish(1);
-        waitFor([&] { return !previewSubmits.empty(); }, "first preview leased before copy");
-        for (int seq = 2; seq <= 24; ++seq) { publish(seq); pump(3); }
-        check(previewSubmits == std::vector<quint64>{1} && freeSlots() == 1 &&
-              window.m_lastPresentedRingSubmit == 0, "render pressure kept only one full-size preview");
+        waitFor([&] { return previewSubmits.size() == 1; }, "first preview leased by renderer");
+        for (int seq = 2; seq <= 24; ++seq) publish(seq);
+        check(previewSubmits == std::vector<quint64>{1} && freeSlots() == previewSlots - 1 &&
+              window.m_lastPresentedRingSubmit == 0, "blocked renderer retains only one in-flight lease");
         blocked.reset();
-        // No GUI events run while the completed render waits for presentation.
         check(window.m_previewRenderPool.waitForDone(8000), "first preview rendered");
-        publish(25);
-        QThread::msleep(60);
-        check(freeSlots() == 1 && window.m_lastPresentedRingSubmit == 0,
-              "GUI stall kept the same preview lease");
+        // Park the GUI after frame 1 reaches the mailbox. Wait for frame 24
+        // to own the in-flight slot and finish its SHM copy before overwriting SHM.
+        waitWithoutGui([&] {
+            return freeSlots() == previewSlots - 1 && controller.m_dispSeq[1].load(std::memory_order_acquire) == 24;
+        }, "frame 24 owns the only in-flight slot while the GUI is paused");
+        for (int seq = 25; seq <= 50; ++seq) publish(seq);
+        check(freeSlots() == previewSlots - 1 && mailboxSubmit() == 1 && window.m_lastPresentedRingSubmit == 0,
+              "paused GUI retains one pending image and one in-flight lease");
         {
             const std::lock_guard<std::mutex> lock(controller.m_ringReqMutex);
-            check(controller.m_ringReqPending && controller.m_ringReqSubmitIndex == 25,
-                  "GUI stall kept only the latest metadata");
+            check(controller.m_ringReqPending && controller.m_ringReqSubmitIndex == 50,
+                  "overflow requests combine into one latest metadata entry");
         }
-        waitFor([&] { return window.m_lastPresentedRingSubmit == 25 && freeSlots() == 2; },
-                "released slot pulls latest preview without another block");
-        check(previewSubmits == std::vector<quint64>({1,25}) && freeSlots() == 2,
-              "only first and last valid previews published");
+        // Deliver transport callbacks only and keep MainWindow's drain queued.
+        const auto renderWithoutDrain = [&](quint64 submit) {
+            waitWithoutGui([&] {
+                QCoreApplication::sendPostedEvents(&controller, QEvent::MetaCall);
+                return !previewSubmits.empty() && previewSubmits.back() == submit;
+            }, "transport callback delivered without draining GUI");
+            check(window.m_previewRenderPool.waitForDone(8000) && mailboxSubmit() == submit,
+                  "latest render replaced the pending image");
+        };
+        renderWithoutDrain(24);
+        check(controller.m_dispPool[0].use_count() == 1,
+              "overwritten preview returned to the pool on the render thread");
+        renderWithoutDrain(50);
+        check(controller.m_dispPool[1].use_count() == 1 && controller.m_dispPool[2].use_count() == 2 &&
+              window.m_lastPresentedRingSubmit == 0, "the pending image is the sole additional pool owner");
+        waitFor([&] { return window.m_lastPresentedRingSubmit == 50 && freeSlots() == previewSlots; },
+                "resumed GUI presents the latest preview");
+        check(previewSubmits == std::vector<quint64>({1,24,50}), "preview request coalescing delivered the expected frames");
         auto* preview = window.m_imagingDisplayWindow;
         const auto* widget1 = preview->findChild<RingImageWidget*>();
-        check(widget1 && qRed(widget1->image().pixel(0,0)) == 12, "last valid preview supplied the displayed pixels");
-
-        blocked = blockPreview();
-        publish(26);
-        waitFor([&] { return previewSubmits.size() == 3; }, "old layout render queued");
-        publish(27);
-        controller.stopSvc();
-        setup(512);
-        publish(28);
-        blocked.reset();
-        waitFor([&]{ return window.m_lastPresentedRingSubmit == 28; }, "old lease released after reconfiguration");
-        check(previewSubmits == std::vector<quint64>({1,25,26,28}) &&
-              preview->findChild<RingImageWidget*>()->image().size() == QSize(512, 512),
-              "stopped layout yielded no additional snapshot and old work cannot paste");
+        check(widget1 && qRed(widget1->image().pixel(0,0)) == 25, "frame 50 supplied the displayed pixels");
+        check(std::all_of(allocations.begin(), allocations.end(), [](auto* data) { return data; }),
+              "the initial burst allocated precisely the three pool slots");
+        checkReuse = true;
+        for (int seq = 51; seq <= 150; ++seq) {
+            publish(seq);
+            waitFor([&] { return window.m_lastPresentedRingSubmit == quint64(seq) && freeSlots() == previewSlots; },
+                    "steady-state preview reached the GUI");
+        }
+        check(reused, "all 100 steady-state previews reused their slot allocations");
+        for (int i = 0; i < previewSlots; ++i)
+            check(controller.m_dispPool[i]->data() == allocations[i], "each warmed slot kept its allocation");
 
         QTemporaryDir output;
         check(output.isValid(), "timeout test directory");
+        QDir dir(output.path());
+        const int pngSlot = controller.m_dispActive.load();
+        const paimage::TimeoutPresentation::Target poolTimeoutTarget{output.path(), "pooled-timeout", 90};
+        auto poolJob = window.m_timeoutPresentation.close(7, 1, poolTimeoutTarget, [&] {
+            window.m_roundUi.onTimeoutBoundary();
+        });
+        window.clearRingGuiMailbox();
+        check(bool(poolJob), "TimeoutBoundary captured the actual displayed pool frame");
+        const auto poolGate = std::make_shared<QSemaphore>();
+        const auto poolEntered = std::make_shared<std::atomic_bool>(false);
+        auto releasePool = std::shared_ptr<void>(nullptr, [poolGate](void*) { poolGate->release(); });
+        poolJob.capture.render = [render = std::move(poolJob.capture.render), poolGate, poolEntered]
+            (const std::atomic_bool* cancel) {
+                poolEntered->store(true);
+                poolGate->acquire();
+                return render(cancel);
+            };
+        window.queueTimeoutPng({7, 0}, std::move(poolJob));
+        waitFor([&] { return poolEntered->load(); }, "Timeout PNG is holding a pool slot");
+        std::array<bool, previewSlots> usedWhilePngPinned{};
+        for (int seq = 151; seq <= 154; ++seq) {
+            publish(seq, 1);
+            waitFor([&] { return window.m_lastPresentedRingSubmit == quint64(seq) && freeSlots() == previewSlots; },
+                    "preview continues with the Timeout frame pinned");
+            usedWhilePngPinned[controller.m_dispActive.load()] = true;
+            check(controller.m_dispPool[pngSlot].use_count() == 2, "only the Timeout job retains the old slot");
+        }
+        check(!usedWhilePngPinned[pngSlot] && std::count(usedWhilePngPinned.begin(), usedWhilePngPinned.end(), true) == 2,
+              "the other two slots served previews while Timeout PNG held one");
+        releasePool.reset();
+        waitFor([&] { return controller.m_dispPool[pngSlot].use_count() == 1 &&
+                             dir.entryList({"pooled-timeout_*.png"}, QDir::Files).size() == 2; },
+                "Timeout PNG completed and returned the pool slot");
+
+        publish(155, 1);
+        renderWithoutDrain(155);
+        check(controller.m_dispActive.load() == pngSlot, "the next preview reused the released Timeout slot");
+        const paimage::RoundIdentity terminalRound{7, 1};
+        const paimage::TimeoutPresentation::Target terminalTarget{output.path(), "pooled-terminal", 94};
+        window.m_terminalPngTargets.emplace(terminalRound, MainWindow::PendingTerminalPng{terminalTarget, 0});
+        {
+            const auto& layout = controller.m_ringLayout;
+            std::vector<float> first(layout.frameSize, 100.f), second(layout.frameSize, 200.f);
+            check(controller.m_ringTerminalMutex.lock(100) == ring_input::Result::Ok, "publish scratch terminal under lock");
+            ring_input::Unlock unlock{controller.m_ringTerminalMutex};
+            check(ring_terminal::publish(controller.m_ringMapping.data(), layout.capacity, layout.bytes,
+                                        {156, terminalRound, 156, 0}, first.data(), second.data()),
+                  "terminal snapshot stored in its dedicated transport slots");
+        }
+        controller.notifyPreviewPoolAvailable();
+        waitWithoutGui([&] {
+            QCoreApplication::sendPostedEvents(&controller, QEvent::MetaCall);
+            return !terminalSubmits.empty();
+        }, "terminal delivered independently while GUI preview waits");
+        check(terminalSubmits == std::vector<quint64>{156} && mailboxSubmit() == 155,
+              "terminal did not enter or overwrite the preview mailbox");
+        waitFor([&] { return window.m_lastPresentedRingSubmit == 156 &&
+                             dir.entryList({"pooled-terminal_*.png"}, QDir::Files).size() == 2; },
+                "the terminal frame was presented and both PNGs saved");
+        for (const auto wavelength : {"532", "1064"}) {
+            const auto files = dir.entryList({QString("pooled-terminal_*%1nm.png").arg(wavelength)}, QDir::Files);
+            const QImage saved(dir.filePath(files.value(0)));
+            const int expected = QByteArray(wavelength) == "532" ? 51 : 102;
+            check(saved.size() == QSize(1600, 1600) && qRed(saved.pixel(0, 0)) == expected,
+                  "terminal PNG kept both wavelength pixels");
+        }
+        check(reused, "PNG and terminal delivery did not reallocate preview pixels");
+
+        checkReuse = false;
+        blocked = blockPreview();
+        const auto beforeRestart = previewSubmits.size();
+        publish(157, 1);
+        waitFor([&] { return previewSubmits.size() == beforeRestart + 1; }, "old layout render queued");
+        publish(158, 1);
+        controller.stopSvc();
+        setupPreviewTransport(window, 512);
+        publish(159, 1);
+        blocked.reset();
+        waitFor([&] { return window.m_lastPresentedRingSubmit == 159; }, "old lease released after reconfiguration");
+        check(previewSubmits.size() == beforeRestart + 2 && previewSubmits[beforeRestart] == 157 &&
+              previewSubmits.back() == 159 && widget1->image().size() == QSize(512, 512),
+              "stopped layout yielded no additional snapshot and old work cannot present");
+
+        controller.stopSvc();
+        std::cout << "PASS 50-frame mailbox pressure, 100-frame allocation reuse, restart, pooled Timeout and independent terminal PNG\n";
+    }
+
+    static void previewPngLargeCapture() {
+        // The writer's test mode is fixed at child startup. Use an independent
+        // window for the blocked-writer fixture and the ordinary pooled PNGs.
+        MainWindow window;
+        auto& controller = *window.m_imagingController;
+        window.m_cmbImagingMode->setCurrentIndex(1);
+        constexpr int nx = 1024;
+        setupPreviewTransport(window, nx);
+        auto* preview = new ImagingDisplayWindow;
+        window.m_imagingDisplayWindow = preview;
+        QTemporaryDir output;
+        check(output.isValid(), "large Timeout test directory");
+        QDir dir(output.path());
         auto pixelsFor = [](float value, int edge) {
             return std::make_shared<std::vector<float>>(2 * std::size_t(edge) * edge, value);
         };
+        // Initialize the display dimensions before enabling its mask.
+        QImage initialView(2, 2, QImage::Format_Grayscale8);
+        initialView.fill(0);
+        preview->applyRingFrame(pixelsFor(0, 2), 2, 0, initialView, initialView);
         auto capture = [&](quint64 round, const auto& pixels, int edge) {
             QImage view(2, 2, QImage::Format_Grayscale8);
             view.fill(0);
@@ -457,7 +608,7 @@ public:
         first.reset();
         waitFor([&] { return renderEntered->load(); }, "old Timeout render is in flight");
         controller.stopSvc();
-        setup(768);
+        setupPreviewTransport(window, 768);
         for (quint64 round = 1; round <= 6; ++round) {
             auto next = pixelsFor(150, nx);
             std::weak_ptr<std::vector<float>> lifetime = next;
@@ -482,7 +633,6 @@ public:
             image.fill(Qt::white);
             return std::array<QImage, 2>{image, image};
         });
-        QDir dir(output.path());
         waitFor([&]{ return dir.entryList({"terminal_*.png"}, QDir::Files).size() == 2; },
                 "formal terminal pair completes while Timeout disk is blocked");
         onWriter(*window.m_timeoutPngWriter, [](auto& channel) { channel.releaseTestGate(); });
@@ -496,7 +646,7 @@ public:
               "4000-square Timeout retained both original wavelength ranges and mask after layout change");
         waitFor([&] { return !timeoutPngBusy(window); }, "Timeout budget released after receipt");
         controller.stopSvc();
-        std::cout << "PASS preview render and GUI stalls, restart, and bounded Timeout PNG with independent final delivery\n";
+        std::cout << "PASS 4000-square Timeout capture, rejection recovery and independent terminal write during a disk stall\n";
     }
 
     static void pngShutdownChild(MainWindow& window, const QString& directory, const QString& scenario) {

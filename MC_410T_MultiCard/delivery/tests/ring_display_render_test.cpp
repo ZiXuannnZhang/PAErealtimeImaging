@@ -9,10 +9,13 @@
 //   3) PNG 写入器掩膜关闭/开启输出与预期逐位一致（环内块全掩→0、环外不变）。
 // 运行需 offscreen 平台（同 diagnostic_dialog_test 先例：QT_QPA_PLATFORM=offscreen）。
 #include "ImagingDisplayWindow.h"
+#include "RingDisplayRender.h"
 
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QThreadPool>
 #include <QImage>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -22,7 +25,9 @@
 #include <QTimer>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <array>
+#include <random>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -145,14 +150,130 @@ QImage expectedMaskedRenderPng(const float *buf, int srcN,
 bool imagesBitwiseEqual(const QImage &a, const QImage &b)
 {
     if (a.size() != b.size() || a.format() != b.format()) return false;
-    if (a.bytesPerLine() != b.bytesPerLine()) return false;
+    const auto pixelBytes = static_cast<size_t>(a.width()) * (a.depth() / 8);
     const int lines = a.height();
     for (int y = 0; y < lines; ++y) {
-        if (std::memcmp(a.constScanLine(y), b.constScanLine(y),
-                        static_cast<size_t>(a.bytesPerLine())) != 0)
+        if (std::memcmp(a.constScanLine(y), b.constScanLine(y), pixelBytes) != 0)
             return false;
     }
     return true;
+}
+
+void maskBaselineInput(std::vector<float> &pixels, int dn, const ringdisplay::RowSpan *rows)
+{
+    for (int r = 0; r < dn; ++r) {
+        for (int x = rows[r].c0; x <= rows[r].c1; ++x) {
+            const auto index = static_cast<size_t>(x) * dn + r;
+            pixels[index] = 0.0f;
+            pixels[static_cast<size_t>(dn) * dn + index] = 0.0f;
+        }
+    }
+}
+
+void testPixelParity()
+{
+    using Range = RingImageWidget::Range;
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const std::array<float, 12> values{0.0f, -0.0f, -2.0f, 4.0f, nan, inf, -inf,
+        std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::denorm_min(), .18f, -7.0f};
+    const std::array<Range, 6> ranges{{{-2, 4}, {0, 1}, {4, 4}, {4, -2}, {nan, 4}, {-inf, inf}}};
+    check(ringdisplay::renderFrame(nullptr, 1, 0, 1).isNull()
+              && ringdisplay::renderFrame(values.data(), 0, 0, 1).isNull(),
+          "renderFrame rejects null input and invalid size");
+    check(ringdisplay::renderPair(nullptr, 1, 0, 1, 0, 1)[0].isNull()
+              && ringdisplay::renderPair(values.data(), -1, 0, 1, 0, 1)[1].isNull(),
+          "renderPair rejects null input and invalid size");
+
+    QThreadPool aux;
+    aux.setMaxThreadCount(1);
+    for (const int dn : {1, 2, 33, 65, 257}) {
+        const auto count = static_cast<size_t>(dn) * dn;
+        std::vector<float> pixels(2 * count);
+        auto mask = ringdisplay::buildMaskRows(dn, 1.0, dn * 0.38);
+        const auto center = static_cast<size_t>(dn / 2) * dn + dn / 2;
+        for (const bool constant : {true, false}) {
+            for (size_t i = 0; i < pixels.size(); ++i)
+                pixels[i] = constant ? 0.375f : values[i % values.size()];
+            if (!constant) {
+                pixels[center] = nan;
+                pixels[count + center] = inf;
+            }
+            for (const auto *rows : {static_cast<const ringdisplay::RowSpan *>(nullptr),
+                                     static_cast<const ringdisplay::RowSpan *>(mask.data())}) {
+                auto reference = pixels;
+                if (rows) maskBaselineInput(reference, dn, rows);
+                for (size_t i = 0; i < ranges.size(); ++i) {
+                    const auto r1 = ranges[i];
+                    const auto r2 = ranges[(i + 1) % ranges.size()];
+                    const auto first = baselineRenderFrame(reference.data(), dn, r1.lower, r1.upper);
+                    const auto second = baselineRenderFrame(reference.data() + count, dn, r2.lower, r2.upper);
+                    const auto pair = ringdisplay::renderPair(pixels.data(), dn,
+                        r1.lower, r1.upper, r2.lower, r2.upper, rows, &aux);
+                    check(imagesBitwiseEqual(first, pair[0]) && imagesBitwiseEqual(second, pair[1]),
+                          "renderPair effective pixels match the baseline");
+                    check(imagesBitwiseEqual(first, ringdisplay::renderFrame(pixels.data(), dn, r1.lower, r1.upper, rows))
+                              && imagesBitwiseEqual(second, ringdisplay::renderFrame(
+                                  pixels.data() + count, dn, r2.lower, r2.upper, rows)),
+                          "renderFrame effective pixels match the baseline");
+                }
+            }
+        }
+    }
+}
+
+void testNoisyRenderPerformance()
+{
+    constexpr int dn = 3600;
+    const auto count = static_cast<size_t>(dn) * dn;
+    std::vector<float> pixels(2 * count);
+    std::mt19937 rng(20261206);
+    std::uniform_real_distribution<float> noise(-10.0f, 10.0f);
+    for (auto& pixel : pixels) pixel = noise(rng);
+    constexpr RingImageWidget::Range r1{-2.0, 3.0};
+    constexpr RingImageWidget::Range r2{-1.0, 4.0};
+    auto mask = std::make_shared<ImagingDisplayWindow::DisplayMask>();
+    mask->nx = dn;
+    mask->enabled = true;
+    mask->spacingMm = 0.01;
+    mask->radiusMm = 8.0;
+    mask->rows = ringdisplay::buildMaskRows(dn, mask->spacingMm, mask->radiusMm);
+    pixels[count / 2 + dn / 2] = std::numeric_limits<float>::quiet_NaN();
+
+    QThreadPool aux;
+    aux.setMaxThreadCount(1);
+    for (const auto &displayMask : {std::shared_ptr<const ImagingDisplayWindow::DisplayMask>{},
+                                   std::shared_ptr<const ImagingDisplayWindow::DisplayMask>{mask}}) {
+        const auto render = [&] {
+            return ImagingDisplayWindow::renderPair(pixels.data(), dn, r1.lower, r1.upper,
+                                                    r2.lower, r2.upper, displayMask, &aux);
+        };
+        render(); // Warm the auxiliary thread and allocator before timing.
+        auto reference = pixels;
+        if (displayMask) maskBaselineInput(reference, dn, displayMask->rows.data());
+        QElapsedTimer timer;
+        timer.start();
+        const auto first = baselineRenderFrame(reference.data(), dn, r1.lower, r1.upper);
+        const auto second = baselineRenderFrame(reference.data() + count, dn, r2.lower, r2.upper);
+        const double baselineMs = timer.nsecsElapsed() / 1.0e6;
+        std::array<double, 5> times{};
+        bool equal = true;
+        for (auto &ms : times) {
+            timer.restart();
+            const auto pair = render();
+            ms = timer.nsecsElapsed() / 1.0e6;
+            const bool matches = imagesBitwiseEqual(pair[0], first) && imagesBitwiseEqual(pair[1], second);
+            equal = equal && matches;
+        }
+        std::sort(times.begin(), times.end());
+        std::printf("3600x3600x2 bipolar noise %s: baseline scalar pair %.2f ms, "
+                    "renderPair median %.2f ms (min %.2f, max %.2f; n=5), bit-exact: %s\n",
+                    displayMask ? "masked" : "unmasked", baselineMs, times[2], times.front(),
+                    times.back(), equal ? "YES" : "NO");
+        check(equal, "noisy dual-plane effective pixels match the baseline");
+        check(times[2] < 80.0, "noisy dual-plane median render time is below 80 ms");
+    }
 }
 
 QImage loadPng(const QString &path)
@@ -641,6 +762,8 @@ int main(int argc, char **argv)
         check(result.status == QStringLiteral("second_png_failed") && !QFileInfo::exists(first),
               "second side failure leaves no apparently successful first PNG");
     }
+    testPixelParity();
+    testNoisyRenderPerformance();
     testViewSync(frame, n, spacingMm);
     testViewSyncBounds();
     if (g_failures == 0) {

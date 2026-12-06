@@ -1,6 +1,7 @@
 #ifndef MAINWINDOW_H
 #define MAINWINDOW_H
 #include "TimeoutPresentation.h"
+#include "ImagingDisplayWindow.h"
 #include "RingPngWriter.h"
 
 #include <QMainWindow>
@@ -13,6 +14,7 @@
 #include <QJsonObject>
 #include <QImage>
 #include <QPushButton>
+#include <QPointer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QShowEvent>
@@ -25,6 +27,7 @@
 #include <cmath>
 #include <memory>
 #include <map>
+#include <optional>
 #include <array>
 #include <QThread>
 #include <QThreadPool>
@@ -51,7 +54,6 @@ class MainWindow;
 class NetworkController;
 class ImagingController;
 class RingConfigDialog;
-class ImagingDisplayWindow;
 class RingBlockAssembler;
 class ImagingBypass;
 enum class ImagingSubmitResult : std::uint8_t;
@@ -372,6 +374,27 @@ private:
     void finishNetworkClose();
     void finishImagingClose();
     void finishWindowClose();
+    struct PendingRingGuiFrame {
+        QPointer<ImagingDisplayWindow> window;
+        paimage::RoundIdentity round;
+        quint64 submitIndex;
+        quint64 lifecycle;
+        quint64 presentationEpoch;
+        int nx;
+        bool roundComplete;
+        RingImageWidget::Range range1;
+        RingImageWidget::Range range2;
+        std::shared_ptr<const ImagingDisplayWindow::DisplayMask> mask;
+        std::shared_ptr<std::vector<float>> frame;
+        std::array<QImage, 2> images;
+    };
+    bool presentRenderedRingFrame(PendingRingGuiFrame pending);
+    void drainRingGuiPreview();
+    void clearRingGuiMailbox();
+    std::mutex m_ringGuiMailboxMutex;
+    std::optional<PendingRingGuiFrame> m_ringGuiPending;
+    bool m_ringGuiDrainScheduled = false;
+    QThreadPool m_previewRenderAuxPool;
     QThreadPool m_previewRenderPool;
     QThreadPool m_timeoutPngPool;
     QThreadPool m_terminalRenderPool;

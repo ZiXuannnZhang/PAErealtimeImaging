@@ -46,6 +46,8 @@ class ImagingController : public QObject
 {
     Q_OBJECT
 public:
+    static constexpr int kPreviewSlots = 3;
+
     explicit ImagingController(QObject *parent = nullptr, bool singlePreviewInFlight = false);
     ~ImagingController();
 
@@ -110,6 +112,9 @@ public:
     // preview worker keeps one latest request while publication is blocked.
     const float *snapshotBuffer(int index) const;
     void releaseSnapshotBuffer(int index);
+    // Take shared ownership synchronously in ringSnapshotReady before releasing the slot.
+    std::shared_ptr<std::vector<float>> previewSnapshotBuffer(int index) const;
+    void notifyPreviewPoolAvailable();
     std::shared_ptr<std::vector<float>> terminalSnapshotBuffer(int index) const;
 
     quint64 serviceLifecycleToken() const noexcept { return m_svcLifecycleToken; }
@@ -256,16 +261,15 @@ private:
     int            m_frameHeight;
     std::atomic<bool> m_running{false};
 
-    // 方案A：固定显示双缓冲（各 nx²*2 float，运行期零分配）
     const bool m_singlePreviewInFlight;
-    std::vector<float> m_dispBuf[2];
-    // Indices 2 and 3 on ringSnapshotReady. A retained shared_ptr keeps the
-    // buffer unavailable until asynchronous PNG writing has finished.
+    std::shared_ptr<std::vector<float>> m_dispPool[kPreviewSlots];
+    // Terminal indices follow the preview pool. A retained shared_ptr keeps
+    // the buffer unavailable until asynchronous processing has finished.
     std::shared_ptr<std::vector<float>> m_terminalBuffers[ring_terminal::kSlots];
     std::atomic<bool> m_terminalConsumed[ring_terminal::kSlots]{{true}, {true}};
     std::atomic<int>   m_dispActive{-1};        // 最后发布缓冲（-1=无）
-    std::atomic<int>   m_dispSeq[2] = {{-1}, {-1}};  // 各缓冲的帧序号
-    std::atomic<bool>  m_dispConsumed[2] = {{true}, {true}};  // UI 读完置 true，worker 写入前取反
+    std::atomic<int>   m_dispSeq[kPreviewSlots] = {{-1}, {-1}, {-1}};  // 各缓冲的帧序号
+    std::atomic<bool>  m_dispConsumed[kPreviewSlots] = {{true}, {true}, {true}};  // UI 读完置 true，worker 写入前取反
     // 环形帧异步读取：常驻单工作线程（首次有帧时创建，按帧序号通知处理），
     // 同一时刻至多处理一帧；停止时先通知退出再汇合，再释放共享内存，杜绝悬空访问。
     // 相比“每帧创建/汇合一个 std::thread”，消除每帧闭包分配/释放与线程 churn，

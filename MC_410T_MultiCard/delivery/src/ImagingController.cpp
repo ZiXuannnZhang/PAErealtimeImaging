@@ -850,9 +850,15 @@ void ImagingController::ringWorkerLoop(quint64 lifecycle, const RingLayout &layo
             std::unique_lock<std::mutex> lk(m_ringReqMutex);
             const auto canPublishPreview = [this] {
                 if (!m_ringReqPending) return false;
-                const bool first = m_dispConsumed[0].load(std::memory_order_acquire);
-                const bool second = m_dispConsumed[1].load(std::memory_order_acquire);
-                return m_singlePreviewInFlight ? first && second : first || second;
+                int inFlight = 0;
+                int writable = 0;
+                for (int i = 0; i < kPreviewSlots; ++i) {
+                    if (!m_dispConsumed[i].load(std::memory_order_acquire))
+                        ++inFlight;
+                    else if (!m_dispPool[i] || m_dispPool[i].use_count() == 1)
+                        ++writable;
+                }
+                return writable > 0 && (!m_singlePreviewInFlight || inFlight == 0);
             };
             if (!m_ringWorkerStop && !canPublishPreview())
                 m_ringReqCv.wait_for(lk, std::chrono::milliseconds(20));
@@ -893,7 +899,7 @@ void ImagingController::processRingTerminal(quint64 lifecycle, const RingLayout 
             slot->submitIndex = 0;
             m_terminalConsumed[i].store(false, std::memory_order_release);
         }
-        const int index = i + 2;
+        const int index = i + kPreviewSlots;
         QMetaObject::invokeMethod(this, [this, meta, index, lifecycle] {
             if (lifecycle != m_svcLifecycleToken || !m_ringAdmission.load()) {
                 emit ringTerminalUnavailable(meta.round.measurementSession, meta.round.roundGeneration,
@@ -920,15 +926,27 @@ void ImagingController::processRingFrame(int seq,
 
     // The sole Ring worker can write only into a released transport slot.
     const int active = m_dispActive.load(std::memory_order_relaxed);
-    int target = active < 0 ? 0 : 1 - active;
-    if (!m_dispConsumed[target].exchange(false)) {
-        target = 1 - target;
-        if (!m_dispConsumed[target].exchange(false)) return;
+    const int start = (active < 0) ? 0 : (active + 1) % kPreviewSlots;
+    int target = -1;
+    for (int offset = 0; offset < kPreviewSlots; ++offset) {
+        const int i = (start + offset) % kPreviewSlots;
+        if (m_dispConsumed[i].load(std::memory_order_acquire) &&
+            (!m_dispPool[i] || m_dispPool[i].use_count() == 1)) {
+            target = i;
+            break;
+        }
     }
+    if (target < 0) return;
+
+    // Pair with release of the last external owner before reusing its pixels.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    m_dispSeq[target].store(-1, std::memory_order_relaxed);
+    m_dispConsumed[target].store(false, std::memory_order_relaxed);
+    auto &frame = m_dispPool[target];
     const auto floats = layout.bytes.frameBytes / sizeof(float);
     try {
-        if (m_dispBuf[target].size() != floats)
-            m_dispBuf[target].resize(floats);
+        if (!frame) frame = std::make_shared<std::vector<float>>();
+        frame->resize(floats);
     } catch (...) {
         releaseSnapshotBuffer(target);
         emit svcStatus(QStringLiteral("[RingSnapshot] preview buffer allocation failed"), 0);
@@ -949,7 +967,7 @@ void ImagingController::processRingFrame(int seq,
             }
         } view{m_ringMapping};
         copied = ring_snapshot::copy(view, static_cast<std::uint32_t>(seq), layout.bytes,
-            layout.capacity, m_dispBuf[target].data(), m_dispBuf[target].size(), observedSeq);
+            layout.capacity, frame->data(), frame->size(), observedSeq);
         m_ringOutputMutex.unlock();
     } else if (locked == ring_input::Result::Abandoned) {
         if (layout.capacity >= sizeof(RingImagingShmHeader)) {
@@ -1079,32 +1097,40 @@ int ImagingController::frameHeight() const { return m_frameHeight; }
 
 const float *ImagingController::snapshotBuffer(int index) const
 {
-    if (index >= 2) {
-        const auto frame = terminalSnapshotBuffer(index);
-        return frame ? frame->data() : nullptr;
-    }
-    if (index < 0 || index > 1) return nullptr;
-    if (m_dispBuf[index].empty()) return nullptr;
-    if (m_dispSeq[index].load(std::memory_order_acquire) < 0) return nullptr;
-    return m_dispBuf[index].data();
+    const auto frame = index >= kPreviewSlots ? terminalSnapshotBuffer(index) : previewSnapshotBuffer(index);
+    return frame && !frame->empty() ? frame->data() : nullptr;
+}
+
+std::shared_ptr<std::vector<float>> ImagingController::previewSnapshotBuffer(int index) const
+{
+    if (index < 0 || index >= kPreviewSlots) return {};
+    if (m_dispSeq[index].load(std::memory_order_acquire) < 0) return {};
+    return m_dispPool[index];
+}
+
+void ImagingController::notifyPreviewPoolAvailable()
+{
+    // Synchronize with the worker's predicate check before it begins waiting.
+    { std::lock_guard<std::mutex> lk(m_ringReqMutex); }
+    m_ringReqCv.notify_one();
 }
 
 void ImagingController::releaseSnapshotBuffer(int index)
 {
-    if (index >= 2 && index < 2 + ring_terminal::kSlots) {
-        m_terminalConsumed[index - 2].store(true, std::memory_order_release);
-        m_ringReqCv.notify_one();
+    if (index >= kPreviewSlots && index < kPreviewSlots + ring_terminal::kSlots) {
+        m_terminalConsumed[index - kPreviewSlots].store(true, std::memory_order_release);
+        notifyPreviewPoolAvailable();
         return;
     }
-    if (index < 0 || index > 1) return;
+    if (index < 0 || index >= kPreviewSlots) return;
     m_dispConsumed[index].store(true, std::memory_order_release);
-    m_ringReqCv.notify_one();
+    notifyPreviewPoolAvailable();
 }
 
 std::shared_ptr<std::vector<float>> ImagingController::terminalSnapshotBuffer(int index) const
 {
-    if (index < 2 || index >= 2 + ring_terminal::kSlots) return {};
-    return m_terminalBuffers[index - 2];
+    if (index < kPreviewSlots || index >= kPreviewSlots + ring_terminal::kSlots) return {};
+    return m_terminalBuffers[index - kPreviewSlots];
 }
 
 int ImagingController::ringBlocksPerFrame() const

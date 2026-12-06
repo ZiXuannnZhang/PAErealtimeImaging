@@ -15,6 +15,7 @@
 
 class QLabel;
 class QVBoxLayout;
+class QThreadPool;
 
 // 实时成像独立窗口（方向1重构版：环形专用）。
 // 532nm/1064nm 双波长并排显示，底层渲染由 RingImageWidget（自绘 QImage）完成，
@@ -49,6 +50,10 @@ public:
     // （默认）时与既有基线输出逐位一致。
     static QImage renderFrame(const float *buf, int dn, double lo, double hi,
                               const std::shared_ptr<const DisplayMask> &mask = {});
+    static std::array<QImage, 2> renderPair(const float *dualPlane, int dn,
+                                          double lo1, double hi1, double lo2, double hi2,
+                                          const std::shared_ptr<const DisplayMask> &mask = {},
+                                          QThreadPool *auxPool = nullptr);
 
     // 显示掩膜（工作一）：环内像素显示置零。变更即按当前缓存重建 LUT、重绘
     // 当前帧并 emit presentationChanged（沿既有 range 变更刷新捕获路径）。

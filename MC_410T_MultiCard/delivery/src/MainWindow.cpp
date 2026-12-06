@@ -373,12 +373,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_peizhunLoaded = false;
     m_peizhunFilePath.clear();
 
-    // The preview slot remains leased until the GUI has presented or discarded it.
+    // Permit only one preview transfer through the render worker at a time.
     m_imagingController = new ImagingController(this, true);
     connect(m_imagingController, &ImagingController::imageReady,
             this, &MainWindow::onImagingImageReady);
-    // 每块显示快照：固定双缓冲 → 显示窗口（方案A：全分辨率 3600²）
     m_previewRenderPool.setMaxThreadCount(1);
+    m_previewRenderAuxPool.setMaxThreadCount(1);
     m_timeoutPngPool.setMaxThreadCount(1);
     m_terminalRenderPool.setMaxThreadCount(2);
     const auto completePng = [this](quint64 id, const ring_png::Result& result) { finishRingPng(id, result); };
@@ -474,7 +474,6 @@ MainWindow::MainWindow(QWidget *parent)
         const auto r1 = m_imagingDisplayWindow->range1();
         const auto r2 = m_imagingDisplayWindow->range2();
         const auto mask = m_imagingDisplayWindow->displayMaskForFrame(nx);
-        const QPointer<MainWindow> owner(this);
         if (target) {
             queueTerminalPng(round, target, submitIndex, seq, terminal->size() * sizeof(float),
                 [terminal, nx, r1, r2, mask](const std::atomic_bool* cancel) {
@@ -484,90 +483,65 @@ MainWindow::MainWindow(QWidget *parent)
         if (terminal || !display) release();
         if (!display) return;
 
-        const auto lifecycle = controller->serviceLifecycleToken();
-        const auto presentationEpoch = m_roundUi.snapshot().epoch;
-        const QPointer<ImagingController> ctrl(controller);
-        const QPointer<ImagingDisplayWindow> win(m_imagingDisplayWindow);
-        const auto renderDisplay = [=](std::shared_ptr<std::vector<float>> frame,
-                                        const std::shared_ptr<void>& lease) {
-            const auto count = std::size_t(nx) * nx;
-            auto image1 = ImagingDisplayWindow::renderFrame(frame->data(), nx, r1.lower, r1.upper, mask);
-            auto image2 = ImagingDisplayWindow::renderFrame(frame->data() + count, nx, r2.lower, r2.upper, mask);
-            if (image1.isNull() || image2.isNull()) return;
-            QMetaObject::invokeMethod(qApp, [=]() mutable {
-                (void)lease; // Hold admission through queued GUI publication, including a stale drop.
-                if (!owner || !win || !ctrl || ctrl->serviceLifecycleToken() != lifecycle ||
-                    ctrl->ringDisplayNx() != nx || !owner->m_imagingEnabled) return;
-                const auto ui = owner->m_roundUi.snapshot();
-                if (owner->m_ringSnapshotAdmissionBlocked.load() || ui.epoch != presentationEpoch ||
-                    !owner->m_timeoutPresentation.accepts(measurementSession, roundGeneration)) return;
-                // A control change while rendering must not publish a frame
-                // with new color bars but old pixels or capture settings.
-                const auto current1 = win->range1();
-                const auto current2 = win->range2();
-                const auto currentMask = win->displayMaskForFrame(nx);
-                if (current1.lower != r1.lower || current1.upper != r1.upper ||
-                    current2.lower != r2.lower || current2.upper != r2.upper || currentMask != mask) {
-                    image1 = ImagingDisplayWindow::renderFrame(frame->data(), nx, current1.lower, current1.upper, currentMask);
-                    image2 = ImagingDisplayWindow::renderFrame(frame->data() + count, nx, current2.lower, current2.upper, currentMask);
-                    if (image1.isNull() || image2.isNull()) return;
-                }
-                {
-                    const std::lock_guard<std::mutex> lock(owner->m_ringAssemblerMutex);
-                    if (owner->m_ringSnapshotAdmissionBlocked.load() ||
-                        owner->m_roundUi.snapshot().epoch != presentationEpoch ||
-                        (owner->m_ringAdmissionSession && owner->m_ringAdmissionSession != round.measurementSession) ||
-                        (owner->m_lastPresentedRingRound.valid() && round < owner->m_lastPresentedRingRound) ||
-                        submitIndex <= owner->m_lastPresentedRingSubmit ||
-                        !owner->m_timeoutPresentation.accepts(measurementSession, roundGeneration)) return;
-
-                    if (owner->m_lastPresentedRingRound != round) owner->m_roundUi.resetFrameCount();
-                    owner->m_lastPresentedRingRound = round;
-                    owner->m_lastPresentedRingSubmit = submitIndex;
-                    owner->m_roundUi.onFrame();
-                    if (owner->m_pendingRingDirectionRevision) {
-                        const auto direction = owner->m_ringRoundDirection.find(round);
-                        if (direction && direction->revision == owner->m_pendingRingDirectionRevision) {
-                            owner->m_pendingRingDirectionRevision = 0;
-                            owner->m_ringDirectionTarget = {};
-                        }
-                    }
-                    const int frameIndex = int(owner->m_roundUi.frameCount());
-                    if (owner->m_roundUi.noteSnapshot(roundComplete)) owner->m_roundUi.resetFrameCount();
-                    win->applyRingFrame(frame, nx, frameIndex, image1, image2);
-                    owner->m_timeoutPresentation.publish(measurementSession, roundGeneration,
-                        win->capturePngRender(win->lastSeq()));
-                }
-                if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
-                owner->updateRingImagingStatus();
-                if (roundComplete)
-                    owner->m_lblImagingStatus->setText(QStringLiteral("软件覆盖完整 · 物理相位未验证"));
-            }, Qt::QueuedConnection);
-        };
+        PendingRingGuiFrame pending{m_imagingDisplayWindow, round, submitIndex,
+            controller->serviceLifecycleToken(), m_roundUi.snapshot().epoch, nx, roundComplete, r1, r2, mask, {}, {}};
         if (terminal) {
             if (m_terminalPreviewLease->exchange(true)) return;
             auto lease = std::shared_ptr<void>(nullptr, [busy = m_terminalPreviewLease](void*) {
                 busy->store(false);
             });
-            m_terminalRenderPool.start([terminal = std::move(terminal), renderDisplay, lease]() mutable {
-                std::shared_ptr<std::vector<float>> pixels;
-                try { pixels = std::make_shared<std::vector<float>>(*terminal); }
+            const QPointer<MainWindow> owner(this);
+            m_terminalRenderPool.start([terminal = std::move(terminal), pending = std::move(pending),
+                                        owner, lease]() mutable {
+                try { pending.frame = std::make_shared<std::vector<float>>(*terminal); }
                 catch (...) { return; }
                 terminal.reset();
-                QThreadPool::globalInstance()->start([=] { renderDisplay(pixels, lease); });
+                QThreadPool::globalInstance()->start([pending = std::move(pending), owner, lease]() mutable {
+                    try {
+                        pending.images = ImagingDisplayWindow::renderPair(pending.frame->data(), pending.nx,
+                            pending.range1.lower, pending.range1.upper, pending.range2.lower, pending.range2.upper,
+                            pending.mask);
+                    } catch (...) { return; }
+                    if (pending.images[0].isNull() || pending.images[1].isNull()) return;
+                    QMetaObject::invokeMethod(qApp, [pending = std::move(pending), owner, lease]() mutable {
+                        if (!owner) return;
+                        owner->presentRenderedRingFrame(std::move(pending));
+                        if (owner->m_imagingController) owner->m_imagingController->notifyPreviewPoolAvailable();
+                    }, Qt::QueuedConnection);
+                });
             });
         } else {
-            auto lease = std::shared_ptr<void>(nullptr, [ctrl, bufferIndex](void*) {
-                if (ctrl) ctrl->releaseSnapshotBuffer(bufferIndex);
+            auto lease = std::shared_ptr<void>(nullptr, [controller, bufferIndex](void*) {
+                controller->releaseSnapshotBuffer(bufferIndex);
             });
-            m_previewRenderPool.start([=] {
-                const float* source = ctrl ? ctrl->snapshotBuffer(bufferIndex) : nullptr;
-                if (!source) return;
-                const auto count = std::size_t(nx) * nx * 2;
-                std::shared_ptr<std::vector<float>> pixels;
-                try { pixels = std::make_shared<std::vector<float>>(source, source + count); }
-                catch (...) { return; }
-                renderDisplay(std::move(pixels), lease);
+            auto previewFrame = controller->previewSnapshotBuffer(bufferIndex);
+            if (!previewFrame || previewFrame->size() < std::size_t(nx) * nx * 2) return;
+
+            m_previewRenderPool.start([this, lease = std::move(lease), previewFrame = std::move(previewFrame),
+                                      pending = std::move(pending)]() mutable {
+                // Local ownership is released before the transport lease, including on exceptions.
+                auto frame = std::move(previewFrame);
+                try {
+                    pending.images = ImagingDisplayWindow::renderPair(frame->data(), pending.nx,
+                        pending.range1.lower, pending.range1.upper, pending.range2.lower, pending.range2.upper,
+                        pending.mask, &m_previewRenderAuxPool);
+                } catch (...) { return; }
+                if (pending.images[0].isNull() || pending.images[1].isNull()) return;
+                pending.frame = std::move(frame);
+                std::optional<PendingRingGuiFrame> dropped;
+                bool needSchedule = false;
+                {
+                    const std::lock_guard<std::mutex> lock(m_ringGuiMailboxMutex);
+                    dropped.swap(m_ringGuiPending);
+                    m_ringGuiPending.emplace(std::move(pending));
+                    if (!m_ringGuiDrainScheduled) {
+                        m_ringGuiDrainScheduled = true;
+                        needSchedule = true;
+                    }
+                }
+                dropped.reset();
+                if (needSchedule)
+                    QMetaObject::invokeMethod(this, &MainWindow::drainRingGuiPreview, Qt::QueuedConnection);
             });
         }
     });
@@ -719,6 +693,7 @@ MainWindow::MainWindow(QWidget *parent)
           m_ringPresentation.reset();
           m_timeoutPresentation.reset();
           if (m_ringAssembler) m_ringAssembler->reset(); }
+        clearRingGuiMailbox();
         m_ringInvalidIdentityReported.store(false, std::memory_order_release);
         if (m_imagingController && m_imagingController->isRingMode())
             m_imagingTimer->stop();
@@ -753,6 +728,7 @@ MainWindow::MainWindow(QWidget *parent)
           m_ringPresentation.reset();
           m_ringReadyFromRound = {};
           if (m_ringAssembler) m_ringAssembler->reset(); }
+        clearRingGuiMailbox();
         m_imagingController->stopSvc();
     });
     connect(m_imagingController, &ImagingController::ringDirectionChanged,
@@ -818,6 +794,88 @@ MainWindow::MainWindow(QWidget *parent)
     }
 }
 
+bool MainWindow::presentRenderedRingFrame(PendingRingGuiFrame pending)
+{
+    auto *win = pending.window.data();
+    auto *controller = m_imagingController;
+    if (!win || !controller || controller->serviceLifecycleToken() != pending.lifecycle ||
+        controller->ringDisplayNx() != pending.nx || !m_imagingEnabled) return false;
+    const auto &round = pending.round;
+    const auto acceptsRound = [&] {
+        return m_timeoutPresentation.accepts(round.measurementSession, round.roundGeneration);
+    };
+    if (m_ringSnapshotAdmissionBlocked.load() || m_roundUi.snapshot().epoch != pending.presentationEpoch ||
+        pending.submitIndex <= m_lastPresentedRingSubmit || !acceptsRound()) return false;
+
+    // Color bars or the mask may have changed while the render was queued.
+    const auto current1 = win->range1();
+    const auto current2 = win->range2();
+    const auto currentMask = win->displayMaskForFrame(pending.nx);
+    if (current1.lower != pending.range1.lower || current1.upper != pending.range1.upper ||
+        current2.lower != pending.range2.lower || current2.upper != pending.range2.upper ||
+        currentMask != pending.mask) {
+        pending.images = ImagingDisplayWindow::renderPair(pending.frame->data(), pending.nx,
+            current1.lower, current1.upper, current2.lower, current2.upper, currentMask);
+        if (pending.images[0].isNull() || pending.images[1].isNull()) return false;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        if (m_ringSnapshotAdmissionBlocked.load() || m_roundUi.snapshot().epoch != pending.presentationEpoch ||
+            (m_ringAdmissionSession && m_ringAdmissionSession != round.measurementSession) ||
+            (m_lastPresentedRingRound.valid() && round < m_lastPresentedRingRound) ||
+            pending.submitIndex <= m_lastPresentedRingSubmit || !acceptsRound()) return false;
+
+        if (m_lastPresentedRingRound != round) m_roundUi.resetFrameCount();
+        m_lastPresentedRingRound = round;
+        m_lastPresentedRingSubmit = pending.submitIndex;
+        m_roundUi.onFrame();
+        if (m_pendingRingDirectionRevision) {
+            const auto direction = m_ringRoundDirection.find(round);
+            if (direction && direction->revision == m_pendingRingDirectionRevision) {
+                m_pendingRingDirectionRevision = 0;
+                m_ringDirectionTarget = {};
+            }
+        }
+        const int frameIndex = int(m_roundUi.frameCount());
+        if (m_roundUi.noteSnapshot(pending.roundComplete)) m_roundUi.resetFrameCount();
+        win->applyRingFrame(pending.frame, pending.nx, frameIndex, pending.images[0], pending.images[1]);
+        m_timeoutPresentation.publish(round.measurementSession, round.roundGeneration,
+                                      win->capturePngRender(win->lastSeq()));
+    }
+    // P1 post-presentation hook: submitRingVideoFrame(...) belongs here for both paths.
+    if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
+    updateRingImagingStatus();
+    if (pending.roundComplete)
+        m_lblImagingStatus->setText(QStringLiteral("软件覆盖完整 · 物理相位未验证"));
+    return true;
+}
+
+void MainWindow::drainRingGuiPreview()
+{
+    std::optional<PendingRingGuiFrame> pending;
+    {
+        const std::lock_guard<std::mutex> lock(m_ringGuiMailboxMutex);
+        pending.swap(m_ringGuiPending);
+        m_ringGuiDrainScheduled = false;
+    }
+    if (!pending) return;
+    presentRenderedRingFrame(std::move(*pending));
+    pending.reset();
+    if (m_imagingController) m_imagingController->notifyPreviewPoolAvailable();
+}
+
+void MainWindow::clearRingGuiMailbox()
+{
+    std::optional<PendingRingGuiFrame> dropped;
+    {
+        const std::lock_guard<std::mutex> lock(m_ringGuiMailboxMutex);
+        dropped.swap(m_ringGuiPending);
+    }
+    if (!dropped) return;
+    dropped.reset();
+    if (m_imagingController) m_imagingController->notifyPreviewPoolAvailable();
+}
+
 MainWindow::~MainWindow()
 {
     m_imagingServiceReady.store(false, std::memory_order_release);
@@ -825,7 +883,9 @@ MainWindow::~MainWindow()
     QMetaObject::invokeMethod(m_pngControl, [this] { closePngDelivery(); }, Qt::BlockingQueuedConnection);
     m_timeoutPngPool.waitForDone();
     m_previewRenderPool.waitForDone();
+    m_previewRenderAuxPool.waitForDone();
     m_terminalRenderPool.waitForDone();
+    clearRingGuiMailbox();
     // A finishing renderer can still post a canceled payload. Keep its
     // destination alive until every local producer has returned.
     m_pngControlThread.quit();
@@ -2280,6 +2340,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                         resetFailed = !sent;
                     });
             }
+            clearRingGuiMailbox();
             // The captured payload owns old pixels/ranges and directory.
             // Render/write after reset without reading live UI/CUDA state.
             const bool captured = bool(pngJob);
@@ -5666,6 +5727,8 @@ void MainWindow::queueTimeoutPng(paimage::RoundIdentity round, paimage::TimeoutP
     const auto bytes = job.capture.frameBytes;
     if (bytes == 0 || bytes != paimage::TimeoutPresentation::Capture::checkedFrameBytes(
             job.capture.nx, bytes / sizeof(float))) {
+        job.capture.render = {};
+        if (m_imagingController) m_imagingController->notifyPreviewPoolAvailable();
         reportRingPng(round, job.target, 0, QStringLiteral("invalid_capture_layout"), {}, RingPngKind::Timeout);
         return;
     }
@@ -5707,6 +5770,7 @@ void MainWindow::queueRingPng(std::shared_ptr<RingPngTask> task, QString tag, Pn
                         catch (...) { status = QStringLiteral("render_exception"); }
                     }
                     render = {}; // Release the captured float pair before staging or writing.
+                    if (m_imagingController) m_imagingController->notifyPreviewPoolAvailable();
                     if (task->cancel.load(std::memory_order_relaxed)) return;
                     QMetaObject::invokeMethod(m_pngControl, [this, id, task, tag, status, images = std::move(images)]() mutable {
                         if (task->cancel.load(std::memory_order_relaxed)) return;
@@ -5725,6 +5789,8 @@ void MainWindow::queueRingPng(std::shared_ptr<RingPngTask> task, QString tag, Pn
         }
     }
     if (rejection.isEmpty()) return;
+    render = {};
+    if (m_imagingController) m_imagingController->notifyPreviewPoolAvailable();
     if (id) finishRingPng(id, {rejection, {}});
     else reportRingPng(task->round, task->target, task->submitIndex, rejection, {}, task->kind);
 }
