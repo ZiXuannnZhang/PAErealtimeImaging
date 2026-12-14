@@ -1,6 +1,6 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
-> 实现分支接力（2026-12-14）：`codex/ring-preview-status-20261214` 最初从 `cb6af6a` 分出，沿实际重建进度 `7bcab71` 与文档 `e30583f` 线性推进；改进 FBP 逐流结算、触发顺序保护、标定与保存异常回执见 `130d711`，复核补正同卡控制序号锚及换轮/换向提示见 `bdebb04`。DAS 暂缓，未作 Windows/CUDA 或硬件验收；接力步骤见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。以下 canonical `main` 交付/验收仍保持原状。
+> 实现分支接力（2026-12-14）：`codex/ring-preview-status-20261214` 最初从 `cb6af6a` 分出，沿实际重建进度 `7bcab71` 与文档 `e30583f` 线性推进；改进 FBP 逐流结算、触发顺序保护、标定与保存异常回执见 `130d711`，复核补正同卡控制序号锚及换轮/换向提示见 `bdebb04`，逐卡完整控制前缀核验见 `70693de`。DAS 暂缓，未作 Windows/CUDA 或硬件验收；接力步骤见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。以下 canonical `main` 交付/验收仍保持原状。
 
 
 > 更新时间：2026-12-03（UTC+8）。新开发基准仍为 latest `origin/main`。
