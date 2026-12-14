@@ -62,6 +62,10 @@ public:
         const paimage::PhysicalRoundNormalizer::Observer& sink) {
         m_physicalRoundBoundarySink = sink;
     }
+    // Installed before the PAimage backend starts, including configuration rebuilds.
+    void setFrontendImagingGateClosedSink(paimage::HostOutput::FrontendImagingGateClosedSink sink) {
+        m_frontendImagingGateClosedSink = std::move(sink);
+    }
 
     //  主接口（MainWindow 调用）
     // onStarted：初始化完成后的回调（同步调用，可直接操作 UI）
@@ -304,6 +308,7 @@ private:
     qint64 m_paimageLastStallWarnMs=0;
     QString m_paimageRunId;
     paimage::PhysicalRoundNormalizer::Observer m_physicalRoundBoundarySink;
+    paimage::HostOutput::FrontendImagingGateClosedSink m_frontendImagingGateClosedSink;
     double m_physicalRoundTimeoutSec = 0.0;
     std::uint64_t m_startupFilterTriggerCount = 1;
     bool m_disableCountBoundary = false;

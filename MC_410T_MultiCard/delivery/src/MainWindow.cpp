@@ -740,6 +740,7 @@ MainWindow::MainWindow(QWidget *parent)
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
             finalizeRingVideo(QStringLiteral("imaging_stopped"));
+            m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
             m_lblImagingStatus->setText(QStringLiteral("成像已停止"));
         }
@@ -2152,11 +2153,29 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         [this](const TriggerGroupConstPtr& frame) {
             return ringFeedSink(frame);
         });
+    // This edge reports the existing acquisition gate; it does not certify
+    // that ImagingSvc consumed all blocks or that a final image was delivered.
+    m_netController->setFrontendImagingGateClosedSink(
+        [this, source = QPointer<NetworkController>(m_netController)](paimage::RoundIdentity round,
+                                                                   std::uint64_t threshold) {
+            if (!threshold || !m_roundUi.closePreviewGate(round)) return;
+            QMetaObject::invokeMethod(this, [this, source] {
+                if (source && source.data() == m_netController && !m_closing)
+                    updateRingImagingStatus();
+            }, Qt::QueuedConnection);
+        });
     m_netController->setPhysicalRoundBoundarySink(
         [this, source = m_netController](const paimage::PhysicalRoundEvent& event) {
             // RoundStarted 不依赖 startupFilter 数量，首物理触发返回前关闸。
             if (m_motorScanMonitor) m_motorScanMonitor->onPhysicalRoundEvent(event);
             if (event.kind == paimage::PhysicalRoundEvent::Kind::RoundStarted) {
+                const bool wasFrozen = m_roundUi.snapshot().previewGateClosed;
+                m_roundUi.beginPreviewRound({event.measurementSession, event.roundGeneration});
+                if (wasFrozen) {
+                    QMetaObject::invokeMethod(this, [this] {
+                        if (!m_closing) updateRingImagingStatus();
+                    }, Qt::QueuedConnection);
+                }
                 bindRingRoundDirection({event.measurementSession, event.roundGeneration});
                 return;
             }
@@ -2979,6 +2998,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             recordDiagnosticAction(QStringLiteral("imaging_service_stopped"),
                 {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
             m_imagingTimer->stop();
+            m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
             setImagingParamControlsEnabled(true);   // svcStopped 后恢复（停止完成前保持锁定）
             if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
@@ -3000,6 +3020,7 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         m_ringAdmissionSession = 0;
         m_ringReadyFromRound = {};
+        m_roundUi.clearPreviewRound();
     }
     if (m_ringConfigDialog) m_ringConfigDialog->setMeasurementConfigFrozen(frozen);
     if (m_cmbImagingMode) m_cmbImagingMode->setEnabled(!frozen);
@@ -5111,6 +5132,7 @@ void MainWindow::onImagingError(const QString &error)
     if (m_imagingBypass) m_imagingBypass->setServiceReady(false);
     logMessage(QString("成像错误: %1").arg(error));
     m_imagingTimer->stop();
+    m_roundUi.clearPreviewRound();
     m_imagingEnabled = false;
     if (m_chkRealtimeImaging) {
         m_chkRealtimeImaging->setEnabled(true);
@@ -5626,6 +5648,12 @@ void MainWindow::updateRingImagingStatus()
     }
 
     const paimage::RingRoundUiState::Snapshot roundUi = m_roundUi.snapshot();
+    if (roundUi.previewGateClosed) {
+        m_lblImagingStatus->setText(
+            QStringLiteral("本轮已达成像上限，预览保持 · 已刷新 %1 次").arg(roundUi.frameCount));
+        m_lblImagingStatus->setStyleSheet(amberStyle);
+        return;
+    }
     const auto blocksDone = roundUi.blockCount;
     if (pulses <= 0 && blocksDone <= 0) {
         m_lblImagingStatus->setText("成像中，等待重建数据…");
@@ -5636,7 +5664,7 @@ void MainWindow::updateRingImagingStatus()
     // 块刚完成、下一块首个脉冲未到：短暂显示 y/y，避免闪回“等待数据”
     const int displayPulses = (pulses > 0) ? pulses : perBlock;
     m_lblImagingStatus->setText(
-        QString("采集脉冲 %1/%2 · 输出 %3 帧")
+        QStringLiteral("采集脉冲 %1/%2 · 预览刷新 %3 次")
         .arg(displayPulses).arg(perBlock)
         .arg(roundUi.frameCount));
     m_lblImagingStatus->setStyleSheet(amberStyle);

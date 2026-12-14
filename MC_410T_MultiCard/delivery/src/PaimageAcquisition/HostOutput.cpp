@@ -3,6 +3,7 @@
 #endif
 #include <windows.h>
 #include "PaimageAcquisition/HostOutput.h"
+#include "AcqConfig.h"
 #include "PaimageAcquisition/AutoSaveRoundCoordinator.h"
 #include "PaimageAcquisition/SocketReceiver.h"
 #include <QDateTime>
@@ -25,12 +26,13 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
     std::vector<FileSaver*> savers,TraceWriter* trace,TimingWriter* timing,
     std::uint64_t logicalTriggersPerRound,PhysicalRoundNormalizer::Observer normalizerObserver,
     double physicalRoundTimeoutSec,std::uint64_t startupFilterTriggerCount,
-    bool disableCountBoundary)
+    bool disableCountBoundary,FrontendImagingGateClosedSink frontendImagingGateClosedSink)
     :processors_(std::move(processors)),savers_(std::move(savers)),trace_(trace),timing_(timing),
      converter_(bits,QDateTime::currentMSecsSinceEpoch(),SocketReceiver::now()),
      workers_(int(processors_.size()),block,[this](Frame f){consumeCard(f);},
         [this](const SyncFrame& f){consumeSync(f);},
-        [this](auto r,Frame f){observe(f,5,std::uint8_t(r));}) {
+        [this](auto r,Frame f){observe(f,5,std::uint8_t(r));}),
+     frontendImagingGateClosedSink_(std::move(frontendImagingGateClosedSink)) {
     if(processors_.size()!=savers_.size())throw std::invalid_argument("host card mapping");
     activeAssemblies_.resize(processors_.size());
     tails_.resize(processors_.size());cardSaveRounds_.resize(processors_.size());
@@ -375,7 +377,7 @@ void HostOutput::card(Frame f){
     if(timing_){const auto end=SocketReceiver::now();TimingRecord r;r.startNs=begin;r.endNs=end;r.session=session;r.correlation=link;r.threadId=GetCurrentThreadId();r.card=card;r.kind=std::uint16_t(TimingKind::CardEnqueue);timing_->observe(r,end-begin>=500000);}
 }
 void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,bool startup){
-    std::lock_guard<std::mutex> lock(normalizationMutex_);
+    std::unique_lock<std::mutex> lock(normalizationMutex_);
     // Three-state group gate (count-boundary frontend-only, task 20260929):
     //   Drop         -- startup control trigger or expired-round frame; the
     //                   whole group is discarded exactly as before, in every
@@ -389,6 +391,8 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
     // Drop outranks FrontendOnly; one FrontendOnly frame marks the whole group.
     bool filter=false;
     bool frontendOnly=false;
+    RoundIdentity gateRound;
+    std::uint64_t gateThreshold = 0;
     if(normalizer_){
         for(const auto& f:frames){
             if(!f)continue;
@@ -399,16 +403,31 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
             if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl)filter=true;
             if(classification.measurementSession==timeoutSession_ &&
                classification.roundGeneration<timeoutGeneration_)filter=true;
-            if(normalizer_->disableCountBoundary() &&
-               classification.decision==PhysicalTriggerDecision::LogicalScan &&
-               classification.logicalTriggerIndex >= 0 &&
-               static_cast<std::uint64_t>(classification.logicalTriggerIndex) >=
-                   normalizer_->configuredLogicalTriggersPerRound())frontendOnly=true;
+            if (normalizer_->disableCountBoundary() &&
+                classification.decision == PhysicalTriggerDecision::LogicalScan) {
+                const auto threshold = normalizer_->configuredLogicalTriggersPerRound();
+                if (classification.logicalTriggerIndex >= 0 &&
+                    static_cast<std::uint64_t>(classification.logicalTriggerIndex) >= threshold) {
+                    frontendOnly = true;
+                    const RoundIdentity round{classification.measurementSession, classification.roundGeneration};
+                    if (!gateRound.valid() || !(round < gateRound)) {
+                        gateRound = std::max(gateRound, round);
+                        gateThreshold = threshold;
+                    }
+                }
+            }
         }
         if(filter)return;
     }
     const auto begin=SocketReceiver::now();const auto session=frames.empty()?0:frames.front()->measurementSession;workers_.pushSync(trigger,frames,startup,frontendOnly);
     if(timing_){const auto end=SocketReceiver::now();TimingRecord r;r.startNs=begin;r.endNs=end;r.session=session;r.threadId=GetCurrentThreadId();r.card=-1;r.kind=std::uint16_t(TimingKind::SyncEnqueue);r.value0=std::uint32_t(frames.size());r.flags=startup?1:0;timing_->observe(r,end-begin>=500000);}
+    if (frontendOnly && gateRound.valid() &&
+        (!lastFrontendGateClosedRound_.valid() || lastFrontendGateClosedRound_ < gateRound)) {
+        lastFrontendGateClosedRound_ = gateRound;
+        auto sink = frontendImagingGateClosedSink_;
+        lock.unlock();
+        if (sink) sink(gateRound, gateThreshold);
+    }
 }
 PhysicalRoundNormalizer::Snapshot HostOutput::normalizerSnapshot() const{
     if(normalizer_)return normalizer_->snapshot();

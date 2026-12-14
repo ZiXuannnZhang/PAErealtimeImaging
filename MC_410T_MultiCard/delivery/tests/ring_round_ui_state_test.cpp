@@ -215,6 +215,38 @@ int main()
         check(after.epoch == 0, "B7 CountBoundary does not advance timeout epoch");
     }
 
+    // Ordinary previews are cumulative: 200 assembled blocks and 140
+    // presentations are separate facts, neither is a completion marker.
+    {
+        RingRoundUiState ui;
+        const paimage::RoundIdentity first{7, 0}, next{7, 1};
+        ui.beginPreviewRound(first);
+        for (int i = 0; i < 200; ++i) ui.onBlock();
+        for (int i = 0; i < 139; ++i) {
+            ui.onFrame();
+            check(!ui.noteSnapshot(false), "ordinary preview isn't a true terminal");
+        }
+        check(ui.closePreviewGate(first), "first matching gate transition");
+        ui.onFrame(); // delayed snapshot for the frozen round still presents
+        ui.noteSnapshot(false);
+        const auto frozen = ui.snapshot();
+        check(frozen.previewGateClosed && frozen.frameCount == 140 &&
+              frozen.blockCount == 200 && frozen.frameEndEvents == 0,
+              "frozen preview count remains distinct from block and terminal counts");
+        ui.beginPreviewRound(first);
+        check(ui.snapshot().previewGateClosed, "repeated round does not reopen the gate");
+        check(!ui.closePreviewGate(first), "duplicate gate notification ignored");
+        ui.onTimeoutBoundary();
+        ui.beginPreviewRound(next);
+        check(!ui.closePreviewGate(first) && !ui.snapshot().previewGateClosed,
+              "new round rejects stale gate notification");
+        check(ui.noteSnapshot(true), "true terminal remains distinct");
+        check(ui.closePreviewGate(next), "new round has independent gate");
+        ui.clearPreviewRound();
+        check(!ui.snapshot().previewGateClosed && !ui.closePreviewGate(next),
+              "stopped UI rejects delayed gate notification");
+    }
+
     if (g_failures == 0) {
         std::cout << "ring_round_ui_state_test: ALL PASS\n";
         return 0;

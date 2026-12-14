@@ -15,7 +15,9 @@ public:
         double physicalRoundTimeoutSec=0.0;
         std::uint64_t startupFilterTriggerCount=1;
         bool disableCountBoundary=false;
-        PhysicalRoundNormalizer::Observer normalizerObserver;};
+        PhysicalRoundNormalizer::Observer normalizerObserver;
+        HostOutput::FrontendImagingGateClosedSink frontendImagingGateClosedSink;
+    };
     Backend(Settings,std::vector<DataProcessor*>,std::vector<FileSaver*>,TraceWriter*,TimingWriter* = nullptr,LoopLog* = nullptr);
     ~Backend();
     bool listen(std::string&);

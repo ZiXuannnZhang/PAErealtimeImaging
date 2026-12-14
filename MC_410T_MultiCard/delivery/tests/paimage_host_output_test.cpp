@@ -479,8 +479,12 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
                 return FrontendSubmitResult::Accepted;
             });
         // designed triggers/round = 5, no startup filter, count boundary disabled.
+        std::vector<std::pair<RoundIdentity, std::uint64_t>> gateEvents;
         HostOutput output(32, 50, {&processor}, {&saver}, nullptr, nullptr, 5,
-                          {}, 0.0, 0, true);
+                          {}, 0.0, 0, true,
+                          [&](RoundIdentity round, std::uint64_t cap) {
+                              gateEvents.emplace_back(round, cap);
+                          });
         output.beginSession(9001);
         output.start();
         auto saved = output.startSaving(root.path(), 100, "gate");
@@ -501,7 +505,12 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
             auto f = make(100 + i);
             output.card(f);
             output.sync(100 + i, {f}, false);
+            require(gateEvents.size() == (i < 5 ? 0u : 1u),
+                    "G1 gate reports exactly once on the first frontend-only trigger");
         }
+        require(gateEvents.front().first == RoundIdentity{9001, 0} &&
+                    gateEvents.front().second == 5,
+                "G1 gate reports actual physical round and configured cap");
         require(until([&] { return saver.acceptedCount() == 12; }),
                 "G1 raw save is untouched by the frontend gate");
         require(until([&] { return frontends.load() == 12; }),

@@ -7,6 +7,8 @@ namespace paimage {
 void RingRoundUiState::reset()
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    previewRound_ = {};
+    previewGateClosed_ = false;
     frameCount_ = 0;
     blockCount_ = 0;
     snapshotsThisRound_ = 0;
@@ -85,6 +87,29 @@ bool RingRoundUiState::noteSnapshot(bool roundComplete)
     return false;
 }
 
+void RingRoundUiState::beginPreviewRound(RoundIdentity round)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!round.valid() || (previewRound_.valid() && !(previewRound_ < round))) return;
+    previewRound_ = round;
+    previewGateClosed_ = false;
+}
+
+bool RingRoundUiState::closePreviewGate(RoundIdentity round)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!round.valid() || previewRound_ != round || previewGateClosed_) return false;
+    previewGateClosed_ = true;
+    return true;
+}
+
+void RingRoundUiState::clearPreviewRound()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    previewRound_ = {};
+    previewGateClosed_ = false;
+}
+
 void RingRoundUiState::onFrame()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -109,6 +134,8 @@ void RingRoundUiState::onTimeoutBoundary()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     ++epoch_;
+    previewRound_ = {};
+    previewGateClosed_ = false;
     frameCount_ = 0;
     blockCount_ = 0;
     snapshotsThisRound_ = 0;
@@ -135,6 +162,7 @@ RingRoundUiState::Snapshot RingRoundUiState::snapshot() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     Snapshot s;
+    s.previewGateClosed = previewGateClosed_;
     s.frameCount = frameCount_;
     s.blockCount = blockCount_;
     s.snapshotsThisRound = snapshotsThisRound_;

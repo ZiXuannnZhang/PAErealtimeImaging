@@ -60,6 +60,7 @@ bool NetworkController::createPaimageBackend(QString& error){
     settings.physicalRoundTimeoutSec=m_physicalRoundTimeoutSec;
     settings.startupFilterTriggerCount=m_startupFilterTriggerCount;
     settings.disableCountBoundary=m_disableCountBoundary;
+    settings.frontendImagingGateClosedSink=m_frontendImagingGateClosedSink;
     settings.normalizerObserver=[this](const paimage::PhysicalRoundEvent& event){
         const QString message=QString::fromLatin1(paimage::physicalRoundEventName(event.kind));
         const QJsonObject fields{
