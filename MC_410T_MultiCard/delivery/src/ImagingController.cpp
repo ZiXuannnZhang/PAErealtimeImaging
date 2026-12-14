@@ -1202,6 +1202,18 @@ void ImagingController::processMessage(const QJsonObject &msg)
             emit svcStatus(QStringLiteral("FBP 走时表和精确核准备完成"),0);
             emit svcReady();
         });
+    } else if (cmd == "ring_reconstruction_progress") {
+        const auto round = ring_round_identity::parse(msg);
+        std::uint64_t epoch = 0;
+        if (round.valid && m_ringAdmission.load() &&
+            ring_round_identity::parseDecimalUint64(msg.value("input_epoch"), epoch) &&
+            epoch != 0 && epoch == m_ringActiveEpoch &&
+            msg.value("coverage_verified").isBool() && msg.value("source_ended").isBool()) {
+            emit ringReconstructionProgress(round.identity.measurementSession, round.identity.roundGeneration,
+                msg.value("accumulated").toInt(-1), msg.value("expected").toInt(-1),
+                msg.value("triggers_per_block").toInt(-1), msg.value("coverage_verified").toBool(),
+                msg.value("source_ended").toBool());
+        }
     } else if (cmd == "ring_shm_observation") {
         const auto kind = msg.value(QStringLiteral("kind")).toString();
         const bool terminalDeliveryFailed = kind == QStringLiteral("terminal_delivery_failed");

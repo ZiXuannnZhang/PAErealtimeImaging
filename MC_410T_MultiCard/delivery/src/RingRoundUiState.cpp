@@ -9,7 +9,9 @@ void RingRoundUiState::reset(bool preservePreviewRound)
     std::lock_guard<std::mutex> lock(mutex_);
     if (!preservePreviewRound) {
         previewRound_ = {};
-        previewGateClosed_ = false;
+        previewCap_ = 0;
+        reconProgress_ = {};
+        reconTimeoutUnconfirmed_ = false;
     }
     frameCount_ = 0;
     blockCount_ = 0;
@@ -94,14 +96,30 @@ void RingRoundUiState::beginPreviewRound(RoundIdentity round)
     std::lock_guard<std::mutex> lock(mutex_);
     if (!round.valid() || (previewRound_.valid() && !(previewRound_ < round))) return;
     previewRound_ = round;
-    previewGateClosed_ = false;
+    previewCap_ = 0;
+    reconProgress_ = {};
 }
 
-bool RingRoundUiState::closePreviewGate(RoundIdentity round)
+bool RingRoundUiState::closePreviewGate(RoundIdentity round, std::uint64_t cap)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!round.valid() || previewRound_ != round || previewGateClosed_) return false;
-    previewGateClosed_ = true;
+    if (!round.valid() || previewRound_ != round || !cap || previewCap_) return false;
+    previewCap_ = cap;
+    reconTimeoutUnconfirmed_ = false;
+    return true;
+}
+
+bool RingRoundUiState::noteReconProgress(RoundIdentity round, RingReconProgress p)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!round.valid() || previewRound_ != round || !p.valid() || reconProgress_.sourceEnded)
+        return false;
+    if (reconProgress_.valid() && (p.expected != reconProgress_.expected ||
+        p.triggersPerBlock != reconProgress_.triggersPerBlock ||
+        p.accumulated < reconProgress_.accumulated ||
+        (p.accumulated == reconProgress_.accumulated && !p.sourceEnded))) return false;
+    reconProgress_ = p;
+    reconTimeoutUnconfirmed_ = false;
     return true;
 }
 
@@ -109,7 +127,9 @@ void RingRoundUiState::clearPreviewRound()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     previewRound_ = {};
-    previewGateClosed_ = false;
+    previewCap_ = 0;
+    reconProgress_ = {};
+    reconTimeoutUnconfirmed_ = false;
 }
 
 void RingRoundUiState::onFrame()
@@ -136,8 +156,14 @@ void RingRoundUiState::onTimeoutBoundary()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     ++epoch_;
+    const bool hadRound = previewRound_.valid();
     previewRound_ = {};
-    previewGateClosed_ = false;
+    const auto state = ringReconProgressState(reconProgress_, previewCap_, reconTimeoutUnconfirmed_);
+    reconTimeoutUnconfirmed_ = (hadRound && state == RingReconProgressState::Waiting) ||
+        state == RingReconProgressState::Accumulating ||
+        state == RingReconProgressState::Draining || state == RingReconProgressState::Unconfirmed;
+    if (!reconTimeoutUnconfirmed_) reconProgress_ = {};
+    previewCap_ = 0;
     frameCount_ = 0;
     blockCount_ = 0;
     snapshotsThisRound_ = 0;
@@ -164,7 +190,9 @@ RingRoundUiState::Snapshot RingRoundUiState::snapshot() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     Snapshot s;
-    s.previewGateClosed = previewGateClosed_;
+    s.previewGateClosed = previewCap_ != 0;
+    s.reconProgress = reconProgress_;
+    s.reconProgressState = ringReconProgressState(reconProgress_, previewCap_, reconTimeoutUnconfirmed_);
     s.frameCount = frameCount_;
     s.blockCount = blockCount_;
     s.snapshotsThisRound = snapshotsThisRound_;

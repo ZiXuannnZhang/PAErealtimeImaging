@@ -117,6 +117,9 @@ public:
 signals:
     void imageReady(const QImage &image, int seq);
     void ringTerminalUnavailable(quint64 measurement, quint64 round, quint64 submitIndex, QString reason);
+    void ringReconstructionProgress(quint64 session, quint64 round, int accumulated,
+                                    int expected, int triggersPerBlock, bool coverageVerified,
+                                    bool sourceEnded);
     void ringSnapshotReady(int seq,
                            quint64 submitIndex,
                            bool hasSubmitIndex,

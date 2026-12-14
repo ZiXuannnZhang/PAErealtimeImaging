@@ -229,7 +229,7 @@ int main()
         ui.reset(true); // one-shot imaging-start UI reset after real round admission
         for (int i = 0; i < 200; ++i) ui.onBlock();
         for (int i = 0; i < 139; ++i) ui.onFrame();
-        check(ui.closePreviewGate(first), "first matching gate after same-session startup reset");
+        check(ui.closePreviewGate(first, 2000), "first matching gate after same-session startup reset");
         ui.onFrame(); // delayed snapshot for the frozen round still presents
         ui.noteSnapshot(false);
         const auto frozen = ui.snapshot();
@@ -239,16 +239,71 @@ int main()
         ui.reset(true);
         ui.beginPreviewRound(first);
         check(ui.snapshot().previewGateClosed, "repeated round does not reopen the gate");
-        check(!ui.closePreviewGate(first), "duplicate gate notification ignored");
+        check(!ui.closePreviewGate(first, 2000), "duplicate gate notification ignored");
         ui.onTimeoutBoundary();
         ui.beginPreviewRound(next);
-        check(!ui.closePreviewGate(first) && !ui.snapshot().previewGateClosed,
+        check(!ui.closePreviewGate(first, 2000) && !ui.snapshot().previewGateClosed,
               "new round rejects stale gate notification");
         check(ui.noteSnapshot(true), "true terminal remains distinct");
-        check(ui.closePreviewGate(next), "new round has independent gate");
+        check(ui.closePreviewGate(next, 2000), "new round has independent gate");
         ui.clearPreviewRound();
-        check(!ui.snapshot().previewGateClosed && !ui.closePreviewGate(next),
+        check(!ui.snapshot().previewGateClosed && !ui.closePreviewGate(next, 2000),
               "stopped UI rejects delayed gate notification");
+    }
+
+    using State = paimage::RingReconProgressState;
+    {
+        RingRoundUiState ui;
+        const paimage::RoundIdentity r{42, 8}, next{42, 9};
+        ui.beginPreviewRound(r);
+        for (int i = 0; i < 140; ++i) ui.onFrame();
+        check(ui.noteReconProgress(r, {197, 200, 10, true, false}), "progress arrives without preview");
+        check(ui.snapshot().reconProgressState == State::Accumulating, "before gate accumulating");
+        check(ui.closePreviewGate(r, 2000), "cap closes for this physical round");
+        check(ui.snapshot().reconProgressState == State::Draining, "cap does not mean short");
+        check(ui.noteReconProgress(r, {200, 200, 10, true, false}), "drain can settle full coverage");
+        check(ui.snapshot().reconProgressState == State::Complete && ui.frameCount() == 140,
+              "200/200 coverage independent of 140 previews");
+        ui.beginPreviewRound(next);
+        check(!ui.noteReconProgress(r, {199, 200, 10, false, true}), "old round settlement rejected");
+        check(ui.noteReconProgress(next, {199, 200, 10, false, true}), "actual end can settle short");
+        check(ui.snapshot().reconProgressState == State::Incomplete, "confirmed missing");
+        check(!ui.noteReconProgress(next, {200, 200, 10, true, false}), "no reopening settled round");
+        ui.beginPreviewRound({42, 10});
+        ui.noteReconProgress({42, 10}, {199, 200, 10, false, false});
+        ui.closePreviewGate({42, 10}, 2000);
+        ui.onTimeoutBoundary();
+        ui.beginPreviewRound({42, 11});
+        check(ui.snapshot().reconProgressState == State::Unconfirmed, "timeout is not proof of missing");
+        check(paimage::ringReconProgressState({200, 200, 10, true, false}, 0) == State::Complete,
+              "all exact physical blocks prove software coverage without an extra trigger");
+        check(paimage::ringReconProgressState({200, 200, 10, false, true}, 2000) == State::Unconfirmed,
+              "geometry mismatch never certifies completeness");
+        check(paimage::ringReconProgressState({200, 200, 10, true, false}, 1990) == State::Draining,
+              "mismatched physical cap cannot certify completeness");
+    }
+
+    {
+        const int enabled[8] = {0,1,0,1,0,0,0,0};
+        unsigned char channels[20] = {};
+        float angles[20] = {};
+        for (const int direction : {0,1}) for (const bool oddFirst : {false,true}) {
+            for (const std::uint64_t ordinal : {0u, 50u, 199u}) {
+                for (int i = 0; i < 20; ++i) {
+                    const auto g = ordinal * 10 + i / 2;
+                    const auto k = g / 2 + (((g % 2 == 0) == oddFirst) ? 0 : 1);
+                    channels[i] = i % 2 ? 3 : 1;
+                    angles[i] = float(180.0 + (direction ? 1.0 : -1.0) *
+                        ((i % 2) * 180.0 + double(k) * 0.18));
+                }
+                auto matches = [&](std::uint64_t idx) {
+                    return paimage::matchesRingBlockGeometry(angles, channels, 20, enabled, 2, 10,
+                                                             1000, oddFirst, direction, 180.0, idx);
+                };
+                check(matches(ordinal), "absolute geometry for both directions and wavelength parities");
+                check(!matches(ordinal ? ordinal - 1 : 1), "compacted or missing physical ordinal rejected");
+            }
+        }
     }
 
     if (g_failures == 0) {

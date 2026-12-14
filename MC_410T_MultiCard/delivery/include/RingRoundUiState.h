@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RoundIdentity.h"
+#include "RingReconProgress.h"
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -34,6 +35,8 @@ public:
 
     struct Snapshot {
         bool previewGateClosed = false;
+        RingReconProgress reconProgress;
+        RingReconProgressState reconProgressState = RingReconProgressState::Waiting;
         std::uint64_t frameCount = 0;          // per-round output frame counter
         std::uint64_t blockCount = 0;          // per-round submitted block counter
         std::uint64_t snapshotsThisRound = 0;  // legacy name: admitted snapshots since epoch reset; diagnostic only
@@ -50,7 +53,8 @@ public:
     // Full reset on imaging start / assembler (re)configure.
     void reset(bool preservePreviewRound = false);
     void beginPreviewRound(RoundIdentity round);
-    bool closePreviewGate(RoundIdentity round);
+    bool closePreviewGate(RoundIdentity round, std::uint64_t cap);
+    bool noteReconProgress(RoundIdentity round, RingReconProgress progress);
     void clearPreviewRound();
 
     // Record the producer identity after submitRingBlock reserved it.  The
@@ -93,7 +97,9 @@ public:
 private:
     mutable std::mutex mutex_;
     RoundIdentity previewRound_;
-    bool previewGateClosed_ = false;
+    std::uint64_t previewCap_ = 0;
+    RingReconProgress reconProgress_;
+    bool reconTimeoutUnconfirmed_ = false;
     std::uint64_t frameCount_ = 0;
     std::uint64_t blockCount_ = 0;
     std::uint64_t snapshotsThisRound_ = 0;

@@ -407,6 +407,14 @@ MainWindow::MainWindow(QWidget *parent)
                 logMessage(QStringLiteral("环形成像未得到终帧 · 会话 %1 轮次 %2 · %3")
                            .arg(session).arg(round).arg(ringTerminalFailureDetail(reason)));
         });
+    connect(m_imagingController, &ImagingController::ringReconstructionProgress, this,
+            [this](quint64 session, quint64 generation, int accumulated, int expected,
+                   int triggersPerBlock, bool verified, bool sourceEnded) {
+        if (m_closing || !m_imagingEnabled) return;
+        if (m_roundUi.noteReconProgress({session, generation},
+                {accumulated, expected, triggersPerBlock, verified, sourceEnded}))
+            updateRingImagingStatus();
+    });
     connect(m_imagingController, &ImagingController::ringSnapshotReady,
             this, [this](int seq, quint64 submitIndex, bool hasSubmitIndex,
                          quint64 measurementSession, quint64 roundGeneration,
@@ -544,8 +552,6 @@ MainWindow::MainWindow(QWidget *parent)
                     owner->submitRingVideoFrame(round, image1, image2, roundComplete);
                 if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
                 owner->updateRingImagingStatus();
-                if (roundComplete)
-                    owner->m_lblImagingStatus->setText(QStringLiteral("软件覆盖完整 · 物理相位未验证"));
             }, Qt::QueuedConnection);
         };
         if (terminal) {
@@ -2161,7 +2167,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             {
                 std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
                 if (!threshold || round.measurementSession != m_ringAdmissionSession ||
-                    !m_roundUi.closePreviewGate(round)) return;
+                    !m_roundUi.closePreviewGate(round, threshold)) return;
             }
             QMetaObject::invokeMethod(this, [this, source] {
                 if (source && source.data() == m_netController && !m_closing)
@@ -5646,46 +5652,39 @@ void MainWindow::updateRingImagingStatus()
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
     }
-    std::pair<int, int> prog;
+    bool awaitingPhysicalRound = false;
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
-        if (m_ringAdmissionSession && !m_ringReadyFromRound.valid()) {
-            m_lblImagingStatus->setText(m_measurementRingImagingAvailable.load()
-                ? QStringLiteral("成像已就绪，等待下一个物理轮")
-                : QStringLiteral("重建配置不可用，继续采集波形"));
-            m_lblImagingStatus->setStyleSheet(amberStyle);
-            return;
-        }
-        prog = m_ringAssembler->blockProgress();
+        awaitingPhysicalRound = m_ringAdmissionSession && !m_ringReadyFromRound.valid();
     }
-    const int pulses = prog.first;
-    const int perBlock = prog.second;
-    if (perBlock <= 0) {
-        m_lblImagingStatus->setText("成像中，等待重建数据…");
+    if (awaitingPhysicalRound) {
+        m_lblImagingStatus->setText(m_measurementRingImagingAvailable.load()
+            ? QStringLiteral("成像已就绪，等待下一个物理轮")
+            : QStringLiteral("重建配置不可用，继续采集波形"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
     }
 
-    const paimage::RingRoundUiState::Snapshot roundUi = m_roundUi.snapshot();
-    if (roundUi.previewGateClosed) {
-        m_lblImagingStatus->setText(
-            QStringLiteral("本轮已达成像上限，预览保持 · 已刷新 %1 次").arg(roundUi.frameCount));
-        m_lblImagingStatus->setStyleSheet(amberStyle);
-        return;
+    using State = paimage::RingReconProgressState;
+    const auto ui = m_roundUi.snapshot();
+    const auto progress = ui.reconProgress;
+    QString status;
+    switch (ui.reconProgressState) {
+    case State::Waiting: status = QStringLiteral("成像已就绪，等待重建进度…"); break;
+    case State::Accumulating: status = QStringLiteral("本轮已重建 %1 / %2 块")
+        .arg(progress.accumulated).arg(progress.expected); break;
+    case State::Draining:
+        status = progress.valid() && progress.accumulated < progress.expected
+            ? QStringLiteral("采集已到上限，重建中 %1 / %2 块").arg(progress.accumulated).arg(progress.expected)
+            : QStringLiteral("采集已到上限，重建完整性待确认");
+        break;
+    case State::Complete: status = QStringLiteral("本轮重建完整 · %1 / %2 块（软件覆盖，物理相位未验证）")
+        .arg(progress.accumulated).arg(progress.expected); break;
+    case State::Incomplete: status = QStringLiteral("本轮重建不完整 · %1 / %2 块，缺 %3 块")
+        .arg(progress.accumulated).arg(progress.expected).arg(progress.expected - progress.accumulated); break;
+    case State::Unconfirmed: status = QStringLiteral("未能确认重建完整性，不能判定缺块"); break;
     }
-    const auto blocksDone = roundUi.blockCount;
-    if (pulses <= 0 && blocksDone <= 0) {
-        m_lblImagingStatus->setText("成像中，等待重建数据…");
-        m_lblImagingStatus->setStyleSheet(amberStyle);
-        return;
-    }
-
-    // 块刚完成、下一块首个脉冲未到：短暂显示 y/y，避免闪回“等待数据”
-    const int displayPulses = (pulses > 0) ? pulses : perBlock;
-    m_lblImagingStatus->setText(
-        QStringLiteral("采集脉冲 %1/%2 · 预览刷新 %3 次")
-        .arg(displayPulses).arg(perBlock)
-        .arg(roundUi.frameCount));
+    m_lblImagingStatus->setText(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }
 

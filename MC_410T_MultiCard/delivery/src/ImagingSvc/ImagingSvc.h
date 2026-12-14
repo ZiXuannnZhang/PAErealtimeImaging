@@ -120,6 +120,8 @@ private:
     uint64_t m_ringEpoch = 0;
     uint64_t m_ringExpectedSeq = 0;
     bool m_ringSequenceIncomplete = false;
+    bool m_ringProgressGeometryVerified = true;
+    uint64_t m_ringProgressSentUs = 0;
     int                 m_ringBlockSize = 0;
     int                 m_ringFrameSize = 0;
     int                 m_ringBlockIndex = 0;

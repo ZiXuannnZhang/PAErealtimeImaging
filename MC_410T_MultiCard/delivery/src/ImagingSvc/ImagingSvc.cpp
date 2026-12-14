@@ -7,6 +7,7 @@
 #include "RingFbpArtifact.h"
 #include "ImagingSharedMemory.h"
 #include "RingReconCompletion.h"
+#include "RingReconProgress.h"
 #include "RingRoundIdentity.h"
 #include "pa_recon_qt.hpp"
 #include "ring_recon.h"
@@ -200,6 +201,8 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         m_running = true;
         m_pulseCount = 0;
         m_ringBlockIndex = 0;
+        m_ringProgressGeometryVerified = true;
+        m_ringProgressSentUs = 0;
         for (int c = 0; c < 8; ++c) {
             m_ringPrevWL2[c].clear();
             m_ringPrevAngle[c] = 0.0f;
@@ -647,6 +650,8 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
     m_ringDisplay0.assign(static_cast<size_t>(m_ringFrameSize), 0.0f);
     m_ringDisplay1.assign(static_cast<size_t>(m_ringFrameSize), 0.0f);
     m_ringBlockIndex = 0;
+    m_ringProgressGeometryVerified = true;
+    m_ringProgressSentUs = 0;
     for (int c = 0; c < 8; ++c) {
         m_ringPrevWL2[c].clear();
         m_ringPrevAngle[c] = 0.0f;
@@ -918,6 +923,39 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
         return;
     }
     ++m_ringBlockIndex;
+    // Success is after accumulation and GPU snapshot preparation, before any
+    // host preview, output mutex or video work. Verification is status only.
+    m_ringProgressGeometryVerified = m_ringProgressGeometryVerified &&
+        std::int64_t(m_ringBlocksPerFrame) * m_ringConfig.alinesPerChannelPerBlock ==
+            std::int64_t(m_ringConfig.alinesPerChannelPerFrame) * 2 &&
+        paimage::matchesRingBlockGeometry(ang.constData(), ch.constData(), alines,
+            m_ringChannels, m_ringChannelCount, m_ringConfig.alinesPerChannelPerBlock,
+            m_ringConfig.alinesPerChannelPerFrame, m_ringConfig.triggerWlOdd != 0,
+            sectorCcw, m_ringConfig.sectorStartDeg, roundBlockIndex);
+    const auto progressUs = ring_shm_obs::steadyNowUs();
+    if (m_ringBlockIndex == 1 || m_ringBlockIndex == m_ringBlocksPerFrame ||
+        sourceRoundComplete || progressUs - m_ringProgressSentUs >= 250000) {
+        m_ringProgressSentUs = progressUs;
+        QJsonObject status{{"cmd", "ring_reconstruction_progress"},
+                           {"input_epoch", QString::number(epoch)},
+                           {"accumulated", m_ringBlockIndex},
+                           {"expected", m_ringBlocksPerFrame},
+                           {"triggers_per_block", m_ringConfig.alinesPerChannelPerBlock},
+                           {"coverage_verified", m_ringProgressGeometryVerified && !m_ringSequenceIncomplete},
+                           {"source_ended", sourceRoundComplete}};
+        ring_round_identity::add(status, round);
+        const auto bytes = QJsonDocument(status).toJson(QJsonDocument::Compact);
+        try {
+            if (m_zmqSocket) {
+                zmq::message_t zmsg(static_cast<size_t>(bytes.size()));
+                std::memcpy(zmsg.data(), bytes.constData(), static_cast<size_t>(bytes.size()));
+                m_zmqSocket->send(zmsg, zmq::send_flags::dontwait);
+            }
+        } catch (...) {
+            // Progress telemetry must not change reconstruction/preview.
+        }
+    }
+
 
     // 完成语义拆分：sourceRoundComplete 只证明上游观察到本轮最后一个逻辑
     // 触发（决定生命周期关闭）；reconstructionComplete 还要求服务端实际消费
@@ -1218,6 +1256,8 @@ void ImagingSvc::resetRingRecon()
     // 跨圈边界状态同步复位：使后续每圈与第 1 圈（首块无偏移、无上一圈末根）
     // 行为完全一致，消除第 2 圈起 wl2 末帧与第 1 圈不一致的问题。
     m_ringBlockIndex = 0;
+    m_ringProgressGeometryVerified = true;
+    m_ringProgressSentUs = 0;
     for (int c = 0; c < 8; ++c) {
         m_ringPrevWL2[c].clear();
         m_ringPrevAngle[c] = 0.0f;

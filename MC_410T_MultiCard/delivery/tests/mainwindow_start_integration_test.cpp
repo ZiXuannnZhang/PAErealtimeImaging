@@ -925,7 +925,7 @@ public:
                 if (!pass) {
                     const auto state = window.m_roundUi.snapshot();
                     check(state.frameCount == 0 && state.frameEndEvents == 0 &&
-                          !window.m_lblImagingStatus->text().contains(QStringLiteral("软件覆盖完整")),
+                          !window.m_lblImagingStatus->text().contains(QStringLiteral("本轮重建完整")),
                           "a stale terminal cannot change the current display state");
                 }
                 window.onStartListenClicked();
@@ -1283,11 +1283,27 @@ public:
                   "new measurement must immediately show waiting for the round");
             window.bindRingRoundDirection({statusSession, 0});
             window.onImagingStarted(); // models a later one-shot svcReady slot
-            check(window.m_roundUi.closePreviewGate({statusSession, 0}),
+            check(window.m_roundUi.closePreviewGate({statusSession, 0}, 2000),
                   "late start UI reset erased the already admitted gate identity");
             window.updateRingImagingStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮已达成像上限")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("采集已到上限")),
                   "cap status did not reach the label");
+            auto reportProgress = [&](int accumulated, bool verified, bool sourceEnded) {
+                QJsonObject message{{"cmd", "ring_reconstruction_progress"},
+                                    {"input_epoch", QString::number(controller.m_ringActiveEpoch)},
+                                    {"measurement_session", QString::number(statusSession)},
+                                    {"round_generation", QString::number(0)},
+                                    {"accumulated", accumulated}, {"expected", 200},
+                                    {"triggers_per_block", 10}, {"coverage_verified", verified},
+                                    {"source_ended", sourceEnded}};
+                controller.processMessage(message);
+            };
+            reportProgress(197, true, false);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("重建中 197 / 200")),
+                  "service progress must bypass preview delivery");
+            reportProgress(200, true, false);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮重建完整")),
+                  "exhausted physical cap plus verified software coverage settles complete");
             QMetaObject::invokeMethod(&window, [&] { window.updateRingImagingStatus(); },
                                       Qt::QueuedConnection);
             window.freezeMeasurementConfig(false);
@@ -1298,7 +1314,7 @@ public:
                   "queued old redraw revived the prior cap");
             window.prepareRingMeasurement(++fixtureMeasurementSession);
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")) &&
-                  !window.m_roundUi.closePreviewGate({statusSession, 0}),
+                  !window.m_roundUi.closePreviewGate({statusSession, 0}, 2000),
                   "new measurement retained prior frozen gate");
             window.freezeMeasurementConfig(false);
             window.m_measurementRingImagingAvailable.store(previousAvailability);
@@ -1522,7 +1538,7 @@ public:
                 waitFor([&]{return window.m_lblImagingStatus->text().contains("等待首帧");},
                         "first trigger did not advance direction status");
                 feedBlock(second);
-                waitFor([&]{return window.m_lblImagingStatus->text().contains("预览刷新");},
+                waitFor([&]{return window.m_pendingRingDirectionRevision == 0;},
                         "new-direction snapshot did not restore normal status");
                 check(controller.isRunning() && window.m_imagingServiceReady.load()
                     && controller.m_svcProcess->processId() == pid && controller.m_ringMapping.data() == shm
