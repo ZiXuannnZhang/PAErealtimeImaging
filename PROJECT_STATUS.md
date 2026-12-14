@@ -2,6 +2,12 @@
 
 > 更新时间：2026-12-03（UTC+8）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
 
+## 实现分支：环形成像状态反馈（2026-12-14，UTC+8）
+
+- 用户指定从 `cb6af6ae00c220e92eab2ac9a18dd861eec20ddf` 新开 `codex/ring-preview-status-20261214`，不接入 `main`。源码/测试提交：`c2c7a94aa5f9d5f9074100a6959ded8f27819706`；待独立复核，未作实机验收。
+- 状态栏改称「预览刷新」，仍计实际展示快照。仅在收到本轮真实成像输入闸门闭合事件后展示「本轮已达成像上限，预览保持」，不表示重建完整。保留现有终帧和错误处理；原始采集、重建、PNG、MP4 和预览传输/渲染策略不变。
+- 验证：Linux GCC 14.2 编译并运行原有 `ring_round_ui_state_test`（含本次 200 块 / 140 次刷新、同轮闸门保持、换轮/停止和过期事件测试），通过；`git diff --check` 通过。新增 HostOutput 闸门事件检查，尚未运行 Windows 集成测试；未执行正式 Windows/CUDA 构建或硬件测试，未生成交付包。先前合成回放只说明现象可由预览合并产生，不证明实机根因或实际重建块完整。
+
 ## 1. 当前结论
 
 用户于 2026-12-03 使用 `光声内窥实时成像系统-0889454`（`0889454eb306520508fb74147aa15af76da38426`）完成实机测试，确认主窗口名称已按版本正确显示且双波长实时成像窗口同步放大功能正常，授权将实现分支 `codex/window-title-and-dual-sync-zoom-20261203` 普通快进接入远端 `main`；后续开发从最新 `origin/main` 开始。

@@ -1,5 +1,8 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+> 实现分支接力（2026-12-14）：`codex/ring-preview-status-20261214` 基于用户指定的 `cb6af6a`，仅更改环形预览状态反馈；范围和验证见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。以下 canonical `main` 交付/验收仍保持原状。
+
+
 > 更新时间：2026-12-03（UTC+8）。新开发基准仍为 latest `origin/main`。
 
 用户于 2026-12-03 使用 `光声内窥实时成像系统-0889454`（`0889454eb306520508fb74147aa15af76da38426`）完成实机测试，
