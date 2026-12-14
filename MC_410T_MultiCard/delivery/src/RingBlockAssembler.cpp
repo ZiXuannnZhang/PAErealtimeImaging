@@ -52,6 +52,8 @@ void RingBlockAssembler::reset()
 {
     m_pending.clear();
     m_orderedPending.clear();
+    m_triggerOrder = {};
+    m_blockEvidence = {};
     m_nextLogicalTrigger = m_highLogicalTrigger = 0;
     m_blockSeq = 0;
     m_blockTriggers.store(0, std::memory_order_relaxed);
@@ -143,6 +145,7 @@ void RingBlockAssembler::resetPhaseAndResidual(bool countResidual)
     }
     m_pending.clear();
     m_orderedPending.clear();
+    m_triggerOrder = {};
     m_nextLogicalTrigger = m_highLogicalTrigger = 0;
     m_blockTriggers.store(0, std::memory_order_relaxed);
     m_globalTrigger = 0;
@@ -314,6 +317,9 @@ void RingBlockAssembler::drainOrderedTriggers()
                 lines[ch] = {data.data(), data.size()};
             }
             const auto index = m_nextLogicalTrigger++;
+            for (const auto& card : trigger.cards)
+                if (card) m_triggerOrder.observe(index, card->triggerSeq);
+            m_blockEvidence = m_triggerOrder.evidence(index, m_perChannelBlock);
             appendCompletedTrigger(*m_activeRound, lines, index, trigger.sourceRoundComplete);
             if (trigger.sourceRoundComplete)
                 return;
@@ -412,6 +418,7 @@ void RingBlockAssembler::pushChannelLine(int channelId, uint16_t triggerSeq,
         Lines lines{};
         for (int c = 0; c < 8; ++c)
             lines[c] = {done.lines[c].data(), done.lines[c].size()};
+        m_blockEvidence = {}; // Unnormalized fixture: no absolute order proof.
         appendCompletedTrigger(done.round, lines, m_globalTrigger++, done.sourceRoundComplete);
     }
 }

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 #include "RoundIdentity.h"
+#include "RingFbpSettlement.h"
 #include "DataTypes.h"
 
 // =====================================================================
@@ -33,6 +34,9 @@
 class RingBlockAssembler
 {
 public:
+    // Snapshot from the block currently being published, before the next input.
+    paimage::RingBlockEvidence blockEvidence() const noexcept { return m_blockEvidence; }
+
     struct RoundTransition {
         enum class Kind : std::uint8_t {
             FirstRound,
@@ -179,6 +183,8 @@ private:
     bool acceptRound(const paimage::RoundIdentity &round);
     void notifyRoundTransition(const RoundTransition &event) const;
 
+    paimage::RingTriggerOrder m_triggerOrder;
+    paimage::RingBlockEvidence m_blockEvidence;
     BlockCallback m_callback;
     ProgressCallback m_progressCallback;
     bool m_configured = false;

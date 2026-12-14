@@ -1296,9 +1296,22 @@ public:
                                     {"accumulated", accumulated}, {"expected", 200},
                                     {"triggers_per_block", 10}, {"coverage_verified", verified},
                                     {"source_ended", sourceEnded}};
+                message["fbp_received"] = accumulated == 200 ? 200 : accumulated + 1;
+                message["rows_per_stream"] = accumulated == 200 ? 1000 : (accumulated ? 989 : 0);
+                message["pending_rows"] = accumulated == 197 ? 4 : 0;
+                message["prefix_triggers"] = accumulated == 0 ? 10 : 0;
+                message["input_end"] = accumulated == 200;
+                message["order_verified"] = true;
+                message["order_fault"] = false;
+                message["snapshot_ready"] = accumulated > 0;
+                message["calibration"] = QJsonObject{{"fallback", true}};
                 controller.processMessage(message);
             };
-            reportProgress(197, true, false);
+            reportProgress(0, false, false);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("校时中")) &&
+                  window.m_lblImagingStatus->text().contains(QStringLiteral("文件标定未应用")),
+                  "buffered prefix and calibration fallback were not disclosed");
+            reportProgress(197, false, false);
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("重建中 197 / 200")),
                   "service progress must bypass preview delivery");
             reportProgress(200, true, false);

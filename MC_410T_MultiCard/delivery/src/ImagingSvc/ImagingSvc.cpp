@@ -99,9 +99,28 @@ bool ImagingSvc::initialize()
 // =====================================================================
 // ZMQ 消息轮询
 // =====================================================================
+bool ImagingSvc::trySendProgress(const QByteArray& bytes) noexcept
+{
+    try {
+        if (!m_zmqSocket) return false;
+        zmq::message_t msg(static_cast<size_t>(bytes.size()));
+        std::memcpy(msg.data(), bytes.constData(), static_cast<size_t>(bytes.size()));
+        return bool(m_zmqSocket->send(msg, zmq::send_flags::dontwait));
+    } catch (...) {
+        return false; // Telemetry never changes reconstruction or preview admission.
+    }
+}
+
 void ImagingSvc::pollControlMessages()
 {
     if (!m_zmqSocket) return;
+    if (!m_pendingFbpProgress.isEmpty()) {
+        if (trySendProgress(m_pendingFbpProgress)) m_pendingFbpProgress.clear();
+        else if (++m_progressAttempts >= 40) {
+            qWarning() << "[RingFbpSettlement] progress retry exhausted" << m_pendingFbpProgress;
+            m_pendingFbpProgress.clear();
+        }
+    }
 
     try {
         zmq::message_t msg;
@@ -137,7 +156,8 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         };
         uint64_t epoch = 0, publication = 0;
         if (parseId(msg.value("input_epoch"), epoch) && parseId(msg.value("publication_id"), publication))
-            processRingPulse(epoch, publication);
+            processRingPulse(epoch, publication, {msg.value("logical_block").toInt(-1),
+                msg.value("trigger_observed").toInt(-1), msg.value("trigger_expected").toInt(-1)});
     } else if (cmd == "ring_capacity_rejected") {
         uint64_t epoch = 0;
         const auto parsed = ring_round_identity::parse(msg);
@@ -156,14 +176,14 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         if (admission == Admission::First || admission == Admission::Transition) {
             if (direction != -1) m_ringConfig.sectorCcw = direction;
             m_ringExpectedSeq = 0; m_ringSequenceIncomplete = false;
-            resetRingRecon();
+            if (!resetRingRecon()) return;
         }
         const bool applied = admission != Admission::Stale && admission != Admission::Invalid;
         if (applied) {
             m_ringSequenceIncomplete = true;
             if (terminal.toBool()) {
                 m_ringRound.close();
-                resetRingRecon();
+                if (!resetRingRecon()) return;
             }
         }
         QJsonObject extra = msg;
@@ -189,12 +209,12 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         sendRingObservation("epoch_reset", m_ringObs.snapshot());
         m_ringObs.resetEpoch();
         m_ringRound.close();
-        resetRingRecon();
+        if (!resetRingRecon()) return;
     } else if (cmd == "start") {
         m_ringObs.beginSession();
         m_ringRound.resetSession();
         m_ringExpectedSeq = 0; m_ringSequenceIncomplete = false;
-        resetRingRecon();
+        if (!resetRingRecon()) return;
         if (m_ringMode && (!m_ringConfigReady || !m_ringEpoch || !m_ringSharedMemory.data())) {
             sendError("环形共享内存未就绪", 2010); return;
         }
@@ -619,6 +639,10 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
     for(int w=0;w<2;++w){if(m_fbp[w])ring_fbp_destroy(m_fbp[w]);if(m_ringCuda[w])ring_recon_cuda_destroy(m_ringCuda[w]);
         m_fbp[w]=fbpSettings.enabled?nextGpu[w]:nullptr;m_ringCuda[w]=fbpSettings.enabled?nullptr:nextGpu[w];}
     m_fbpSettings=fbpSettings;
+    m_fbpCalibration = ring.value("fbpCalibration").toObject();
+    m_pendingFbpProgress.clear();
+    m_fbpLedger = {};
+    m_fbpBatch = {};
     m_fbpDevice=std::move(preparedFbpDevice);
     m_ringTimevarGpu=std::move(preparedGpu);
     for(auto& c:m_fbpFractional)for(auto& f:c)f.reset();
@@ -700,7 +724,7 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
     }
 }
 
-void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
+void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimage::RingBlockEvidence evidence)
 {
     const uint64_t processStartUs = ring_shm_obs::steadyNowUs();
     if (!m_running || !m_ringSharedMemory.data()
@@ -720,7 +744,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
         // successful copy above proves this is the currently shared epoch.
         m_ringEpoch = epoch;
         sendRingObservation("epoch_reset", m_ringObs.snapshot());
-        m_ringObs.resetEpoch(); m_ringRound.close(); resetRingRecon();
+        m_ringObs.resetEpoch(); m_ringRound.close(); if (!resetRingRecon()) return;
     }
     const uint32_t notifySeq = identity.blockSeq;
     const uint64_t submitIndex = identity.publicationId;
@@ -758,7 +782,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
         // Travel-time tables, exact kernel and preprocessing plans are reused.
         m_ringConfig.sectorCcw = sectorCcw;
         m_ringExpectedSeq = 0; m_ringSequenceIncomplete = false;
-        resetRingRecon();
+        if (!resetRingRecon()) return;
         roundDiagnostic[QStringLiteral("sector_ccw")] = sectorCcw;
         sendRingObservation("round_barrier_reset", m_ringObs.snapshot(), roundDiagnostic);
     }
@@ -773,8 +797,23 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
     if (uint64_t(roundBlockIndex) != m_ringExpectedSeq) m_ringSequenceIncomplete = true;
     m_ringExpectedSeq = uint64_t(roundBlockIndex) + 1;
 
-    if(m_fbpSettings.enabled){
-        if(!processFbpBlock(raw,ang,ch,sourceRoundComplete))return;
+    const bool fbp = m_fbpSettings.enabled;
+    // Absolute cap drains FBP look-ahead only. Never forge a source end,
+    // a final PNG, a count boundary, or an auto-save rollover.
+    const bool inputEnd = sourceRoundComplete || (fbp && evidence.endsInput(m_ringBlocksPerFrame));
+    bool hasOutput = true;
+    bool newOrderFault = false;
+    if (fbp) {
+        m_fbpLedger.orderVerified &= evidence.ordered() && std::uint64_t(evidence.logicalBlock) == roundBlockIndex;
+        newOrderFault = evidence.mismatch() && !m_fbpLedger.orderFault;
+        m_fbpLedger.orderFault |= evidence.mismatch();
+        // Never guess parity. Reject the ambiguous block and its suffix.
+        if (m_fbpLedger.orderFault) {
+            hasOutput = false;
+        } else {
+            if (!processFbpBlock(raw, ang, ch, inputEnd)) return;
+            hasOutput = m_fbpBatch.hasOutput();
+        }
     }else{
     const int sampDepth = m_ringConfig.sampDepth;
     const int perCh = m_ringConfig.alinesPerChannelPerBlock;   // 每通道块内触发数
@@ -912,19 +951,20 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
 
     }
     // FBP publishes its physical RF sum; DAS retains its accepted acc/accW snapshot.
-    if (m_fbpSettings.enabled ?
+    if (hasOutput && (fbp ?
         (ring_fbp_snapshot(m_fbp[0],m_ringDisplay0.data()) || ring_fbp_snapshot(m_fbp[1],m_ringDisplay1.data())) :
         (ring_recon_cuda_snapshot(m_ringCuda[0], m_ringDisplayNx, m_ringDisplayStep,
                                  m_ringDisplay0.data()) != 0 ||
         ring_recon_cuda_snapshot(m_ringCuda[1], m_ringDisplayNx, m_ringDisplayStep,
-                                 m_ringDisplay1.data()) != 0)) {
+                                 m_ringDisplay1.data()) != 0))) {
+        if (fbp) { m_running = false; m_ringRound.close(); }
         sendError(QString("ring_recon_cuda_snapshot failed: %1")
                       .arg(QString::fromUtf8(m_fbpSettings.enabled?ring_fbp_error():ring_recon_cuda_last_error())), 2011);
         return;
     }
-    ++m_ringBlockIndex;
-    // Success is after accumulation and GPU snapshot preparation, before any
-    // host preview, output mutex or video work. Verification is status only.
+    ++m_ringBlockIndex; // processed inputs, not a count of complete FBP blocks
+    if (fbp && !m_fbpLedger.orderFault) m_fbpLedger.commit(m_fbpBatch);
+    // Both output paths use the same evidence before preview or video work.
     m_ringProgressGeometryVerified = m_ringProgressGeometryVerified &&
         std::int64_t(m_ringBlocksPerFrame) * m_ringConfig.alinesPerChannelPerBlock ==
             std::int64_t(m_ringConfig.alinesPerChannelPerFrame) * 2 &&
@@ -932,27 +972,63 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
             m_ringChannels, m_ringChannelCount, m_ringConfig.alinesPerChannelPerBlock,
             m_ringConfig.alinesPerChannelPerFrame, m_ringConfig.triggerWlOdd != 0,
             sectorCcw, m_ringConfig.sectorStartDeg, roundBlockIndex);
+    const bool inputVerified = m_ringProgressGeometryVerified && !m_ringSequenceIncomplete;
+    const int accumulated = fbp ? m_fbpLedger.fullBlocks(m_ringChannels,
+        m_ringConfig.alinesPerChannelPerBlock) : m_ringBlockIndex;
+    const bool coverage = fbp ? inputEnd && hasOutput &&
+        m_fbpLedger.complete(m_ringChannels, m_ringConfig.alinesPerChannelPerFrame, inputVerified)
+        : inputVerified;
     const auto progressUs = ring_shm_obs::steadyNowUs();
     if (m_ringBlockIndex == 1 || m_ringBlockIndex == m_ringBlocksPerFrame ||
-        sourceRoundComplete || progressUs - m_ringProgressSentUs >= 250000) {
+        inputEnd || newOrderFault || progressUs - m_ringProgressSentUs >= 250000) {
         m_ringProgressSentUs = progressUs;
         QJsonObject status{{"cmd", "ring_reconstruction_progress"},
                            {"input_epoch", QString::number(epoch)},
-                           {"accumulated", m_ringBlockIndex},
+                           {"accumulated", accumulated},
                            {"expected", m_ringBlocksPerFrame},
                            {"triggers_per_block", m_ringConfig.alinesPerChannelPerBlock},
-                           {"coverage_verified", m_ringProgressGeometryVerified && !m_ringSequenceIncomplete},
+                           {"coverage_verified", coverage},
                            {"source_ended", sourceRoundComplete}};
         ring_round_identity::add(status, round);
+        if (fbp) {
+            status["fbp_received"] = m_ringBlockIndex;
+            status["rows_per_stream"] = m_fbpLedger.minRows(m_ringChannels);
+            status["pending_rows"] = m_fbpLedger.pendingRows;
+            status["prefix_triggers"] = m_fbpLedger.prefixTriggers;
+            status["input_end"] = inputEnd;
+            status["order_fault"] = m_fbpLedger.orderFault;
+            status["new_order_fault"] = newOrderFault;
+            status["order_verified"] = m_fbpLedger.orderVerified;
+            status["physical_phase"] = "unverified";
+            status["calibration"] = m_fbpCalibration;
+            status["timing_ready"] = m_fbpTimingReady;
+            QJsonArray shifts;
+            if (m_fbpTimingReady) for (double shift : m_fbpCardShift) shifts.append(shift);
+            status["card_shift_samples"] = shifts;
+            status["snapshot_ready"] = hasOutput;
+            status["logical_block"] = evidence.logicalBlock;
+            status["trigger_observed"] = evidence.observed;
+            status["trigger_expected"] = evidence.expected;
+            status["preprocess_backend"] = m_fbpDevice ? "cuda" : "staged";
+            status["timevar_backend"] = m_ringTimevarConfig.enabled ?
+                (m_ringTimevarGpu.active() ? "cuda" : "cpu") : "off";
+            QJsonArray rows;
+            for (int c = 0; c < 8; ++c) if (m_ringChannels[c])
+                rows.append(QJsonArray{c, m_fbpLedger.applied[c][0], m_fbpLedger.applied[c][1]});
+            status["rows_by_channel"] = rows;
+            if (inputEnd || newOrderFault || m_ringBlockIndex == m_ringBlocksPerFrame)
+                qInfo().noquote() << "[RingFbpSettlement]" <<
+                    QString::fromUtf8(QJsonDocument(status).toJson(QJsonDocument::Compact));
+        }
         const auto bytes = QJsonDocument(status).toJson(QJsonDocument::Compact);
-        try {
-            if (m_zmqSocket) {
-                zmq::message_t zmsg(static_cast<size_t>(bytes.size()));
-                std::memcpy(zmsg.data(), bytes.constData(), static_cast<size_t>(bytes.size()));
-                m_zmqSocket->send(zmsg, zmq::send_flags::dontwait);
-            }
-        } catch (...) {
-            // Progress telemetry must not change reconstruction/preview.
+        // One bounded retry slot, only for settlement. The original epoch and
+        // round travel with the receipt; newer rounds must not inherit it.
+        if (!trySendProgress(bytes) && fbp && m_zmqSocket &&
+            (inputEnd || newOrderFault || m_ringBlockIndex == m_ringBlocksPerFrame)) {
+            if (!m_pendingFbpProgress.isEmpty())
+                qWarning() << "[RingFbpSettlement] retry superseded" << m_pendingFbpProgress;
+            m_pendingFbpProgress = bytes;
+            m_progressAttempts = 0;
         }
     }
 
@@ -963,18 +1039,36 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
     // 中间块丢失但 source-final 仍到达时，快照 round_complete 必须为 false。
     auto completion = paimage::evaluateRingReconCompletion(
         sourceRoundComplete, m_ringBlockIndex, m_ringBlocksPerFrame);
-    if (sourceRoundComplete && m_ringSequenceIncomplete) {
+    if (sourceRoundComplete && (m_ringSequenceIncomplete || (fbp && !coverage))) {
         completion.reconstructionComplete = false; completion.blockCountMismatch = true;
     }
 
+    if (!hasOutput) {
+        // An unready prefix or look-ahead is not a blank camera frame.
+        if (sourceRoundComplete) {
+            roundDiagnostic["blocks_consumed"] = m_ringBlockIndex;
+            roundDiagnostic["expected_blocks"] = m_ringBlocksPerFrame;
+            roundDiagnostic["reconstruction_complete"] = false;
+            roundDiagnostic["trigger_order_fault"] = m_fbpLedger.orderFault;
+            sendRingObservation("round_block_count_mismatch", m_ringObs.snapshot(), roundDiagnostic);
+            m_ringRound.close();
+            if (!resetRingRecon()) return;
+        }
+        return;
+    }
     const bool terminal = completion.reconstructionComplete && m_ringTerminalLayout.mappingBytes;
     const uint32_t snapshotSeq = ++m_ringSnapshotSeq;
     if (!terminal) {
         const auto outputLock = m_ringOutputMutex.lock(20);
+        if (!sourceRoundComplete && outputLock == ring_input::Result::Timeout) {
+            roundDiagnostic["submit_index"] = QString::number(submitIndex);
+            sendRingObservation("preview_lock_timeout", m_ringObs.snapshot(), roundDiagnostic);
+            return; // Accumulation is committed; discard only this disposable preview.
+        }
         if (outputLock != ring_input::Result::Ok && outputLock != ring_input::Result::Abandoned) {
             if (sourceRoundComplete) { m_ringRound.close(); resetRingRecon(); }
             sendError(QStringLiteral("环形输出锁失败 session=%1 round=%2 submit=%3")
-                          .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2011);
+                          .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2019);
             return;
         }
         auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
@@ -1029,7 +1123,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId)
                                 ? "round_block_count_mismatch" : "round_reconstruction_complete",
                             m_ringObs.snapshot(), roundDiagnostic);
         m_ringRound.close();
-        resetRingRecon();
+        if (!resetRingRecon()) return;
     }
 }
 
@@ -1037,6 +1131,7 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
                                 const QVector<quint8>& inputChannels,bool final)
 {
     const auto preprocessStart=ring_shm_obs::steadyNowUs();
+    m_fbpBatch = {};
     m_fbpPreprocessUs=0;m_fbpAccumulateUs=0;
     try{
         QVector<float> raw=input,angles=inputAngles;QVector<quint8> channels=inputChannels;
@@ -1045,7 +1140,11 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
             int M=m_ringChannelCount,depth=m_ringConfig.sampDepth;
             int count=m_fbpSettings.artifact.value("prefixPerWavelength").toInt();
             int pulses=m_fbpPrefixAngles.size()/M;
-            if(pulses<2*count&&!final){m_fbpPreprocessUs=ring_shm_obs::steadyNowUs()-preprocessStart;return true;} // no invented completion
+            if (pulses < 2 * count && !final) {
+                m_fbpBatch.prefixTriggers = pulses;
+                m_fbpPreprocessUs = ring_shm_obs::steadyNowUs() - preprocessStart;
+                return true; // No append or snapshot credit here.
+            }
             if(pulses<16)throw std::runtime_error("Insufficient timing prefix in completed round");
             auto templates=m_fbpSettings.artifact.value("templates").toArray();int start=m_fbpSettings.artifact.value("startSample").toInt()-1;
             std::vector<double> values[8];
@@ -1118,10 +1217,13 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
         // The complete CPU/GPU preprocessing transaction succeeds before FBP.
         for(int k=0;k<M;++k){int c=selected[k];
             const double sector=ring_sector::maskStartDeg(m_ringConfig.sectorStartDeg,width,k,m_ringConfig.sectorCcw);
-            for(int w=0;w<2;++w){auto& lines=ready[c][w];if(lines.empty())continue;
+            for(int w=0;w<2;++w){auto& lines=ready[c][w];
+                m_fbpBatch.pending[c][w] = !staged[c][w].pending.data.empty();
+                if(lines.empty())continue;
                 int nt=int(lines[0].data.size());std::vector<float> flat,ang;
                 flat.reserve(size_t(nt)*lines.size());for(auto& l:lines){flat.insert(flat.end(),l.data.begin(),l.data.end());ang.push_back(l.angle);}
                 if(ring_fbp_append(m_fbp[w],flat.data(),nt,int(lines.size()),ang.data(),m_ringConfig.radiusPerChannel[c],sector,width))throw std::runtime_error(ring_fbp_error());
+                m_fbpBatch.appended[c][w] = int(lines.size());
             }
         }
         for(int c=0;c<8;++c)for(int w=0;w<2;++w)m_fbpStreams[c][w]=std::move(staged[c][w]);
@@ -1129,7 +1231,9 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
         return true;
     }catch(const std::exception& e){
         // A failed batch never publishes a half-updated wavelength pair.
-        resetRingRecon();m_running=false;sendError(QString::fromUtf8(e.what()),2017);return false;
+        m_running=false;
+        if (!resetRingRecon()) return false;
+        sendError(QString::fromUtf8(e.what()),2017);return false;
     }
 }
 
@@ -1198,11 +1302,13 @@ void ImagingSvc::processFbpDevice(const QVector<float>& raw,const QVector<float>
         const double sector=ring_sector::maskStartDeg(m_ringConfig.sectorStartDeg,width,k,m_ringConfig.sectorCcw);
         for(int w=0;w<2;++w){
             auto& s=state[c][w];
+            m_fbpBatch.pending[c][w] = !final && s.pending >= 0;
             if(s.ready.empty())continue;
             if(ring_fbp_preprocess_append(device,m_fbp[w],s.ready.data(),depth-params[c][w].cut,
                     int(s.ready.size()),m_fbpSettings.median,s.angles.data(),
                     m_ringConfig.radiusPerChannel[c],sector,width))
                 throw std::runtime_error(ring_fbp_preprocess_error());
+            m_fbpBatch.appended[c][w] = int(s.ready.size());
         }
     }
     if(!final){
@@ -1244,9 +1350,20 @@ void ImagingSvc::sendRingObservation(const char *kind,
     }
 }
 
-void ImagingSvc::resetRingRecon()
+bool ImagingSvc::resetRingRecon()
 {
-    for(auto* p:m_fbp)if(p)ring_fbp_reset(p);
+    const int failed = paimage::resetFbpPair([this](int w) {
+        return m_fbp[w] && ring_fbp_reset(m_fbp[w]) != 0;
+    });
+    m_fbpLedger = {};
+    m_fbpBatch = {};
+    if (failed) {
+        m_running = false;
+        m_ringConfigReady = false;
+        m_ringRound.close();
+        sendError(QStringLiteral("FBP 清零失败，停止本次成像，需重新配置 (mask=%1)").arg(failed), 2018);
+        return false;
+    }
     for(auto& c:m_fbpStreams)for(auto& s:c)s.reset();
     for(auto& c:m_fbpHistoryAngle)for(auto& angle:c)angle.reset();
     m_fbpPrefixRaw.clear();m_fbpPrefixAngles.clear();m_fbpPrefixChannels.clear();m_fbpTimingReady=false;
@@ -1263,6 +1380,7 @@ void ImagingSvc::resetRingRecon()
         m_ringPrevAngle[c] = 0.0f;
         m_ringPrevRadius[c] = 0.0f;
     }
+    return true;
 }
 
 void ImagingSvc::sendRingSnapshotToHost(uint32_t seq, uint64_t submitIndex,

@@ -14,9 +14,18 @@ struct RingReconProgress {
     int triggersPerBlock = 0;
     bool coverageVerified = false;
     bool sourceEnded = false;
+    int received = 0; // FBP only; 0 denotes the original progress message
+    int rowsPerStream = 0;
+    int pendingRows = 0;
+    int prefixTriggers = 0;
+    bool orderFault = false;
+    bool calibrationFallback = false;
+    bool inputEnded = false;
 
     bool valid() const noexcept {
-        return accumulated > 0 && expected > 0 && triggersPerBlock > 0;
+        return (accumulated > 0 || (received > 0 && accumulated == 0))
+            && expected > 0 && triggersPerBlock > 0 && received >= 0 && rowsPerStream >= 0
+            && pendingRows >= 0 && prefixTriggers >= 0;
     }
 };
 
@@ -25,16 +34,19 @@ enum class RingReconProgressState { Waiting, Accumulating, Draining, Complete, I
 inline RingReconProgressState ringReconProgressState(RingReconProgress p, std::uint64_t cap,
                                                       bool endedWithoutProof = false) noexcept
 {
+    // Timeout must not remove a contradictory cap and then promote the old count.
+    if (endedWithoutProof || p.orderFault) return RingReconProgressState::Unconfirmed;
     if (!p.valid())
-        return endedWithoutProof ? RingReconProgressState::Unconfirmed
-            : cap ? RingReconProgressState::Draining : RingReconProgressState::Waiting;
+        return cap ? RingReconProgressState::Draining : RingReconProgressState::Waiting;
     const bool matchingCap = cap == std::uint64_t(p.expected) * std::uint64_t(p.triggersPerBlock);
-    if (p.accumulated == p.expected && p.coverageVerified && (!cap || matchingCap))
+    const bool drained = !p.received || (p.inputEnded && p.received == p.expected &&
+        !p.prefixTriggers && !p.pendingRows &&
+        std::int64_t(p.rowsPerStream) * 2 == std::int64_t(p.expected) * p.triggersPerBlock);
+    if (p.accumulated == p.expected && drained && p.coverageVerified && (!cap || matchingCap))
         return RingReconProgressState::Complete;
-    if (p.sourceEnded)
-        return p.accumulated < p.expected ? RingReconProgressState::Incomplete
+    if (p.sourceEnded || p.inputEnded)
+        return p.sourceEnded && p.accumulated < p.expected && !p.prefixTriggers && !p.pendingRows ? RingReconProgressState::Incomplete
                                           : RingReconProgressState::Unconfirmed;
-    if (endedWithoutProof) return RingReconProgressState::Unconfirmed;
     return cap ? RingReconProgressState::Draining : RingReconProgressState::Accumulating;
 }
 

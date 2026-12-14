@@ -25,6 +25,7 @@ static int burstTest(QCoreApplication &app)
     ImagingController controller;
     RingReconCudaConfig c; ring_recon_cuda_set_defaults(&c);
     c.sampDepth=512; c.daqHz=10e6; c.fov=.02; c.gridSize=.001;
+    c.sectorStartDeg=0; c.sectorCcw=1; c.triggerWlOdd=1;
     c.alinesPerChannelPerBlock=6; c.alinesPerChannelPerFrame=9; c.alinesPerFrame=72;
     c.enabledChannelCount=4; c.soundSpeedRadiiCount=1; c.soundSpeedRadii[0]=.007;
     c.soundSpeedsCount=2; c.soundSpeeds[0]=1490; c.soundSpeeds[1]=1560;
@@ -46,12 +47,13 @@ static int burstTest(QCoreApplication &app)
         QVector<float> raw(24*512), angles(24); QVector<quint8> channels(24);
         const int roundSeq = round.roundGeneration == 3 ? seq - 10 : seq;
         for (int j=0; j<6; ++j) for (int ch=0; ch<4; ++ch) {
-            int p=j*4+ch; channels[p]=ch; angles[p]=float(ch*90+(roundSeq*3+j/2)*10);
+            int p=j*4+ch; channels[p]=ch; angles[p]=float(ch*90+(roundSeq*3+j/2+j%2)*10);
             for (int t=0; t<512; ++t)
                 raw[p*512+t]=float((seq+1)*sin(t*.27)*exp(-pow((t-80.)/30,2)));
         }
         std::uint64_t id=0;
-        bool accepted=controller.submitRingBlock(raw,angles,channels,round,seq,&id,complete);
+        bool accepted=controller.submitRingBlock(raw,angles,channels,round,seq,&id,complete,1,
+                                                  {roundSeq,roundSeq*6+5,roundSeq*6+5});
         if (index) *index=id;
         return accepted;
     };
@@ -171,6 +173,7 @@ static int faultsTest(QCoreApplication &app)
     ImagingController controller;
     RingReconCudaConfig c; ring_recon_cuda_set_defaults(&c);
     c.sampDepth=512; c.daqHz=10e6; c.fov=.02; c.gridSize=.001;
+    c.sectorStartDeg=0; c.sectorCcw=1; c.triggerWlOdd=1;
     c.alinesPerChannelPerBlock=6; c.alinesPerChannelPerFrame=9; c.alinesPerFrame=72;
     c.enabledChannelCount=4; c.soundSpeedRadiiCount=1; c.soundSpeedRadii[0]=.007;
     c.soundSpeedsCount=2; c.soundSpeeds[0]=1490; c.soundSpeeds[1]=1560;
@@ -187,9 +190,10 @@ static int faultsTest(QCoreApplication &app)
     };
     auto submit=[&](int seq, quint64 generation, bool complete, quint64 &id) {
         QVector<float> raw(24*512,float(seq+1)), angles(24); QVector<quint8> channels(24);
-        for (int p=0; p<24; ++p) { channels[p]=p%4; angles[p]=float((p%4)*90+(seq*3+p/8)*10); }
+        for (int p=0; p<24; ++p) { channels[p]=p%4; angles[p]=float((p%4)*90+(seq*3+p/8+(p/4)%2)*10); }
         std::uint64_t index=0;
-        bool ok=controller.submitRingBlock(raw,angles,channels,{20,generation},seq,&index,complete);
+        bool ok=controller.submitRingBlock(raw,angles,channels,{20,generation},seq,&index,complete,1,
+                                           {seq,seq*6+5,seq*6+5});
         id=index; return ok && id;
     };
     QObject::connect(&controller,&ImagingController::svcError,&app,[&](const QString &message) {
@@ -238,7 +242,7 @@ static int faultsTest(QCoreApplication &app)
                 const auto *channels=view.data+ringChannelsOffset(int(view.header->block_size),int(view.header->alines));
                 for (int i=0; i<24*512; ++i) valid=valid && raw[i]==1.0f;
                 for (int p=0; p<24; ++p)
-                    valid=valid && angles[p]==float((p%4)*90+(p/8)*10) && channels[p]==p%4;
+                    valid=valid && angles[p]==float((p%4)*90+(p/8+(p/4)%2)*10) && channels[p]==p%4;
                 valid=valid && submit(1,1,false,second) && second>first;
                 valid=valid && view.meta->state==ready && view.meta->publication_id==first &&
                     view.meta->acknowledged_id!=first && std::equal(before.begin(),before.end(),view.data);
@@ -344,6 +348,8 @@ struct RingLayoutRegression {
         file["daqHz"] = cfg.daqHz;
         if (!write(QJsonDocument(file).toJson()) ||
             !controller.configureRing(cfg, timevar, nullptr, request) ||
+            controller.m_fbpCalibration.value("applied").toString() != path ||
+            controller.m_fbpCalibration.value("fallback").toBool() ||
             controller.m_fbpSettings.angleOffset[0] != 7.5 || controller.m_fbpSettings.delayOffset[0][1] != .25 ||
             !warnings.isEmpty())
             return fail("Valid calibration offsets must become the effective snapshot");
@@ -351,6 +357,11 @@ struct RingLayoutRegression {
             const auto previous = warnings.size();
             return controller.configureRing(cfg, timevar, nullptr, request) && errors.isEmpty() &&
                    ring_fbp_settings::toJson(controller.m_fbpSettings) == baseJson &&
+                   controller.m_fbpCalibration.value("requested").toString() == path &&
+                   controller.m_fbpCalibration.value("applied").toString().isEmpty() &&
+                   controller.m_fbpCalibration.value("fallback").toBool() &&
+                   controller.m_fbpCalibration.value("reason").toString().contains(cause) &&
+                   controller.m_fbpCalibration.value("effective_sha256").toString().size() == 64 &&
                    warnings.size() == previous + 1 && warnings.back().contains(cause);
         };
         if (!QFile::remove(path) || controller.m_fbpSettings.angleOffset[0] != 7.5 ||
@@ -608,6 +619,7 @@ int main(int argc,char**argv){
     ImagingController controller;
     RingReconCudaConfig c;ring_recon_cuda_set_defaults(&c);
     c.sampDepth=512;c.daqHz=10e6;c.fov=.02;c.gridSize=.001;
+    c.sectorStartDeg=0; c.sectorCcw=1; c.triggerWlOdd=1;
     c.alinesPerChannelPerBlock=6;c.alinesPerChannelPerFrame=9;c.alinesPerFrame=72;
     c.enabledChannelCount=4;c.soundSpeedRadiiCount=1;c.soundSpeedRadii[0]=.007;
     c.soundSpeedsCount=2;c.soundSpeeds[0]=1490;c.soundSpeeds[1]=1560;
@@ -620,9 +632,10 @@ int main(int argc,char**argv){
     QObject::connect(&controller,&ImagingController::svcError,&app,fail);
     QObject::connect(&controller,&ImagingController::svcStatus,&app,[&](const QString&s,float){if(s==QStringLiteral("FBP 走时表和精确核准备完成"))prepared=true;});
     auto submit=[&]{QVector<float>raw(24*512),angles(24);QVector<quint8> channels(24);
-        for(int j=0;j<6;++j)for(int ch=0;ch<4;++ch){int p=j*4+ch;channels[p]=ch;angles[p]=float(c.sectorStartDeg+ch*90+(frames*3+j/2)*10);
+        for(int j=0;j<6;++j)for(int ch=0;ch<4;++ch){int p=j*4+ch;channels[p]=ch;angles[p]=float(c.sectorStartDeg+ch*90+(frames*3+j/2+j%2)*10);
             for(int t=0;t<512;++t)raw[p*512+t]=float(sin(t*.27)*exp(-pow((t-80.)/30,2)));}
-        if(!controller.submitRingBlock(raw,angles,channels,{1,0},frames,nullptr,frames==2))fail("submit rejected after ready");};
+        if(!controller.submitRingBlock(raw,angles,channels,{1,0},frames,nullptr,frames==2,1,
+                                       {frames,frames*6+5,frames*6+5}))fail("submit rejected after ready");};
     QObject::connect(&controller,&ImagingController::svcReady,&app,[&]{
         ++ready;if(phase!=1||!prepared||ready!=1){fail("premature or duplicate FBP readiness");return;}submit();});
     QObject::connect(&controller,&ImagingController::ringSnapshotReady,&app,

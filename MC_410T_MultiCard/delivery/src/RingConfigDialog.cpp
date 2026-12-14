@@ -1,5 +1,6 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "RingConfigDialog.h"
+#include "RingFbpSettlement.h"
 #include "RingSampleWindow.h"
 #include "RingSectorGeometry.h"
 #include "RingTimevarLowpassSettings.h"
@@ -912,6 +913,8 @@ bool RingConfigDialog::validateDraft(QString* error) const
     auto fail=[&](const QString& e){if(error)*error=e;return false;};
     int cnt=0; for(int c=0;c<8;++c)if(m_chkCh[c]->isChecked())++cnt;
     if(!cnt)return fail("请至少勾选一个通道");
+    if (!paimage::evenRingBlock(m_spnBlock->value()))
+        return fail(QStringLiteral("每通道每块 A-line 数须为正偶数"));
     const int total=m_spnTotalAlines->value(), block=m_spnBlock->value()/2;
     if(total%(cnt*2)||total/(cnt*2)<2||block<1||total/(cnt*2)%block)
         return fail("单圈 A-line 数与通道、波长或块数不匹配");
@@ -994,6 +997,8 @@ bool RingConfigDialog::applyConfig(QString *error)
         return rejectConfig(
             QString("换算后每通道每波长每圈A-line数 K=%1 过小（至少 2）。").arg(k));
     }
+    if (!paimage::evenRingBlock(m_spnBlock->value()))
+        return rejectConfig(QStringLiteral("每通道每块 A-line 数须为正偶数。"));
     const int blockWl = m_spnBlock->value() / 2;   // 每块单波长A-line数
     if (k % blockWl != 0) {
         return rejectConfig(

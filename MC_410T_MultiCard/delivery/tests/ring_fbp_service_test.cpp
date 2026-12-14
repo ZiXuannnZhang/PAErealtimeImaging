@@ -114,7 +114,7 @@ static void run(bool twoOnly=false){
         QJsonObject ring{{"sampDepth",depth},{"daqHz",10e6},{"alinesPerChannelPerBlock",perCh},{"alinesPerChannelPerFrame",9},
             {"alinesPerFrame",M*18},{"enabledChannels",enabled},{"sysDelayPerChannel",delays},{"fov",.02},{"gridSize",.001},
             {"radius",.004},{"radiusPerChannel",radii},{"multiRadius",1},{"spliceMode",int(splice)},{"spliceBlendDeg",1.5},
-            {"sectorCcw",1-ccw},{"sectorStartDeg",first},{"delayCut",int(cutEnabled)},{"shiftWL2",1},
+            {"sectorCcw",1-ccw},{"sectorStartDeg",first},{"triggerWlOdd",1},{"delayCut",int(cutEnabled)},{"shiftWL2",1},
             {"dbrSigRemove",int(mask)},{"maskLength",56},{"singalImpair",int(clip)},{"imValue",QJsonArray{.25,.125}},
             {"soundSpeedRadiiCount",layered?1:0},{"soundSpeedRadii",QJsonArray{.007}},{"soundSpeeds",QJsonArray{1490.,1560.}},
             {"timevarLowpass",QJsonObject{{"enabled",timevar},{"fcMaxMhz",4.},{"fcMinMhz",1.},
@@ -144,6 +144,7 @@ static void run(bool twoOnly=false){
         need(bool(svc.m_fbpDevice)!=staged,"Unexpected FBP preprocessing path");
         RingTimevarLowpass referenceFilter;std::string filterError;
         need(referenceFilter.configure(svc.m_ringTimevarConfig,10e6,depth,&filterError),"reference filter configure");
+        const bool capOnly = !ccw && !gap;
         std::vector<ring_fbp_stream::Line> full[8][2];
         for(int block=0;block<3;++block){
             h->block_seq=block+1;h->block_ready=1;auto* raw=reinterpret_cast<float*>(h+1);
@@ -165,13 +166,20 @@ static void run(bool twoOnly=false){
                 full[c][w].push_back(l);
             }
             std::vector<float> saved(raw,raw+depth*lines);
-            publish(block+1,block,0,block==2,ccw); svc.processRingPulse(1,block+1);
+            publish(block+1,block,0,block==2 && !capOnly,ccw);
+            svc.processRingPulse(1,block+1,{block,block*6+5,block*6+5});
+            if (!block) need(svc.m_fbpLedger.minRows(svc.m_ringChannels)==2 &&
+                             svc.m_fbpLedger.pendingRows==2*M,"first block overstated");
             need(!memcmp(saved.data(),h+1,saved.size()*4),"raw input changed");
             need(svc.m_running,"FBP service stopped");
         }
         need(svc.m_ringConfig.sectorCcw==ccw && svc.m_fbp[0]==prepared0 && svc.m_fbp[1]==prepared1
              && svc.m_fbpDevice.get()==preparedPreprocessing,"live direction did not reuse prepared FBP state");
-        need(svc.m_ringBlockIndex==0,"source final did not reset");
+        if (capOnly) {
+            need(svc.m_ringBlockIndex==3,"cap fabricated source close");
+            need(svc.m_fbpLedger.complete(svc.m_ringChannels,9,svc.m_ringProgressGeometryVerified),
+                 "cap failed to settle every FBP stream");
+        } else need(svc.m_ringBlockIndex==0,"source final did not reset");
         for(int w=0;w<2;++w){void*ref=nullptr;auto f=ring_fbp_settings::native(svc.m_fbpSettings,svc.m_ringConfig);
             need(!ring_fbp_create(&svc.m_ringConfig,&f,&ref),ring_fbp_error());
             for(int rank=0;rank<M;++rank){int c=physical[rank];std::vector<float> flat,ang;auto& seq=full[c][w];
@@ -250,7 +258,13 @@ static void run(bool twoOnly=false){
     for(int block=0;block<3;++block){for(int j=0;j<6;++j)for(int i=0;i<M;++i){int c=timingChannels[i],pos=j*M+i;channels[pos]=c;angles[pos]=float(i*360./M+(block*3+j/2)*360./M/9);
         for(int t=0;t<512;++t){double z=t-180-(c<2?2:0);raw[pos*512+t]=float(exp(-pow(z/7,2))*cos(z*.6));}}
         need(timed.processFbpBlock(raw,angles,channels,block==2),"timing prefix pipeline failed");
-        if(block<2)need(!timed.m_fbpTimingReady&&!timed.m_fbpPrefixRaw.empty(),"prefix released early");}
+        if(block<2)need(!timed.m_fbpTimingReady&&!timed.m_fbpPrefixRaw.empty() &&
+                        !timed.m_fbpBatch.hasOutput() && timed.m_fbpBatch.prefixTriggers==6*(block+1),
+                        "prefix released or credited early");
+        else for(int i=0;i<M;++i)for(int w=0;w<2;++w)
+            need(timed.m_fbpBatch.appended[timingChannels[i]][w]==9 &&
+                 !timed.m_fbpBatch.pending[timingChannels[i]][w],"prefix rows not drained");
+    }
     need(timed.m_fbpTimingReady&&fabs(timed.m_fbpCardShift[0]-2)<.01&&timed.m_fbpCardShift[1]==0,"relative card correction");
     for(auto& c:timed.m_fbpStreams)for(auto&s:c)need(s.pending.data.empty(),"timing final flush");
     for(auto& c:timed.m_fbpHistoryAngle)for(auto&a:c)need(!a,"timing GPU final flush");

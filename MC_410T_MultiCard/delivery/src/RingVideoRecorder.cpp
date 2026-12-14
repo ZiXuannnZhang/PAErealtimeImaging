@@ -455,12 +455,33 @@ struct RingVideoRecorder::State {
     Completion completion;
     bool simulateMissingMf;
 
+    // Owner thread only: remember a temporarily rejected round without
+    // retaining either image or charging it to the previous encoder slot.
+    std::optional<RoundInfo> overflow;
+    qint64 overflowFrames = 0;
+
+    void reportOverflow()
+    {
+        Result result;
+        result.round = overflow->round;
+        result.directory = overflow->directory;
+        result.config = overflow->config;
+        result.reason = QStringLiteral("video_round_queue_full");
+        result.inputFrames = result.droppedInputFrames = std::exchange(overflowFrames, 0);
+        for (auto& track : result.tracks) track.error = result.reason;
+        overflow.reset();
+        report(std::move(result));
+    }
+
     void submit(RoundInfo info, Images images, bool terminal)
     {
+        if (overflow && info.round < overflow->round) return;
+        if (overflow && overflow->round < info.round)
+            seal(overflow->round, QStringLiteral("next_round"));
         const auto when = info.start;
         std::optional<Images> replaced;
         {
-            const std::lock_guard<std::mutex> lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             if (stopping || disabled || retiring || info.round <= sealedThrough) return;
             auto* newest = next ? &*next : front ? &*front : nullptr;
             if (newest && info.round < newest->info.round) return;
@@ -470,13 +491,22 @@ struct RingVideoRecorder::State {
                     sealedThrough = std::max(sealedThrough, newest->info.round);
                 }
                 if (next) {
-                    ++next->dropped;
+                    if (!overflow) overflow = info;
+                    ++overflowFrames;
+                    if (terminal) sealedThrough = info.round;
+                    lock.unlock();
                     cv.notify_one();
+                    if (terminal) reportOverflow();
                     return;
                 }
                 auto& slot = front ? next : front;
                 slot.emplace();
                 slot->info = std::move(info);
+                if (overflow) {
+                    // This round recovered a slot after a missing prefix.
+                    slot->inputFrames = slot->dropped = std::exchange(overflowFrames, 0);
+                    overflow.reset();
+                }
                 newest = &*slot;
             }
             ++newest->inputFrames;
@@ -507,6 +537,7 @@ struct RingVideoRecorder::State {
             disabled = disabled || disable;
         }
         cv.notify_one();
+        if (overflow && (!round.valid() || overflow->round <= round)) reportOverflow();
     }
 
     void enable()
@@ -609,6 +640,30 @@ struct RingVideoRecorder::State {
         }
     }
 };
+
+#ifdef RING_VIDEO_RECORDER_TEST
+bool RingVideoRecorder::verifyCapacityReceipts()
+{
+    // Deterministic: no worker can drain a slot until the test releases it.
+    Result rejected;
+    int reports = 0;
+    State state([&](Result r) { ++reports; rejected = std::move(r); }, false);
+    const auto add = [&](std::uint64_t n, bool final) {
+        state.submit({{1,n}, {}, {}, {}, Clock::now()}, {}, final);
+    };
+    add(0, false); add(1, false); add(2, false); add(2, true); add(2, true);
+    if (reports != 1 || rejected.round != Round{1,2} || rejected.saved() ||
+        rejected.droppedInputFrames != 2 || state.next->dropped) return false;
+    add(3, false);
+    state.popFront();
+    add(3, true);
+    if (reports != 1 || state.next->info.round != Round{1,3} ||
+        state.next->inputFrames != 2 || state.next->dropped != 1) return false;
+    add(4, false);
+    state.seal({1,4}, QStringLiteral("timeout_boundary"));
+    return reports == 2 && rejected.round == Round{1,4} && rejected.droppedInputFrames == 1;
+}
+#endif
 
 RingVideoRecorder::RingVideoRecorder(Completion completion) : m_completion(std::move(completion)) {}
 

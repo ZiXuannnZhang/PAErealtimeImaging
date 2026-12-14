@@ -117,7 +117,10 @@ bool RingRoundUiState::noteReconProgress(RoundIdentity round, RingReconProgress 
     if (reconProgress_.valid() && (p.expected != reconProgress_.expected ||
         p.triggersPerBlock != reconProgress_.triggersPerBlock ||
         p.accumulated < reconProgress_.accumulated ||
-        (p.accumulated == reconProgress_.accumulated && !p.sourceEnded))) return false;
+        p.received < reconProgress_.received ||
+        (reconProgress_.orderFault && !p.orderFault) ||
+        (p.accumulated == reconProgress_.accumulated && !p.sourceEnded &&
+         p.received == reconProgress_.received))) return false;
     reconProgress_ = p;
     reconTimeoutUnconfirmed_ = false;
     return true;

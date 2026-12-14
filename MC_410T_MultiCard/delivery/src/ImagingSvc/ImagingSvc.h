@@ -5,6 +5,7 @@
 #include <QVector>
 #include <QTimer>
 #include <QJsonObject>
+#include <QByteArray>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "ring_recon_cuda.h"
 #include "RingFbpSettings.h"
 #include "RingFbpStream.h"
+#include "RingFbpSettlement.h"
 #include "RingFractionalDelay.h"
 #include "RingTimevarGpu.h"
 #include "ring_fbp_preprocess_cuda.h"
@@ -58,8 +60,11 @@ private:
     void processConfigure(const QJsonObject &params);
     void processRingConfigure(const QJsonObject &ring);
     void processPulse();
-    void processRingPulse(uint64_t epoch, uint64_t publicationId);
-    void resetRingRecon();        // 圈末/超时共用：清空 CUDA 累积与跨圈边界状态
+    void processRingPulse(uint64_t epoch, uint64_t publicationId, paimage::RingBlockEvidence evidence = {});
+    bool trySendProgress(const QByteArray& bytes) noexcept;
+    QByteArray m_pendingFbpProgress;
+    int m_progressAttempts = 0;
+    bool resetRingRecon();        // 圈末/超时共用：清空 CUDA 累积与跨圈边界状态
     bool processFbpBlock(const QVector<float>&, const QVector<float>&, const QVector<quint8>&, bool final);
     void processFbpDevice(const QVector<float>&, const QVector<float>&, const QVector<quint8>&,
                           const int* selected, int channelCount, double width, double step,
@@ -89,6 +94,9 @@ private:
 
     // 环形扫描并行分支
     RingReconCudaConfig m_ringConfig;
+    QJsonObject m_fbpCalibration;
+    paimage::FbpBatch m_fbpBatch;
+    paimage::FbpLedger m_fbpLedger;
     RingFbpSettings m_fbpSettings;
     void* m_fbp[2]={nullptr,nullptr};
     ring_fbp_stream::Stream m_fbpStreams[8][2];

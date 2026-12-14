@@ -58,6 +58,7 @@ public:
     bool shutdown(int timeoutMs);
 
 #ifdef RING_VIDEO_RECORDER_TEST
+    static bool verifyCapacityReceipts();
     void simulateMissingMediaFoundation() { m_simulateMissingMf = true; }
     bool workerStarted() const { return bool(m_state); }
 #endif

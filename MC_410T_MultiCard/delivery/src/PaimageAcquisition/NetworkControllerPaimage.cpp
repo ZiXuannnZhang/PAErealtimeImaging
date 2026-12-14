@@ -590,9 +590,14 @@ void NetworkController::recordPaimageSaveResult(const std::shared_ptr<SaveReceip
             result = totals;
         }
     }
+    // A rejection may be an intentional late-tail exclusion. Surface the
+    // counters for review without claiming that each rejection is data loss.
+    const bool review = result.rejected || result.discarded || result.failed ||
+        result.admitted != result.confirmed + result.discarded + result.failed;
     recordDiagnosticEvent("paimage.save", result.configurationSegment
             ? "save_request_segment_settled" : "save_request_settled",
-        result.ioFault ? DiagnosticRecorder::Severity::Error : DiagnosticRecorder::Severity::Info,
+        result.ioFault ? DiagnosticRecorder::Severity::Error :
+            (review ? DiagnosticRecorder::Severity::Warning : DiagnosticRecorder::Severity::Info),
         {{"requestId", QString::number(receipt->requestId)}, {"card", result.cardId},
          {"admitted", QString::number(result.admitted)}, {"rejected", QString::number(result.rejected)},
          {"confirmed", QString::number(result.confirmed)}, {"discarded", QString::number(result.discarded)},

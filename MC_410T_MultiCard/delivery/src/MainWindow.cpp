@@ -409,10 +409,20 @@ MainWindow::MainWindow(QWidget *parent)
         });
     connect(m_imagingController, &ImagingController::ringReconstructionProgress, this,
             [this](quint64 session, quint64 generation, int accumulated, int expected,
-                   int triggersPerBlock, bool verified, bool sourceEnded) {
+                   int triggersPerBlock, bool verified, bool sourceEnded, const QJsonObject& detail) {
         if (m_closing || !m_imagingEnabled) return;
+        const int received = detail.value("fbp_received").toInt();
+        const bool orderFault = detail.value("order_fault").toBool();
+        const bool fallback = detail.value("calibration").toObject().value("fallback").toBool();
+        const bool inputEnd = detail.value("input_end").toBool();
+        // Archive a delayed result with its own identity, never in the new round's UI.
+        if (received && (received == 1 || sourceEnded || inputEnd ||
+                         detail.value("new_order_fault").toBool() || received == expected))
+            recordDiagnosticAction(QStringLiteral("ring_fbp_progress"), detail);
         if (m_roundUi.noteReconProgress({session, generation},
-                {accumulated, expected, triggersPerBlock, verified, sourceEnded}))
+                {accumulated, expected, triggersPerBlock, verified, sourceEnded, received,
+                 detail.value("rows_per_stream").toInt(), detail.value("pending_rows").toInt(),
+                 detail.value("prefix_triggers").toInt(), orderFault, fallback, inputEnd}))
             updateRingImagingStatus();
     });
     connect(m_imagingController, &ImagingController::ringSnapshotReady,
@@ -637,7 +647,7 @@ MainWindow::MainWindow(QWidget *parent)
                 submitted = m_imagingController && m_imagingServiceReady.load(std::memory_order_acquire)
                     && m_imagingController->submitRingBlock(
                         rawQ, angQ, chQ, round, blockSeq, &submitIndex, sourceRoundComplete,
-                        m_ringAssembler->activeSectorCcw());
+                        m_ringAssembler->activeSectorCcw(), m_ringAssembler->blockEvidence());
                 // A nonzero submit_index identifies a block admitted to the
                 // bounded local queue, even before its IPC notification.
                 if (submitIndex != 0)
@@ -5684,6 +5694,15 @@ void MainWindow::updateRingImagingStatus()
         .arg(progress.accumulated).arg(progress.expected).arg(progress.expected - progress.accumulated); break;
     case State::Unconfirmed: status = QStringLiteral("未能确认重建完整性，不能判定缺块"); break;
     }
+    if (progress.orderFault)
+        status = QStringLiteral("触发顺序异常，波长归属未确认，暂停本轮 FBP");
+    else if (progress.prefixTriggers && ui.reconProgressState != State::Unconfirmed)
+        status = QStringLiteral("FBP 校时中，已缓存 %1 次触发，尚未累积").arg(progress.prefixTriggers);
+    else if (progress.received && ui.reconProgressState != State::Unconfirmed)
+        status += QStringLiteral(" · 输入 %1 块，最少 %2 行/流，待处理 %3 行")
+            .arg(progress.received).arg(progress.rowsPerStream).arg(progress.pendingRows);
+    if (progress.calibrationFallback)
+        status += QStringLiteral(" · 文件标定未应用，使用基础参数");
     m_lblImagingStatus->setText(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }
@@ -5934,13 +5953,15 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
                     if (auto* recorder = DiagnosticRecorder::instance()) {
                         recorder->recordEvent(QStringLiteral("ui.action"),
                             saved ? QStringLiteral("ring_video_saved") : QStringLiteral("ring_video_failed"),
-                            saved ? DiagnosticRecorder::Severity::Info : DiagnosticRecorder::Severity::Warning,
+                            saved && !result.droppedInputFrames ? DiagnosticRecorder::Severity::Info :
+                                DiagnosticRecorder::Severity::Warning,
                             {{"source", "ui"},
                              {"measurementSession", QString::number(result.round.measurementSession)},
                              {"roundGeneration", QString::number(result.round.roundGeneration)},
                              {"directory", result.directory}, {"resolution", result.config.resolution},
                              {"fps", result.config.fps}, {"wallDurationMs", result.wallDurationMs},
                              {"inputFrames", result.inputFrames}, {"overwrittenInputFrames", result.overwrittenInputFrames},
+                             {"videoQueueLoss", result.droppedInputFrames > 0},
                              {"droppedInputFrames", result.droppedInputFrames}, {"catchUpLimits", result.catchUpLimits},
                              {"wallClockResets", result.wallClockResets}, {"reason", result.reason},
                              {"result", saved ? QStringLiteral("saved") : QStringLiteral("failed")},

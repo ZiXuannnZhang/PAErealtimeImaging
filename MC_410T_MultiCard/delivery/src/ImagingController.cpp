@@ -8,6 +8,7 @@
 #endif
 #include <zmq.hpp>
 #include <QJsonDocument>
+#include <QCryptographicHash>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QCoreApplication>
@@ -378,6 +379,11 @@ bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
     }
     m_pendingRingLayout = layout;
     m_fbpSettings=preparedFbp;
+    const auto effective = QJsonDocument(ring_fbp_settings::toJson(preparedFbp)).toJson(QJsonDocument::Compact);
+    m_fbpCalibration = QJsonObject{
+        {"requested", fbp.calibrationFile}, {"applied", preparedFbp.calibrationFile},
+        {"fallback", calibrationFallback}, {"reason", calibrationFallback ? fbpError : QString{}},
+        {"effective_sha256", QString::fromLatin1(QCryptographicHash::hash(effective, QCryptographicHash::Sha256).toHex())}};
     m_ringConfig = ringCfg;
     m_ringTimevarConfig = timevarCfg;
     if (sysDelayCh) {
@@ -439,7 +445,8 @@ bool ImagingController::submitRingBlock(const QVector<float> &rawBlock,
                                   const QVector<quint8> &channels,
                                   const paimage::RoundIdentity &round,
                                   int blockSeq, std::uint64_t *outSubmitIndex,
-                                  bool sourceRoundComplete, int sectorCcw)
+                                  bool sourceRoundComplete, int sectorCcw,
+                                  paimage::RingBlockEvidence evidence)
 {
     if (outSubmitIndex) *outSubmitIndex = 0;
     if (!round.valid() || blockSeq < 0 || (sectorCcw < -1 || sectorCcw > 1)) {
@@ -448,7 +455,7 @@ bool ImagingController::submitRingBlock(const QVector<float> &rawBlock,
         return false;
     }
     RingBlock block{rawBlock, anglesDeg, channels, round, 0, ring_shm_obs::wallNowUs(),
-                    blockSeq, sectorCcw, sourceRoundComplete};
+                    blockSeq, sectorCcw, sourceRoundComplete, 0, evidence};
     bool accepted = false;
     {
         std::lock_guard<std::mutex> lock(m_ringQueueMutex);
@@ -743,7 +750,10 @@ void ImagingController::pumpRingInput()
     m_ringNextNotify = now + std::chrono::milliseconds(100);
     QJsonObject ready{{"cmd", "ring_block_ready"}, {"input_epoch", QString::number(m_ringActiveEpoch)},
                       {"publication_id", QString::number(m_ringInFlight.index)}, {"seq", m_ringInFlight.seq},
-                      {"submit_index", static_cast<qint64>(m_ringInFlight.index)}};
+                      {"submit_index", static_cast<qint64>(m_ringInFlight.index)},
+                      {"logical_block", m_ringInFlight.evidence.logicalBlock},
+                      {"trigger_observed", m_ringInFlight.evidence.observed},
+                      {"trigger_expected", m_ringInFlight.evidence.expected}};
 #ifdef RING_INPUT_TEST_SEAM
     int remaining = m_testFailRingNotifications.load();
     while (remaining > 0 && !m_testFailRingNotifications.compare_exchange_weak(remaining, remaining - 1)) {}
@@ -1209,10 +1219,17 @@ void ImagingController::processMessage(const QJsonObject &msg)
             ring_round_identity::parseDecimalUint64(msg.value("input_epoch"), epoch) &&
             epoch != 0 && epoch == m_ringActiveEpoch &&
             msg.value("coverage_verified").isBool() && msg.value("source_ended").isBool()) {
+            // A legacy service can report successful input counts but cannot
+            // attest to per-stream drainage. Do not upgrade such FBP receipts.
+            const bool settled = !m_fbpSettings.enabled ||
+                (msg.value("fbp_received").toInt() > 0 && msg.value("rows_per_stream").toInt() > 0 &&
+                 msg.value("pending_rows").toInt(-1) == 0 && msg.value("prefix_triggers").toInt(-1) == 0 &&
+                 msg.value("input_end").toBool() && msg.value("snapshot_ready").toBool() &&
+                 msg.value("order_verified").toBool() && !msg.value("order_fault").toBool(true));
             emit ringReconstructionProgress(round.identity.measurementSession, round.identity.roundGeneration,
                 msg.value("accumulated").toInt(-1), msg.value("expected").toInt(-1),
-                msg.value("triggers_per_block").toInt(-1), msg.value("coverage_verified").toBool(),
-                msg.value("source_ended").toBool());
+                msg.value("triggers_per_block").toInt(-1), settled && msg.value("coverage_verified").toBool(),
+                msg.value("source_ended").toBool(), msg);
         }
     } else if (cmd == "ring_shm_observation") {
         const auto kind = msg.value(QStringLiteral("kind")).toString();
@@ -1367,6 +1384,7 @@ void ImagingController::sendConfigureAndStart()
         ring["timeoutResetSec"] = m_ringConfig.timeoutResetSec;
         ring["timevarLowpass"] = ring_timevar::toJson(m_ringTimevarConfig);
         ring["exactFbp"] = ring_fbp_settings::toJson(m_fbpSettings);
+        ring["fbpCalibration"] = m_fbpCalibration;
         ring["fbpPrepareToken"]=QString::number(m_fbpPrepareToken);
 
                 QJsonObject params;

@@ -390,6 +390,7 @@ int main(int argc, char** argv)
     try {
         const QTemporaryDir work;
         require(work.isValid(), "cannot create temp directory");
+        require(RingVideoRecorder::verifyCapacityReceipts(), "misattributed video queue overflow");
         verifyConfigAndIsolation(work);
         verifyFailures(work);
         Decoder decoder;

@@ -22,6 +22,7 @@
 #include "ImagingParams.h"
 #include "RingTimevarLowpassConfig.h"
 #include "RingFbpSettings.h"
+#include "RingFbpSettlement.h"
 #include "RingShmObservability.h"
 #include "RingSnapshotCopy.h"
 #include "RingTerminalSnapshot.h"
@@ -80,7 +81,8 @@ public:
                          const paimage::RoundIdentity &round,
                          int blockSeq,
                          std::uint64_t *outSubmitIndex = nullptr,
-                         bool sourceRoundComplete = false, int sectorCcw = -1);
+                         bool sourceRoundComplete = false, int sectorCcw = -1,
+                         paimage::RingBlockEvidence evidence = {});
     // 超时判定新一圈：通知子进程清空重建累积（RingBlockAssembler 超时回调调用）
     bool sendRingReset();
 #ifdef RING_INPUT_TEST_SEAM
@@ -119,7 +121,7 @@ signals:
     void ringTerminalUnavailable(quint64 measurement, quint64 round, quint64 submitIndex, QString reason);
     void ringReconstructionProgress(quint64 session, quint64 round, int accumulated,
                                     int expected, int triggersPerBlock, bool coverageVerified,
-                                    bool sourceEnded);
+                                    bool sourceEnded, QJsonObject detail);
     void ringSnapshotReady(int seq,
                            quint64 submitIndex,
                            bool hasSubmitIndex,
@@ -197,6 +199,7 @@ private:
     std::atomic<bool> m_ringAdmission{false};
     RingTimevarLowpassConfig   m_ringTimevarConfig;
     RingFbpSettings m_fbpSettings;
+    QJsonObject m_fbpCalibration;
     std::atomic<bool> m_fbpPreparing{false};
     quint64 m_fbpPrepareToken=0;
     quint64 m_svcLifecycleToken = 0;
@@ -223,6 +226,7 @@ private:
         int seq = 0, direction = -1;
         bool complete = false;
         uint32_t roundBlockIndex = 0;
+        paimage::RingBlockEvidence evidence{};
     };
     struct RingRejection {
         paimage::RoundIdentity round;

@@ -34,7 +34,8 @@ struct Stream {
         Line out=b;if(a.data.size()!=b.data.size()||c.data.size()!=b.data.size()||b.data.size()<128)throw std::runtime_error("FBP median length mismatch");
         if(median)for(size_t i=0;i<out.data.size();++i){float x=a.data[i],y=b.data[i],z=c.data[i];out.data[i]=std::max(std::min(x,y),std::min(std::max(x,y),z));}
         double mean=0;for(size_t i=99;i<out.data.size();++i)mean+=out.data[i];mean/=out.data.size()-99;
-        for(auto&v:out.data)v-=float(mean);return out;
+        for(auto&v:out.data)v-=float(mean);
+        return out;
     }
     void push(Line line,double step,bool median,std::vector<Line>& out){
         if(pending.data.empty()){left=line;pending=std::move(line);return;}
