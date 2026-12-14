@@ -71,7 +71,7 @@ and the execution workstation's divergent local `main` (`d3054d51e19570a6ef38774
 | Branch | Role |
 |---|---|
 | main | Canonical source/docs; hardware-tested baseline covering ring exact FBP, R1–R8 reliability & diagnostic quotas, save/ring review fixes, operator log tiering, sidecar pause, frontend zero-phase filter / head-spike sanitization (`c6f8bc1`), versioned main window title, and dual-wavelength synchronized zoom (`0889454`) |
-| codex/ring-preview-status-20261214 | Originally based on `cb6af6a`; actual reconstruction feedback (`7bcab71`) followed by exact FBP per-stream settlement, ordering and save diagnostics (`130d711`). Not integrated or hardware accepted. See [PROJECT_STATUS.md](PROJECT_STATUS.md). |
+| codex/ring-preview-status-20261214 | Originally based on `cb6af6a`; actual reconstruction feedback (`7bcab71`) followed by exact FBP per-stream settlement, ordering and save diagnostics (`130d711`), then same-card control anchoring and round status fixes (`bdebb04`). Not integrated or hardware accepted. See [PROJECT_STATUS.md](PROJECT_STATUS.md). |
 | codex/window-title-and-dual-sync-zoom-20261203 | Accepted UI/display integration branch (`0889454`); retained at the 2026-12-03 main closeout revision |
 | codex/operator-log-raw-sidecar-20261119 | Historical 2026-12-03 reliability/filter baseline (`60ee19f`); ancestor contained by main |
 | codex/save-ring-review-068e424-20261119 | Intermediate review-fix tip `44cc5e6`; ancestor contained by main |
