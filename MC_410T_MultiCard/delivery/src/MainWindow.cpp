@@ -2158,7 +2158,11 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     m_netController->setFrontendImagingGateClosedSink(
         [this, source = QPointer<NetworkController>(m_netController)](paimage::RoundIdentity round,
                                                                    std::uint64_t threshold) {
-            if (!threshold || !m_roundUi.closePreviewGate(round)) return;
+            {
+                std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+                if (!threshold || round.measurementSession != m_ringAdmissionSession ||
+                    !m_roundUi.closePreviewGate(round)) return;
+            }
             QMetaObject::invokeMethod(this, [this, source] {
                 if (source && source.data() == m_netController && !m_closing)
                     updateRingImagingStatus();
@@ -2169,13 +2173,6 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             // RoundStarted 不依赖 startupFilter 数量，首物理触发返回前关闸。
             if (m_motorScanMonitor) m_motorScanMonitor->onPhysicalRoundEvent(event);
             if (event.kind == paimage::PhysicalRoundEvent::Kind::RoundStarted) {
-                const bool wasFrozen = m_roundUi.snapshot().previewGateClosed;
-                m_roundUi.beginPreviewRound({event.measurementSession, event.roundGeneration});
-                if (wasFrozen) {
-                    QMetaObject::invokeMethod(this, [this] {
-                        if (!m_closing) updateRingImagingStatus();
-                    }, Qt::QueuedConnection);
-                }
                 bindRingRoundDirection({event.measurementSession, event.roundGeneration});
                 return;
             }
@@ -3027,6 +3024,7 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
     const bool serviceActive = (m_imagingController && m_imagingController->hasActiveService()) ||
         (m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked());
     setImagingParamControlsEnabled(!serviceActive);
+    if (!frozen && !m_closing) updateRingImagingStatus();
 }
 
 void MainWindow::setImagingParamControlsEnabled(bool enable)
@@ -4999,7 +4997,9 @@ void MainWindow::onImagingConfigClicked()
 void MainWindow::onImagingStarted()
 {
     m_imagingPulseCount = 0;
-    m_roundUi.reset();   // 新成像会话：每轮帧/块计数与快照准入空间清零
+    // The persistent svcReady slot may already have admitted a physical Ring
+    // round. Reset counters without losing that round's one-shot gate edge.
+    m_roundUi.reset(m_imagingController && m_imagingController->isRingMode());
     // 保存当前频率颜色图色条范围（切到像素图前）并持久化
     if (m_colorMap) {
         m_freqColorRange = m_colorMap->dataRange();
@@ -5582,6 +5582,7 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
     const auto direction = m_ringRoundDirection.bind(round);
     bool admitted = false;
     bool skipped = false;
+    bool redrawGate = false;
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         if (round.measurementSession == m_ringAdmissionSession && !m_ringReadyFromRound.valid()) {
@@ -5593,13 +5594,19 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
                 skipped = true;
             }
         }
+        if (round.measurementSession == m_ringAdmissionSession &&
+            m_ringReadyFromRound.valid() && m_ringReadyFromRound <= round &&
+            m_measurementRingImagingAvailable.load() && m_imagingServiceReady.load()) {
+            redrawGate = m_roundUi.snapshot().previewGateClosed;
+            m_roundUi.beginPreviewRound(round);
+        }
     }
-    QMetaObject::invokeMethod(this, [this, round, direction, admitted, skipped] {
+    QMetaObject::invokeMethod(this, [this, round, direction, admitted, skipped, redrawGate] {
         if (skipped && m_imagingEnabled)
             logMessage(QStringLiteral("环形成像尚未就绪，跳过当前物理轮"));
         if (admitted)
             logMessage(QStringLiteral("环形成像从物理轮 %1 开始接收").arg(round.roundGeneration));
-        if (admitted || skipped) updateRingImagingStatus();
+        if (admitted || skipped || redrawGate) updateRingImagingStatus();
         if (m_pendingRingDirectionRevision == 0
             || m_pendingRingDirectionRevision != direction.revision) return;
         m_ringDirectionTarget = round;
@@ -5619,6 +5626,18 @@ void MainWindow::updateRingImagingStatus()
         m_lblImagingStatus->setText(QStringLiteral("环形成像服务准备中…"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
+    }
+    if (m_isListening) {
+        bool noMeasurement = false;
+        {
+            std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+            noMeasurement = m_ringAdmissionSession == 0;
+        }
+        if (noMeasurement) {
+            m_lblImagingStatus->setText(QStringLiteral("成像已就绪，等待测量开始"));
+            m_lblImagingStatus->setStyleSheet(amberStyle);
+            return;
+        }
     }
     if (m_pendingRingDirectionRevision != 0) {
         m_lblImagingStatus->setText(m_ringDirectionTarget.valid()
@@ -5867,10 +5886,11 @@ void MainWindow::prepareRingMeasurement(quint64 session)
         m_ringReadyFromRound = {};
         m_ringSkippedForReadiness = false;
         m_ringPresentation.reset();
+        m_roundUi.reset();
         if (m_ringAssembler) m_ringAssembler->beginMeasurementSession(session);
     }
-    m_roundUi.reset();
     m_ringInvalidIdentityReported.store(false, std::memory_order_release);
+    if (!m_closing) updateRingImagingStatus();
 }
 
 void MainWindow::syncTimeoutPngSettings()

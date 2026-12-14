@@ -1270,6 +1270,35 @@ public:
             start();
             check(controller.ringTimevarConfig().enabled && controller.ringConfig().sampDepth == 5000,
                   "enabled configuration not accepted through MainWindow");
+            // Leave the real service running and exercise the measurement
+            // lifecycle independently of further hardware/snapshot callbacks.
+            window.m_isListening = true;
+            const auto previousAvailability = window.m_measurementRingImagingAvailable.exchange(true);
+            window.prepareRingMeasurement(9001);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")),
+                  "new measurement must immediately show waiting for the round");
+            window.bindRingRoundDirection({9001, 0});
+            window.onImagingStarted(); // models a later one-shot svcReady slot
+            check(window.m_roundUi.closePreviewGate({9001, 0}),
+                  "late start UI reset erased the already admitted gate identity");
+            window.updateRingImagingStatus();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮已达成像上限")),
+                  "cap status did not reach the label");
+            QMetaObject::invokeMethod(&window, [&] { window.updateRingImagingStatus(); },
+                                      Qt::QueuedConnection);
+            window.freezeMeasurementConfig(false);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待测量开始")),
+                  "stopped measurement retained cap status without subsequent callbacks");
+            QCoreApplication::processEvents();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待测量开始")),
+                  "queued old redraw revived the prior cap");
+            window.prepareRingMeasurement(9002);
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")) &&
+                  !window.m_roundUi.closePreviewGate({9001, 0}),
+                  "new measurement retained prior frozen gate");
+            window.freezeMeasurementConfig(false);
+            window.m_measurementRingImagingAvailable.store(previousAvailability);
+            window.m_isListening = false;
             stop();
             std::cout << "PASS valid enabled startup -> stop\n";
 
@@ -1490,7 +1519,7 @@ public:
                 waitFor([&]{return window.m_lblImagingStatus->text().contains("等待首帧");},
                         "first trigger did not advance direction status");
                 feedBlock(second);
-                waitFor([&]{return window.m_lblImagingStatus->text().contains("输出");},
+                waitFor([&]{return window.m_lblImagingStatus->text().contains("预览刷新");},
                         "new-direction snapshot did not restore normal status");
                 check(controller.isRunning() && window.m_imagingServiceReady.load()
                     && controller.m_svcProcess->processId() == pid && controller.m_ringMapping.data() == shm

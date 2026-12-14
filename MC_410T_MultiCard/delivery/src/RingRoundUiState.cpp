@@ -4,11 +4,13 @@
 
 namespace paimage {
 
-void RingRoundUiState::reset()
+void RingRoundUiState::reset(bool preservePreviewRound)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    previewRound_ = {};
-    previewGateClosed_ = false;
+    if (!preservePreviewRound) {
+        previewRound_ = {};
+        previewGateClosed_ = false;
+    }
     frameCount_ = 0;
     blockCount_ = 0;
     snapshotsThisRound_ = 0;

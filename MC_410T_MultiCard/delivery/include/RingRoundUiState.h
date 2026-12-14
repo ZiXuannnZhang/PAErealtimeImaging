@@ -48,7 +48,7 @@ public:
     };
 
     // Full reset on imaging start / assembler (re)configure.
-    void reset();
+    void reset(bool preservePreviewRound = false);
     void beginPreviewRound(RoundIdentity round);
     bool closePreviewGate(RoundIdentity round);
     void clearPreviewRound();

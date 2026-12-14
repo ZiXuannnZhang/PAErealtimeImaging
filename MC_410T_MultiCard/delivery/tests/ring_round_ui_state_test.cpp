@@ -226,13 +226,17 @@ int main()
             ui.onFrame();
             check(!ui.noteSnapshot(false), "ordinary preview isn't a true terminal");
         }
-        check(ui.closePreviewGate(first), "first matching gate transition");
+        ui.reset(true); // one-shot imaging-start UI reset after real round admission
+        for (int i = 0; i < 200; ++i) ui.onBlock();
+        for (int i = 0; i < 139; ++i) ui.onFrame();
+        check(ui.closePreviewGate(first), "first matching gate after same-session startup reset");
         ui.onFrame(); // delayed snapshot for the frozen round still presents
         ui.noteSnapshot(false);
         const auto frozen = ui.snapshot();
         check(frozen.previewGateClosed && frozen.frameCount == 140 &&
               frozen.blockCount == 200 && frozen.frameEndEvents == 0,
               "frozen preview count remains distinct from block and terminal counts");
+        ui.reset(true);
         ui.beginPreviewRound(first);
         check(ui.snapshot().previewGateClosed, "repeated round does not reopen the gate");
         check(!ui.closePreviewGate(first), "duplicate gate notification ignored");
