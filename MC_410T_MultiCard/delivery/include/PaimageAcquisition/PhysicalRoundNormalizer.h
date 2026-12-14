@@ -43,7 +43,7 @@ struct PhysicalRoundClassification {
     bool isFinalLogicalTrigger = false;
     // Data-plane evidence only. At a control this includes the current
     // trigger; on a logical trigger it is zero. Cached cards keep both.
-    bool expectsStartupControl = false;
+    std::uint64_t startupControls = 0;
     std::uint64_t controlsRemaining = 0;
 };
 

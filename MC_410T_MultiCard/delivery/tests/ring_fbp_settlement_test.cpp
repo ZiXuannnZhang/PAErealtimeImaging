@@ -3,7 +3,9 @@
 #include "RingBlockAssembler.h"
 #include "RingFbpStream.h"
 #include "RingRoundUiState.h"
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <iostream>
 #include <stdexcept>
 
@@ -178,6 +180,94 @@ static void independentDomains()
     }
 }
 
+// Enumerate the *whole* control prefix, not only its first observation.
+// This tests metadata/order properties. The wire fixture above covers packets.
+enum class PrefixCase { Normal, FirstMissing, FirstSwap, Absent, OtherDomain, LateConflict };
+
+static void prefixProperty(int cards, const std::vector<int>& permutation, PrefixCase scenario,
+                           int targetCard = -1, int targetSlot = -1)
+{
+    constexpr int scan = 6;
+    const int controls = int(permutation.size());
+    const bool permuted = !std::is_sorted(permutation.begin(),permutation.end());
+    PhysicalRoundNormalizer norm(scan);
+    norm.setStartupFilterTriggerCount(controls);
+    norm.beginSession(11);
+    FrameConverter converter(16,1,0);
+    int enabled[8] = {1,1,cards==2,cards==2};
+    RingBlockAssembler a;
+    a.configure(enabled,2,1,0.,180./cards,60./cards,3,1,0.,1);
+    int blocks[2]{}, markers[2]{};
+    a.setBlockCallback([&](auto&&,auto&&,auto&&,int,auto const& r,bool final) {
+        const auto e=a.blockEvidence();
+        const int round=int(r.roundGeneration);
+        need(round>=0 && round<2 && e.logicalBlock==blocks[round]++,"prefix position");
+        const bool conflict = !round && (permuted || scenario==PrefixCase::FirstSwap ||
+            (controls && scenario==PrefixCase::FirstMissing) ||
+            (scenario==PrefixCase::LateConflict && e.logicalBlock>0));
+        const bool missing = !round && (scenario==PrefixCase::Absent ||
+                                          scenario==PrefixCase::OtherDomain);
+        need(e.mismatch()==conflict && e.ordered()==(!conflict && !missing),
+             "contradictory or incomplete control prefix certified");
+        if(final) ++markers[round];
+    });
+    for(int round=0;round<2;++round) {
+        const int base=round ? 300 : 65533; // cross wrap in controls or scan
+        PhysicalRoundClassification replay;
+        for(int i=0;i<controls+scan;++i) {
+            int t=i;
+            if(!round && i<controls) t=permutation[i];
+            if(!round && i>=controls && scenario==PrefixCase::FirstMissing) ++t;
+            if(!round && scenario==PrefixCase::FirstSwap && i>=controls && i<controls+2)
+                t=2*controls+1-i;
+            if(!round && scenario==PrefixCase::LateConflict && i==controls+2) {
+                // After one accepted block, a contradictory re-tag of the
+                // same control slot must invalidate every subsequent block.
+                auto bad=std::make_shared<CardFrame>();
+                bad->measurementSession=11; bad->card=targetCard;
+                bad->trigger=++replay.triggerSeq;
+                converter.tagNormalization(bad,replay);
+            }
+            for(int card=cards-1;card>=0;--card) {
+                auto f=std::make_shared<CardFrame>();
+                f->measurementSession=11; f->card=card; f->trigger=std::uint16_t(base+t);
+                f->bytes.resize(4);
+                auto n=norm.classify(11,f->trigger);
+                if(!round && i==targetSlot && card==targetCard) {
+                    if(scenario==PrefixCase::Absent) continue;
+                    if(scenario==PrefixCase::OtherDomain) n.triggerSeq+=71;
+                    replay=n;
+                }
+                converter.tagNormalization(f,n);
+                converter.tagNormalization(f,n); // card/sync repetition is idempotent
+                if(i<controls) continue;
+                need(a.pushCardGroup(converter.convert(f),1),"prefix fan-in");
+            }
+        }
+    }
+    for(int r=0;r<2;++r) need(blocks[r]==3 && markers[r]==1,"prefix changed acquisition boundary");
+}
+
+static void allPrefixes()
+{
+    int cases=0;
+    for(int controls : {0,1,2,3,5}) {
+        std::vector<int> p;
+        for(int i=0;i<controls;++i) p.push_back(i);
+        do {
+            for(int cards : {1,2})
+                for(auto s : {PrefixCase::Normal,PrefixCase::FirstMissing,PrefixCase::FirstSwap}) {
+                    prefixProperty(cards,p,s); ++cases;
+                }
+        } while(std::next_permutation(p.begin(),p.end()));
+        for(int cards : {1,2}) for(int c=0;c<cards;++c) for(int i=0;i<controls;++i)
+            for(auto s : {PrefixCase::Absent,PrefixCase::OtherDomain,PrefixCase::LateConflict}) {
+                prefixProperty(cards,p,s,c,i); ++cases;
+            }
+    }
+    std::cout<<"PASS "<<cases<<" two-round prefix cases\n";
+}
+
 static void directionWarnings()
 {
     RingRoundUiState ui;
@@ -207,6 +297,7 @@ int main()
     for (int cards : {1,2}) for (int controls : {0,1,3}) for (bool drop : {false,true})
         wireAnchor(cards,controls,drop);
     independentDomains();
+    allPrefixes();
     directionWarnings();
     for (auto s : {Scenario::Normal, Scenario::CapOnly, Scenario::DropAfter,
                    Scenario::DropBefore, Scenario::Swap, Scenario::BadAngle, Scenario::TailHole})

@@ -182,7 +182,7 @@ PhysicalRoundClassification PhysicalRoundNormalizer::classify(
         result.roundGeneration = roundGeneration_;
         result.triggerSeq = triggerSeq;
         result.newDistinct = true;
-        result.expectsStartupControl = startupFilterTriggerCount_ != 0;
+        result.startupControls = startupFilterTriggerCount_;
         if (currentStartupFilteredCount_ < startupFilterTriggerCount_)
             result.controlsRemaining = startupFilterTriggerCount_ - currentStartupFilteredCount_;
         ++physicalDistinctObserved_;

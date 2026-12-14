@@ -74,6 +74,8 @@ struct TriggerGroup {
     // Ring evidence only. -1: no configured anchor (relative order only);
     // -2: a control was expected but no matching card/round anchor is known.
     int ringSequenceOrigin = -1;
+    struct ControlFault { int observed = -1, expected = -1; };
+    ControlFault ringControlFault; // first contradictory control, never an invented scan ID
 
     // The normalized Ring path consumes this pair as one immutable identity.
     // Keeping the legacy scalar fields preserves the existing save contract

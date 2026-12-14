@@ -23,7 +23,11 @@ public:
 private:
     struct ControlAnchor {
         RoundIdentity round;
+        std::uint64_t total = 0, next = 0;
         int origin = -1;
+        bool incomplete = false;
+        TriggerGroup::ControlFault fault;
+        void observe(const PhysicalRoundClassification& n, const CardFrame& frame);
     };
     ControlAnchor control_[4]{}; // protected by mutex_, never shared across cards
     struct Entry {
@@ -34,6 +38,7 @@ private:
         std::shared_ptr<const std::string> captureId;
         std::optional<PhysicalRoundClassification> normalization;
         int ringSequenceOrigin = -1;
+        TriggerGroup::ControlFault ringControlFault;
         struct SaveOverride {std::uint64_t session,round,generation;bool late;};
         std::optional<SaveOverride> saveOverride;
         // Written by call_once, read only after call_once has returned.

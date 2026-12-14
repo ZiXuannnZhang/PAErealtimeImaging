@@ -28,9 +28,15 @@ class RingTriggerOrder {
 public:
     // Called after fan-in; late cards can arrive in either order. A hole
     // after normalization retains the original index and must not shift phase.
-    void observe(std::uint64_t index, std::uint16_t seq, int card = 0, int origin = -1) noexcept {
+    void observe(std::uint64_t index, std::uint16_t seq, int card = 0, int origin = -1,
+                 int controlObserved = -1, int controlExpected = -1) noexcept {
         if (card < 0 || card >= 4) { unknown_ = true; return; }
         lastCard_ = card;
+        if (actual_ < 0 && controlObserved >= 0 && controlExpected >= 0 &&
+            controlObserved != controlExpected) {
+            actual_ = controlObserved;
+            expected_ = controlExpected;
+        }
         if (origin < -1 || origin > 65535) unknown_ = true;
         if (origin == -1) relativeOnly_ = true;
         if (!anchored_[card]) {

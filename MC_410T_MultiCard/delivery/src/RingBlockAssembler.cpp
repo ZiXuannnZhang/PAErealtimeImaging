@@ -319,7 +319,9 @@ void RingBlockAssembler::drainOrderedTriggers()
             const auto index = m_nextLogicalTrigger++;
             for (const auto& card : trigger.cards)
                 if (card) m_triggerOrder.observe(index, card->triggerSeq, card->cardId,
-                                                 card->ringSequenceOrigin);
+                                                 card->ringSequenceOrigin,
+                                                 card->ringControlFault.observed,
+                                                 card->ringControlFault.expected);
             m_blockEvidence = m_triggerOrder.evidence(index, m_perChannelBlock);
             appendCompletedTrigger(*m_activeRound, lines, index, trigger.sourceRoundComplete);
             if (trigger.sourceRoundComplete)
