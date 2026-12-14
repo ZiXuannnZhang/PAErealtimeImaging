@@ -753,7 +753,8 @@ void ImagingController::pumpRingInput()
                       {"submit_index", static_cast<qint64>(m_ringInFlight.index)},
                       {"logical_block", m_ringInFlight.evidence.logicalBlock},
                       {"trigger_observed", m_ringInFlight.evidence.observed},
-                      {"trigger_expected", m_ringInFlight.evidence.expected}};
+                      {"trigger_expected", m_ringInFlight.evidence.expected},
+                      {"relative_order_only", m_ringInFlight.evidence.relativeOnly}};
 #ifdef RING_INPUT_TEST_SEAM
     int remaining = m_testFailRingNotifications.load();
     while (remaining > 0 && !m_testFailRingNotifications.compare_exchange_weak(remaining, remaining - 1)) {}

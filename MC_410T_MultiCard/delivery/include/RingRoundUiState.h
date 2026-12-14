@@ -35,8 +35,15 @@ public:
 
     struct Snapshot {
         bool previewGateClosed = false;
+        RoundIdentity previewRound;
         RingReconProgress reconProgress;
         RingReconProgressState reconProgressState = RingReconProgressState::Waiting;
+        bool hasDirectionWarning(RoundIdentity target) const noexcept {
+            return target.valid() && target == previewRound && reconProgress.valid() &&
+                (reconProgress.orderFault || reconProgress.calibrationFallback ||
+                 reconProgress.anchorMissing || reconProgressState == RingReconProgressState::Incomplete ||
+                 reconProgressState == RingReconProgressState::Unconfirmed);
+        }
         std::uint64_t frameCount = 0;          // per-round output frame counter
         std::uint64_t blockCount = 0;          // per-round submitted block counter
         std::uint64_t snapshotsThisRound = 0;  // legacy name: admitted snapshots since epoch reset; diagnostic only

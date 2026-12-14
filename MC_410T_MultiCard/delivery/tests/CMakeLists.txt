@@ -200,6 +200,8 @@ add_executable(ring_fbp_settlement_test
     ring_fbp_settlement_test.cpp
     ../src/RingBlockAssembler.cpp
     ../src/RingRoundUiState.cpp
+    ../src/PaimageAcquisition/SourceCore.cpp
+    ../src/PaimageAcquisition/FrameConverter.cpp
     ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp)
 target_include_directories(ring_fbp_settlement_test PRIVATE ../include)
 target_compile_features(ring_fbp_settlement_test PRIVATE cxx_std_17)

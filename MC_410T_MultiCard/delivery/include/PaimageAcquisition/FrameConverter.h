@@ -21,6 +21,11 @@ public:
     void tagNormalization(Frame,const PhysicalRoundClassification&);
     std::uint64_t conversions()const{return conversions_.load();}
 private:
+    struct ControlAnchor {
+        RoundIdentity round;
+        int origin = -1;
+    };
+    ControlAnchor control_[4]{}; // protected by mutex_, never shared across cards
     struct Entry {
         std::weak_ptr<const CardFrame> source;
         std::once_flag once;
@@ -28,6 +33,7 @@ private:
         std::uint64_t saveSession=0;
         std::shared_ptr<const std::string> captureId;
         std::optional<PhysicalRoundClassification> normalization;
+        int ringSequenceOrigin = -1;
         struct SaveOverride {std::uint64_t session,round,generation;bool late;};
         std::optional<SaveOverride> saveOverride;
         // Written by call_once, read only after call_once has returned.

@@ -39,6 +39,24 @@ void FrameConverter::tagNormalization(Frame frame,const PhysicalRoundClassificat
         if(++inserted_%64==0)for(auto p=entries_.begin();p!=entries_.end();){
             if(p->second->source.expired())p=entries_.erase(p);else ++p;}
     }
+    // HostOutput tags the raw control before filtering it. Bind only the
+    // same card and physical round; neither another card's absolute offset
+    // nor the timestamp-based idle anchor proves this card's first scan ID.
+    if (classification.expectsStartupControl) {
+        const RoundIdentity round{classification.measurementSession, classification.roundGeneration};
+        if (entry->ringSequenceOrigin < 0) entry->ringSequenceOrigin = -2;
+        if (round.valid() && frame->measurementSession == round.measurementSession &&
+            frame->card >= 0 && frame->card < 4 && frame->trigger == classification.triggerSeq) {
+            auto& anchor = control_[frame->card];
+            if (classification.decision == PhysicalTriggerDecision::OperationalStartupControl &&
+                classification.controlsRemaining && anchor.round < round) {
+                anchor.round = round;
+                anchor.origin = std::uint16_t(frame->trigger +
+                    std::uint16_t(classification.controlsRemaining));
+            }
+            if (anchor.round == round) entry->ringSequenceOrigin = anchor.origin;
+        }
+    }
     // The sync path classifies the same source frame after the card/save path
     // has already seen it. A cached late-card decision deliberately carries
     // roundComplete=false, but it must not erase the one-shot boundary marker
@@ -76,8 +94,10 @@ TriggerGroupPtr FrameConverter::convert(Frame frame,std::optional<Entry::SaveOve
         std::uint64_t saveSession;
         std::shared_ptr<const std::string> captureId;
         std::optional<PhysicalRoundClassification> normalization;
+        int ringSequenceOrigin = -1;
         {std::lock_guard<std::mutex> lock(mutex_);
             saveSession=entry->saveSession;normalization=entry->normalization;
+            ringSequenceOrigin=entry->ringSequenceOrigin;
             captureId = entry->captureId;
             entry->frozenSaveOverride=entry->saveOverride;}
         if(afterSnapshot_)afterSnapshot_();
@@ -97,6 +117,7 @@ TriggerGroupPtr FrameConverter::convert(Frame frame,std::optional<Entry::SaveOve
             group->physicalDecision=n.decision;
             group->roundGeneration=n.roundGeneration;
             group->logicalTriggerIndex=n.logicalTriggerIndex;
+            group->ringSequenceOrigin=ringSequenceOrigin;
             group->roundComplete=n.roundComplete;
             group->isFinalLogicalTrigger=n.isFinalLogicalTrigger;
         }

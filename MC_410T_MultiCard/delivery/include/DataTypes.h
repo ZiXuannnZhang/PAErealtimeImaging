@@ -71,6 +71,10 @@ struct TriggerGroup {
     // disableCountBoundary is false.
     bool frontendDisplayOnly = false;
 
+    // Ring evidence only. -1: no configured anchor (relative order only);
+    // -2: a control was expected but no matching card/round anchor is known.
+    int ringSequenceOrigin = -1;
+
     // The normalized Ring path consumes this pair as one immutable identity.
     // Keeping the legacy scalar fields preserves the existing save contract
     // and makes the shared identity explicit at the Ring boundary.

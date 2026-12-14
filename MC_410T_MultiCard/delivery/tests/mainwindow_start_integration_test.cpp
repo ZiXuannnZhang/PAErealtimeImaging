@@ -1317,6 +1317,38 @@ public:
             reportProgress(200, true, false);
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮重建完整")),
                   "exhausted physical cap plus verified software coverage settles complete");
+            // No extra trigger means no preview gate in the next two rounds.
+            window.bindRingRoundDirection({statusSession, 1});
+            QCoreApplication::processEvents();
+            check(window.m_roundUi.noteReconProgress({statusSession, 1}, {200,200,10,true,true}),
+                  "normal round completion missing");
+            window.updateRingImagingStatus();
+            window.bindRingRoundDirection({statusSession, 2});
+            QCoreApplication::processEvents();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待重建进度")),
+                  "ordinary rollover kept the old complete label");
+            window.m_pendingRingDirectionRevision = 1;
+            window.m_ringDirectionTarget = {statusSession, 2};
+            window.updateRingImagingStatus();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待首帧")),
+                  "idle direction wait hidden");
+            paimage::RingReconProgress warning{0,200,10,false,false,1};
+            warning.calibrationFallback = true;
+            check(window.m_roundUi.noteReconProgress({statusSession, 2}, warning), "fallback rejected");
+            window.updateRingImagingStatus();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("文件标定未应用")),
+                  "direction wait hid calibration fallback");
+            warning.received = 2; warning.orderFault = true;
+            check(window.m_roundUi.noteReconProgress({statusSession, 2}, warning), "order fault rejected");
+            window.updateRingImagingStatus();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("触发顺序异常")),
+                  "direction wait hid the no-frame fault");
+            window.m_ringDirectionTarget = {statusSession, 3};
+            window.updateRingImagingStatus();
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待首帧")),
+                  "stale fault carried into the next direction");
+            window.m_pendingRingDirectionRevision = 0;
+            window.m_ringDirectionTarget = {};
             QMetaObject::invokeMethod(&window, [&] { window.updateRingImagingStatus(); },
                                       Qt::QueuedConnection);
             window.freezeMeasurementConfig(false);

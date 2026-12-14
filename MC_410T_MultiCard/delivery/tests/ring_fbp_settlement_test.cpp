@@ -1,4 +1,5 @@
 #include "PaimageAcquisition/PhysicalRoundNormalizer.h"
+#include "PaimageAcquisition/FrameConverter.h"
 #include "RingBlockAssembler.h"
 #include "RingFbpStream.h"
 #include "RingRoundUiState.h"
@@ -103,8 +104,110 @@ static void replay(Scenario scenario, int odd, int direction, bool median, int b
         need(!ends && ledger.pendingRows==4 && ledger.minRows(enabled)==999-block/2,"tail hole");
 }
 
+// Exercise the actual wire -> normalization -> converter -> fan-in boundary.
+// A full 200 blocks still arrive after a missing first trigger; never infer
+// phase from those dimensions or let the first valid scan self-anchor.
+static void wireAnchor(int cards, int controls, bool dropFirst)
+{
+    constexpr int N = 2000, start = 65000;
+    int enabled[8] = {1,1,cards==2,cards==2};
+    PhysicalRoundNormalizer norm(N);
+    norm.setStartupFilterTriggerCount(controls);
+    norm.beginSession(1);
+    FrameConverter converter(16,1,0);
+    RingBlockAssembler assembler;
+    assembler.configure(enabled,10,128,180.,180./cards,.18/cards,1000,1,0.,1);
+    int blocks[2]{}, markers[2]{};
+    assembler.setBlockCallback([&](auto&&, auto&&, auto&&, int, auto const& r, bool final) {
+        const auto e=assembler.blockEvidence();
+        const int round=int(r.roundGeneration);
+        need(round>=0 && round<2 && e.logicalBlock==blocks[round]++,"wire identity");
+        const bool fault=controls && dropFirst && !round;
+        need(e.mismatch()==fault && e.ordered()!=fault,"wire order decision");
+        need(e.relativeOnly==!controls,"no-control disclosure");
+        if (fault) need(e.expected==start+controls && e.observed==start+controls+1,
+                        "missing first wire ID");
+        if (final) ++markers[round];
+    });
+    SourceCore source({cards,128,16,0},[&](Frame f) {
+        converter.tagNormalization(f,norm.classify(1,f->trigger,f->first));
+    },[&](std::uint16_t t,auto const& frames,bool) {
+        for(const auto& f:frames) {
+            auto n=norm.classify(1,t,f->first);
+            converter.tagNormalization(f,n);
+            if(n.logicalTriggerIndex>=0)
+                need(assembler.pushCardGroup(converter.convert(f),1),"wire admission");
+        }
+    });
+    source.prepareStart(1); source.completeStart(true,1);
+    for(int i=0;i<2*(N+controls)+int(dropFirst);++i) {
+        if(dropFirst && i==controls) continue;
+        const auto t=std::uint16_t(start+i);
+        std::array<std::uint8_t,516> packet{};
+        packet[2]=std::uint8_t(t); packet[3]=std::uint8_t(t>>8);
+        for(int card=cards-1;card>=0;--card)
+            need(source.ingest(card,packet.data(),packet.size(),25000000LL*(i+1)+card)
+                 ==Decision::Accepted,"source input");
+    }
+    for(int i=0;i<2;++i) need(blocks[i]==200 && markers[i]==1,"changed acquisition boundary");
+}
+
+static void independentDomains()
+{
+    FrameConverter converter(16,1,0);
+    PhysicalRoundNormalizer card0(4), card1(4);
+    card0.beginSession(9); card1.beginSession(9);
+    for(int generation=0;generation<3;++generation) {
+        RingTriggerOrder order;
+        for(int i=0;i<=4;++i) for(int card=0;card<2;++card) {
+            const auto t=std::uint16_t((card?140:65534)+generation*10+i);
+            auto& normalizer=card?card1:card0;
+            auto n=normalizer.classify(9,t);
+            if (!i && generation==1 && card) continue; // no anchor for this card only
+            auto f=std::make_shared<CardFrame>();
+            f->trigger=t; f->card=card; f->measurementSession=9; f->bytes.resize(4);
+            converter.tagNormalization(f,n);
+            if(!i) continue;
+            auto g=converter.convert(f);
+            order.observe(g->logicalTriggerIndex,g->triggerSeq,card,g->ringSequenceOrigin);
+        }
+        const auto proof=order.evidence(3,4);
+        need(!proof.mismatch() && proof.ordered()==(generation!=1),
+             "mixed card offsets or stale anchor");
+        need(proof.endsInput(1),"unknown anchor prevented preview drain");
+    }
+}
+
+static void directionWarnings()
+{
+    RingRoundUiState ui;
+    const RoundIdentity first{2,0}, next{2,1};
+    ui.beginPreviewRound(first);
+    need(ui.noteReconProgress(first,{200,200,10,true,true}),"initial completion");
+    ui.beginPreviewRound(next);
+    need(ui.snapshot().previewRound==next && ui.snapshot().reconProgressState==
+        RingReconProgressState::Waiting,"normal rollover kept previous result");
+    need(!ui.noteReconProgress(first,{200,200,10,true,true}),"late receipt");
+    RingReconProgress p{0,200,10,false,false,1};
+    p.calibrationFallback=true;
+    need(ui.noteReconProgress(next,p) && ui.snapshot().hasDirectionWarning(next) &&
+        !ui.snapshot().hasDirectionWarning(first),"target fallback visibility");
+    p.received=2; p.calibrationFallback=false; p.orderFault=true;
+    need(ui.noteReconProgress(next,p) && ui.snapshot().hasDirectionWarning(next),
+         "no-frame direction fault");
+    p={200,200,10,true,true,200,1000,0,0,false,false,true};
+    p.anchorMissing=true;
+    need(ringReconProgressState(p,2000)==RingReconProgressState::Unconfirmed,"no anchor proof");
+    p.anchorMissing=false; p.relativeOnly=true;
+    need(ringReconProgressState(p,2000)==RingReconProgressState::Complete,"relative software coverage");
+}
+
 int main()
 {
+    for (int cards : {1,2}) for (int controls : {0,1,3}) for (bool drop : {false,true})
+        wireAnchor(cards,controls,drop);
+    independentDomains();
+    directionWarnings();
     for (auto s : {Scenario::Normal, Scenario::CapOnly, Scenario::DropAfter,
                    Scenario::DropBefore, Scenario::Swap, Scenario::BadAngle, Scenario::TailHole})
         for (int odd : {0,1}) for (int direction : {0,1})
@@ -119,7 +222,7 @@ int main()
     RingTriggerOrder trace;
     trace.observe(0,18);
     trace.observe(0,19);
-    need(trace.evidence(0,10).mismatch(),"cross-card disagreement");
+    need(trace.evidence(0,10).mismatch(),"same-card disagreement");
     for (int cap : {1990,2000,2010}) {
         RingRoundUiState ui;
         ui.beginPreviewRound({1,0});
@@ -133,5 +236,5 @@ int main()
         ui.beginPreviewRound({1,1});
         need(!ui.noteReconProgress({1,0},{200,200,10,true,true}),"stale result");
     }
-    std::cout << "PASS 112 FBP component replays, cap mismatch, prefix, order, resets and odd block\n";
+    std::cout << "PASS 12 two-round wire replays, independent domains, direction visibility, 112 FBP component replays, cap mismatch, prefix, order, resets and odd block\n";
 }

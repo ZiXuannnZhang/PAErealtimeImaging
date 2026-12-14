@@ -41,6 +41,10 @@ struct PhysicalRoundClassification {
     // plane consumes this so an enabled card still carries the terminal marker
     // when a disabled card was classified first.
     bool isFinalLogicalTrigger = false;
+    // Data-plane evidence only. At a control this includes the current
+    // trigger; on a logical trigger it is zero. Cached cards keep both.
+    bool expectsStartupControl = false;
+    std::uint64_t controlsRemaining = 0;
 };
 
 struct PhysicalRoundEvent {

@@ -8,40 +8,50 @@ namespace paimage {
 struct RingBlockEvidence {
     int logicalBlock = -1; // absolute, never rebased after a gap
     int observed = -1, expected = -1;
+    bool relativeOnly = false;
     bool ordered() const noexcept {
         return logicalBlock >= 0 && observed >= 0 && observed <= 65535 && observed == expected;
     }
     bool mismatch() const noexcept { return logicalBlock >= 0 && observed != expected; }
     bool endsInput(int blocks) const noexcept {
-        return blocks > 0 && ordered() && logicalBlock == blocks - 1;
+        // The absolute software cap can drain a look-ahead without proving
+        // the acquisition order or conferring terminal eligibility.
+        return blocks > 0 && !mismatch() && logicalBlock == blocks - 1;
     }
 };
 
 class RingTriggerOrder {
-    bool anchored_ = false;
-    std::uint16_t origin_ = 0;
+    bool anchored_[4]{}, unknown_ = false, relativeOnly_ = false;
+    int lastCard_ = -1;
+    std::uint16_t origin_[4]{};
     int actual_ = -1, expected_ = -1;
 public:
     // Called after fan-in; late cards can arrive in either order. A hole
     // after normalization retains the original index and must not shift phase.
-    void observe(std::uint64_t index, std::uint16_t seq) noexcept {
-        if (!anchored_) {
-            origin_ = std::uint16_t(seq - std::uint16_t(index));
-            anchored_ = true;
+    void observe(std::uint64_t index, std::uint16_t seq, int card = 0, int origin = -1) noexcept {
+        if (card < 0 || card >= 4) { unknown_ = true; return; }
+        lastCard_ = card;
+        if (origin < -1 || origin > 65535) unknown_ = true;
+        if (origin == -1) relativeOnly_ = true;
+        if (!anchored_[card]) {
+            origin_[card] = origin >= 0 && origin <= 65535
+                ? std::uint16_t(origin) : std::uint16_t(seq - std::uint16_t(index));
+            anchored_[card] = true;
         }
-        const auto expected = std::uint16_t(origin_ + std::uint16_t(index));
+        const auto expected = std::uint16_t(origin_[card] + std::uint16_t(index));
         if (seq != expected && actual_ < 0) {
             actual_ = seq;
             expected_ = expected;
         }
     }
     RingBlockEvidence evidence(std::uint64_t last, int size) const noexcept {
-        if (!anchored_ || size <= 0) return {};
+        if (lastCard_ < 0 || size <= 0) return {};
         const auto block = last / std::uint64_t(size);
         if (block > std::uint64_t((std::numeric_limits<int>::max)())) return {};
-        const auto seq = std::uint16_t(origin_ + std::uint16_t(last));
-        if (actual_ >= 0) return {int(block), actual_, expected_};
-        return {int(block), seq, seq};
+        if (actual_ >= 0) return {int(block), actual_, expected_, relativeOnly_};
+        if (unknown_) return {int(block), -1, -1};
+        const auto seq = std::uint16_t(origin_[lastCard_] + std::uint16_t(last));
+        return {int(block), seq, seq, relativeOnly_};
     }
 };
 
@@ -62,6 +72,7 @@ struct FbpLedger {
     int applied[8][2]{};
     int pendingRows = 0, prefixTriggers = 0;
     bool orderVerified = true, orderFault = false;
+    bool relativeOnly = false, anchorMissing = false;
     // Only after successful append(s) and snapshot. A buffered batch credits no rows.
     void commit(const FbpBatch& batch) noexcept {
         prefixTriggers = batch.prefixTriggers;

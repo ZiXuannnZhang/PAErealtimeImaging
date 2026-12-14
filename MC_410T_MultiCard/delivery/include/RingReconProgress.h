@@ -21,6 +21,7 @@ struct RingReconProgress {
     bool orderFault = false;
     bool calibrationFallback = false;
     bool inputEnded = false;
+    bool relativeOnly = false, anchorMissing = false;
 
     bool valid() const noexcept {
         return (accumulated > 0 || (received > 0 && accumulated == 0))
@@ -35,7 +36,7 @@ inline RingReconProgressState ringReconProgressState(RingReconProgress p, std::u
                                                       bool endedWithoutProof = false) noexcept
 {
     // Timeout must not remove a contradictory cap and then promote the old count.
-    if (endedWithoutProof || p.orderFault) return RingReconProgressState::Unconfirmed;
+    if (endedWithoutProof || p.orderFault || p.anchorMissing) return RingReconProgressState::Unconfirmed;
     if (!p.valid())
         return cap ? RingReconProgressState::Draining : RingReconProgressState::Waiting;
     const bool matchingCap = cap == std::uint64_t(p.expected) * std::uint64_t(p.triggersPerBlock);

@@ -157,7 +157,8 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         uint64_t epoch = 0, publication = 0;
         if (parseId(msg.value("input_epoch"), epoch) && parseId(msg.value("publication_id"), publication))
             processRingPulse(epoch, publication, {msg.value("logical_block").toInt(-1),
-                msg.value("trigger_observed").toInt(-1), msg.value("trigger_expected").toInt(-1)});
+                msg.value("trigger_observed").toInt(-1), msg.value("trigger_expected").toInt(-1),
+                msg.value("relative_order_only").toBool(true)});
     } else if (cmd == "ring_capacity_rejected") {
         uint64_t epoch = 0;
         const auto parsed = ring_round_identity::parse(msg);
@@ -805,6 +806,8 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
     bool newOrderFault = false;
     if (fbp) {
         m_fbpLedger.orderVerified &= evidence.ordered() && std::uint64_t(evidence.logicalBlock) == roundBlockIndex;
+        m_fbpLedger.relativeOnly |= evidence.relativeOnly;
+        m_fbpLedger.anchorMissing |= !evidence.ordered() && !evidence.mismatch();
         newOrderFault = evidence.mismatch() && !m_fbpLedger.orderFault;
         m_fbpLedger.orderFault |= evidence.mismatch();
         // Never guess parity. Reject the ambiguous block and its suffix.
@@ -999,6 +1002,8 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
             status["order_fault"] = m_fbpLedger.orderFault;
             status["new_order_fault"] = newOrderFault;
             status["order_verified"] = m_fbpLedger.orderVerified;
+            status["relative_order_only"] = m_fbpLedger.relativeOnly;
+            status["control_anchor_missing"] = m_fbpLedger.anchorMissing;
             status["physical_phase"] = "unverified";
             status["calibration"] = m_fbpCalibration;
             status["timing_ready"] = m_fbpTimingReady;

@@ -422,7 +422,8 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_roundUi.noteReconProgress({session, generation},
                 {accumulated, expected, triggersPerBlock, verified, sourceEnded, received,
                  detail.value("rows_per_stream").toInt(), detail.value("pending_rows").toInt(),
-                 detail.value("prefix_triggers").toInt(), orderFault, fallback, inputEnd}))
+                 detail.value("prefix_triggers").toInt(), orderFault, fallback, inputEnd,
+                 detail.value("relative_order_only").toBool(), detail.value("control_anchor_missing").toBool()}))
             updateRingImagingStatus();
     });
     connect(m_imagingController, &ImagingController::ringSnapshotReady,
@@ -5598,7 +5599,7 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
     const auto direction = m_ringRoundDirection.bind(round);
     bool admitted = false;
     bool skipped = false;
-    bool redrawGate = false;
+    bool redrawRound = false;
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         if (round.measurementSession == m_ringAdmissionSession && !m_ringReadyFromRound.valid()) {
@@ -5613,16 +5614,16 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
         if (round.measurementSession == m_ringAdmissionSession &&
             m_ringReadyFromRound.valid() && m_ringReadyFromRound <= round &&
             m_measurementRingImagingAvailable.load() && m_imagingServiceReady.load()) {
-            redrawGate = m_roundUi.snapshot().previewGateClosed;
             m_roundUi.beginPreviewRound(round);
+            redrawRound = true; // A normal count boundary need not have closed a preview gate.
         }
     }
-    QMetaObject::invokeMethod(this, [this, round, direction, admitted, skipped, redrawGate] {
+    QMetaObject::invokeMethod(this, [this, round, direction, admitted, skipped, redrawRound] {
         if (skipped && m_imagingEnabled)
             logMessage(QStringLiteral("环形成像尚未就绪，跳过当前物理轮"));
         if (admitted)
             logMessage(QStringLiteral("环形成像从物理轮 %1 开始接收").arg(round.roundGeneration));
-        if (admitted || skipped || redrawGate) updateRingImagingStatus();
+        if (admitted || skipped || redrawRound) updateRingImagingStatus();
         if (m_pendingRingDirectionRevision == 0
             || m_pendingRingDirectionRevision != direction.revision) return;
         m_ringDirectionTarget = round;
@@ -5655,7 +5656,8 @@ void MainWindow::updateRingImagingStatus()
             return;
         }
     }
-    if (m_pendingRingDirectionRevision != 0) {
+    const auto ui = m_roundUi.snapshot();
+    if (m_pendingRingDirectionRevision != 0 && !ui.hasDirectionWarning(m_ringDirectionTarget)) {
         m_lblImagingStatus->setText(m_ringDirectionTarget.valid()
             ? QStringLiteral("已进入换向轮次，等待首帧…")
             : QStringLiteral("换向已下发，等待下一轮采集…"));
@@ -5676,7 +5678,6 @@ void MainWindow::updateRingImagingStatus()
     }
 
     using State = paimage::RingReconProgressState;
-    const auto ui = m_roundUi.snapshot();
     const auto progress = ui.reconProgress;
     QString status;
     switch (ui.reconProgressState) {
@@ -5696,11 +5697,15 @@ void MainWindow::updateRingImagingStatus()
     }
     if (progress.orderFault)
         status = QStringLiteral("触发顺序异常，波长归属未确认，暂停本轮 FBP");
+    else if (progress.anchorMissing)
+        status = QStringLiteral("缺少同卡同轮控制序号，物理起点未确认，仅作部分重建");
     else if (progress.prefixTriggers && ui.reconProgressState != State::Unconfirmed)
         status = QStringLiteral("FBP 校时中，已缓存 %1 次触发，尚未累积").arg(progress.prefixTriggers);
     else if (progress.received && ui.reconProgressState != State::Unconfirmed)
         status += QStringLiteral(" · 输入 %1 块，最少 %2 行/流，待处理 %3 行")
             .arg(progress.received).arg(progress.rowsPerStream).arg(progress.pendingRows);
+    if (progress.relativeOnly && !progress.orderFault && !progress.anchorMissing)
+        status += QStringLiteral(" · 仅核对相对顺序，物理起点未确认");
     if (progress.calibrationFallback)
         status += QStringLiteral(" · 文件标定未应用，使用基础参数");
     m_lblImagingStatus->setText(status);

@@ -194,6 +194,7 @@ RingRoundUiState::Snapshot RingRoundUiState::snapshot() const
     std::lock_guard<std::mutex> lock(mutex_);
     Snapshot s;
     s.previewGateClosed = previewCap_ != 0;
+    s.previewRound = previewRound_;
     s.reconProgress = reconProgress_;
     s.reconProgressState = ringReconProgressState(reconProgress_, previewCap_, reconTimeoutUnconfirmed_);
     s.frameCount = frameCount_;
