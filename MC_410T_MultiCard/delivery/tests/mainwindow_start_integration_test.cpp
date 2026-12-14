@@ -1270,16 +1270,20 @@ public:
             start();
             check(controller.ringTimevarConfig().enabled && controller.ringConfig().sampDepth == 5000,
                   "enabled configuration not accepted through MainWindow");
+            // The fixture keeps one ImagingBypass across service restarts.
+            // Use one monotonically increasing ID sequence for both groups.
+            std::uint64_t fixtureMeasurementSession = 0;
             // Leave the real service running and exercise the measurement
             // lifecycle independently of further hardware/snapshot callbacks.
             window.m_isListening = true;
             const auto previousAvailability = window.m_measurementRingImagingAvailable.exchange(true);
-            window.prepareRingMeasurement(9001);
+            const auto statusSession = ++fixtureMeasurementSession;
+            window.prepareRingMeasurement(statusSession);
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")),
                   "new measurement must immediately show waiting for the round");
-            window.bindRingRoundDirection({9001, 0});
+            window.bindRingRoundDirection({statusSession, 0});
             window.onImagingStarted(); // models a later one-shot svcReady slot
-            check(window.m_roundUi.closePreviewGate({9001, 0}),
+            check(window.m_roundUi.closePreviewGate({statusSession, 0}),
                   "late start UI reset erased the already admitted gate identity");
             window.updateRingImagingStatus();
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮已达成像上限")),
@@ -1292,9 +1296,9 @@ public:
             QCoreApplication::processEvents();
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待测量开始")),
                   "queued old redraw revived the prior cap");
-            window.prepareRingMeasurement(9002);
+            window.prepareRingMeasurement(++fixtureMeasurementSession);
             check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")) &&
-                  !window.m_roundUi.closePreviewGate({9001, 0}),
+                  !window.m_roundUi.closePreviewGate({statusSession, 0}),
                   "new measurement retained prior frozen gate");
             window.freezeMeasurementConfig(false);
             window.m_measurementRingImagingAvailable.store(previousAvailability);
@@ -1448,7 +1452,6 @@ public:
             reject(true,true);
             controller.stopSvc();waitFor([&]{return !controller.isRunning()&&!controller.m_ringMapping.data();},"FBP resident cleanup");
             widget<QLineEdit>(dialog,"fbpDensities")->setText("1000,1100,1100,1100,1100,1100,1100,1100");
-            std::uint64_t motorTestSession = 0;
             for(bool tv:{false,true})for(bool fbp:{false,true}) {
                 widget<QCheckBox>(dialog,"timevarEnabled")->setChecked(tv);
                 widget<QComboBox>(dialog,"ringReconAlgorithm")->setCurrentIndex(fbp?1:0);
@@ -1472,7 +1475,7 @@ public:
                     if (event.kind == paimage::PhysicalRoundEvent::Kind::RoundStarted)
                         window.bindRingRoundDirection({event.measurementSession, event.roundGeneration});
                 });
-                const auto session = ++motorTestSession;
+                const auto session = ++fixtureMeasurementSession;
                 normalizer.setStartupFilterTriggerCount(0); normalizer.beginSession(session);
                 const auto first = normalizer.classify(session, 100);
                 const int startsBeforeMotor = controller.m_testSvcStarts;
