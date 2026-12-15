@@ -204,6 +204,11 @@ static void run(bool twoOnly=false){
                                       radii[c].toDouble(),std::min(start,end),width),ring_fbp_error());
             }std::vector<float> image(frame);ring_fbp_snapshot(ref,image.data());close(w?svc.m_ringDisplay1:svc.m_ringDisplay0,image);ring_fbp_destroy(ref);
         }
+        const auto noHistory=[&] {
+            for(auto& c:svc.m_fbpStreams)for(auto& s:c)need(s.pending.data.empty(),"cross-round median state");
+            for(auto& c:svc.m_fbpHistoryAngle)for(auto& a:c)need(!a,"cross-round GPU median state");
+        };
+        noHistory();
         if (twoOnly && ccw && !splice && !layered && !timevar) {
             const auto before=h->frame_seq;
             svc.m_testPreviewTimeout=true;
@@ -213,16 +218,21 @@ static void run(bool twoOnly=false){
                  svc.m_ringRound.admit({1,1})==paimage::RingReconRoundState::Admission::Stale &&
                  h->frame_seq==before,
                  "incomplete final preview timeout published or retired the service");
+            noHistory(); // the failed preview must not bypass paired reset
             svc.m_testPreviewTimeout=false;
             publish(5,0,2,false,ccw);
             svc.processRingPulse(1,5,{0,5,5});
             need(!retired && svc.m_running && svc.m_ringBlockIndex==1 && h->frame_seq!=before,
                  "no fresh output after an incomplete preview timeout");
+            need(svc.m_fbpLedger.pendingRows==2*M &&
+                 svc.m_fbpLedger.minRows(svc.m_ringChannels)==2,
+                 "the new round did not start its own one-line look-ahead");
+            for (int c:physical) for (auto& a:svc.m_fbpHistoryAngle[c])
+                need(a.has_value(),"fresh GPU alignment history not retained");
         }
         auto* before=svc.m_fbp[0];auto invalid=ring;invalid["exactFbp"]=QJsonObject{{"enabled",true},{"angularSamples",1}};
         svc.processRingConfigure(invalid);need(svc.m_fbp[0]==before,"invalid config destroyed accepted context");
-        for(auto&c:svc.m_fbpStreams)for(auto&s:c)need(s.pending.data.empty(),"cross-round median state");
-        for(auto&c:svc.m_fbpHistoryAngle)for(auto&a:c)need(!a,"cross-round GPU median state");
+        if (!(twoOnly && ccw && !splice && !layered && !timevar)) noHistory();
         if(twoOnly&&ccw&&splice&&layered&&timevar){
             QVector<float> raw(depth*2*M,.1f),angles(2*M);
             QVector<quint8> channels(2*M);
