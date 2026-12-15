@@ -1,4 +1,5 @@
 #include "RingVideoRecorder.h"
+#include "RingVideoDeadline.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -177,11 +178,19 @@ struct Track {
     ComPtr<IMFSinkWriter> writer;
     DWORD stream = 0;
     QByteArray nv12;
+#ifdef RING_VIDEO_RECORDER_TEST
+    int failPhase=0, stallMs=0;
+#endif
 
     void discard()
     {
         writer.Reset();
-        if (!tempPath.isEmpty() && QFile::remove(tempPath)) tempPath.clear();
+        // Preserve a sealed unpublished MP4 separately from an unfinished
+        // container. A retained name is not a guarantee of decodability.
+        if (!tempPath.isEmpty() && (result.finalized || result.frames)) {
+            result.retainedTemp=tempPath;
+            tempPath.clear();
+        } else if (!tempPath.isEmpty() && QFile::remove(tempPath)) tempPath.clear();
     }
 
     ~Track() { discard(); }
@@ -237,16 +246,28 @@ struct Track {
         checkHr(sample->AddBuffer(buffer.Get()), "AddBuffer");
         checkHr(sample->SetSampleTime(pts), "SetSampleTime");
         checkHr(sample->SetSampleDuration(duration), "SetSampleDuration");
+#ifdef RING_VIDEO_RECORDER_TEST
+        if (stallMs) { std::this_thread::sleep_for(std::chrono::milliseconds(stallMs)); stallMs=0; }
+        if (failPhase==1) throw VideoFailure{QStringLiteral("injected_WriteSample")};
+#endif
         checkHr(writer->WriteSample(stream, sample.Get()), "WriteSample");
+        result.duration100ns=pts+duration;
         ++result.frames;
     }
 
     void finish(const QString& stem, int number, int index)
     {
+#ifdef RING_VIDEO_RECORDER_TEST
+        if (failPhase==2) throw VideoFailure{QStringLiteral("injected_Finalize")};
+#endif
         const auto hr = writer->Finalize();
         writer.Reset();
         if (hr != S_OK)
             throw VideoFailure{systemError(QStringLiteral("Finalize"), static_cast<DWORD>(hr))};
+        result.finalized=true;
+#ifdef RING_VIDEO_RECORDER_TEST
+        if (failPhase==3) throw VideoFailure{QStringLiteral("injected_MoveFileW")};
+#endif
         const auto source = QDir::toNativeSeparators(tempPath);
         for (; number <= kFileNameAttempts; ++number) {
             const auto path = trackPath(stem, number, index);
@@ -255,6 +276,7 @@ struct Track {
                           reinterpret_cast<LPCWSTR>(destination.utf16()))) {
                 tempPath.clear();
                 result.path = path;
+                result.published=true;
                 return;
             }
             const auto error = GetLastError();
@@ -273,6 +295,11 @@ struct RoundInfo {
     QString suffix;
     RingVideoConfig config;
     Clock::time_point start;
+    quint64 instance=0;
+    bool partial=false;
+#ifdef RING_VIDEO_RECORDER_TEST
+    int failPhase=0, failTrack=0, stallMs=0;
+#endif
 };
 
 struct RoundEnd {
@@ -285,6 +312,8 @@ struct Inbox {
     std::optional<Images> latest;
     std::optional<Images> terminal;
     std::optional<RoundEnd> end;
+    RingVideoDeadline life;
+    QString closingReason;
     qint64 inputFrames = 0;
     qint64 overwritten = 0;
     qint64 dropped = 0;
@@ -321,6 +350,9 @@ public:
         for (int index = 0; index < int(m_tracks.size()); ++index) {
             auto& track = m_tracks[index];
             try {
+#ifdef RING_VIDEO_RECORDER_TEST
+                if (index==info.failTrack) { track.failPhase=info.failPhase; track.stallMs=info.stallMs; }
+#endif
                 track.open(mf, m_config, trackPath(m_stem, m_fileNumber, index));
             } catch (const VideoFailure& failure) {
                 track.fail(failure.message);
@@ -397,11 +429,14 @@ public:
         result.config = inbox.info.config;
         result.directory = inbox.info.directory;
         result.reason = end.reason;
+        result.instance=inbox.info.instance;
+        result.terminal=bool(inbox.terminal);
+        result.partialStart=inbox.info.partial;
         result.inputFrames = inbox.inputFrames;
         result.overwrittenInputFrames = inbox.overwritten;
         result.droppedInputFrames = inbox.dropped;
         result.wallDurationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end.when - inbox.info.start).count();
+            std::max(end.when,inbox.info.start) - inbox.info.start).count();
         result.catchUpLimits = m_catchUpLimits;
         result.wallClockResets = m_wallResets;
         for (int index = 0; index < int(m_tracks.size()); ++index) {
@@ -417,6 +452,11 @@ public:
             }
             result.tracks[index] = track.result;
         }
+        const auto expected=result.wallDurationMs*10000;
+        const auto tolerance=10000000/m_config.fps;
+        result.timelineComplete=!m_wallResets && !m_catchUpLimits &&
+            result.tracks[0].duration100ns==result.tracks[1].duration100ns &&
+            result.tracks[0].duration100ns+tolerance>=expected;
         return result;
     }
 
@@ -438,135 +478,172 @@ private:
 } // namespace
 
 struct RingVideoRecorder::State {
-    State(const Completion& callback, bool failLoad) : completion(callback), simulateMissingMf(failLoad) {}
-
-    std::mutex mutex;
+    explicit State(Completion callback) : completion(std::move(callback)) {}
+    std::mutex mutex,completionMutex;
     std::condition_variable cv;
-    // The oldest admitted round owns the encoder. One other round can wait
-    // while it drains. Each owns at most one pending preview and one terminal.
-    std::optional<Inbox> front, next;
-    Round sealedThrough;
-    bool stopping = false;
-    bool disabled = false;
-    bool retiring = false;
-    std::atomic<bool> exited{false};
-
-    std::mutex completionMutex;
     Completion completion;
-    bool simulateMissingMf;
-
-    // Owner thread only: remember a temporarily rejected round without
-    // retaining either image or charging it to the previous encoder slot.
-    std::optional<RoundInfo> overflow;
-    qint64 overflowFrames = 0;
-
-    void reportOverflow()
-    {
-        Result result;
-        result.round = overflow->round;
-        result.directory = overflow->directory;
-        result.config = overflow->config;
-        result.reason = QStringLiteral("video_round_queue_full");
-        result.inputFrames = result.droppedInputFrames = std::exchange(overflowFrames, 0);
-        for (auto& track : result.tracks) track.error = result.reason;
-        overflow.reset();
-        report(std::move(result));
-    }
-
-    void submit(RoundInfo info, Images images, bool terminal)
-    {
-        if (overflow && info.round < overflow->round) return;
-        if (overflow && overflow->round < info.round)
-            seal(overflow->round, QStringLiteral("next_round"));
-        const auto when = info.start;
-        std::optional<Images> replaced;
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            if (stopping || disabled || retiring || info.round <= sealedThrough) return;
-            auto* newest = next ? &*next : front ? &*front : nullptr;
-            if (newest && info.round < newest->info.round) return;
-            if (!newest || newest->info.round != info.round || newest->end) {
-                if (newest && !newest->end) {
-                    newest->end = RoundEnd{when, QStringLiteral("next_round")};
-                    sealedThrough = std::max(sealedThrough, newest->info.round);
-                }
-                if (next) {
-                    if (!overflow) overflow = info;
-                    ++overflowFrames;
-                    if (terminal) sealedThrough = info.round;
-                    lock.unlock();
-                    cv.notify_one();
-                    if (terminal) reportOverflow();
-                    return;
-                }
-                auto& slot = front ? next : front;
-                slot.emplace();
-                slot->info = std::move(info);
-                if (overflow) {
-                    // This round recovered a slot after a missing prefix.
-                    slot->inputFrames = slot->dropped = std::exchange(overflowFrames, 0);
-                    overflow.reset();
-                }
-                newest = &*slot;
-            }
-            ++newest->inputFrames;
-            if (terminal) {
-                newest->terminal = std::move(images);
-                newest->end = RoundEnd{when, QStringLiteral("terminal_frame")};
-                sealedThrough = std::max(sealedThrough, newest->info.round);
-            } else {
-                replaced = std::move(newest->latest);
-                if (replaced) ++newest->overwritten;
-                newest->latest = std::move(images);
-            }
-        }
-        cv.notify_one();
-    }
-
-    void seal(Round round, const QString& reason, bool shutdown = false, bool disable = false)
-    {
-        const auto now = Clock::now();
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            if (round.valid()) sealedThrough = std::max(sealedThrough, round);
-            for (auto* slot : {&front, &next}) {
-                if (*slot && !(*slot)->end && (!round.valid() || (*slot)->info.round == round))
-                    (*slot)->end = RoundEnd{now, reason};
-            }
-            stopping = stopping || shutdown;
-            disabled = disabled || disable;
-        }
-        cv.notify_one();
-        if (overflow && (!round.valid() || overflow->round <= round)) reportOverflow();
-    }
-
-    void enable()
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        disabled = false;
-    }
-
-    Inbox popFront()
-    {
-        auto batch = std::move(*front);
-        front = std::move(next);
-        next.reset();
-        return batch;
-    }
+    std::optional<Inbox> front,next;
+    Round sealedThrough, lastBoundary, missed;
+    Clock::time_point boundaryAt{};
+    QString boundaryReason;
+    quint64 session=0, serial=0;
+    bool stopping=false, disabled=false, simulateMissingMf=false, draining=false;
+    std::atomic<bool> exited{false}, timedOut{false};
+#ifdef RING_VIDEO_RECORDER_TEST
+    int failPhase=0, failTrack=0, stallMs=0;
+#endif
 
     void report(Result result)
     {
         const std::lock_guard<std::mutex> lock(completionMutex);
-        try {
-            if (completion) completion(std::move(result));
-        } catch (...) {
-            // Receipt consumers have no ownership of the encoder or the capture path.
+        result.unconfirmed=timedOut.load();
+        try { if (completion) completion(std::move(result)); } catch (...) {}
+    }
+
+    Inbox* lookup(Round round) {
+        if (front && front->info.round==round) return &*front;
+        if (next && next->info.round==round) return &*next;
+        return nullptr;
+    }
+
+    void close(Inbox& box,Clock::time_point now,const QString& reason)
+    {
+        if (box.end) return;
+        box.end=RoundEnd{std::max(box.info.start,box.life.cutoff(now)),reason};
+        sealedThrough=std::max(sealedThrough,box.info.round);
+    }
+
+    void expire(Inbox& box,Clock::time_point now)
+    {
+        if (now<box.life.expires() || box.end) return;
+        close(box,now,!box.closingReason.isEmpty() ? box.closingReason :
+              now>=box.life.start+RingVideoDeadline::limit ?
+              QStringLiteral("duration_limit") : QStringLiteral("idle_limit"));
+    }
+
+    // Invoked at the source, not by a queued Qt delivery. Count/gate may
+    // precede the corresponding terminal by a controller/render backlog.
+    void boundary(Round round,const QString& reason,Clock::time_point now)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!round.valid() || stopping || (session && session!=round.measurementSession)) return;
+        if (lastBoundary<round) {
+            lastBoundary=round; boundaryAt=now; boundaryReason=reason;
         }
+        if (auto* box=lookup(round); box && !box->end && box->closingReason.isEmpty()) {
+            box->life.close(now);
+            box->closingReason=reason;
+        }
+        cv.notify_one();
+    }
+
+    void miss(Round round,bool terminal) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (session && session!=round.measurementSession) return;
+        if (auto* box=lookup(round);box && !box->end) {
+            ++box->dropped;
+            if (terminal) close(*box,Clock::now(),QStringLiteral("terminal_unavailable"));
+        } else if (terminal) sealedThrough=std::max(sealedThrough,round);
+        else missed=round;
+        cv.notify_one();
+    }
+
+    static Result rejected(const RoundInfo& info, const QString& why) {
+        Result result;
+        result.round=info.round; result.config=info.config; result.directory=info.directory;
+        result.instance=info.instance; result.reason=why;
+        result.inputFrames=result.droppedInputFrames=1;
+        for(auto& t:result.tracks) t.error=why;
+        return result;
+    }
+
+    bool submit(RoundInfo info,Images images,bool terminal)
+    {
+        std::optional<Images> replaced;
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto when=info.start;
+        if (stopping || disabled || exited || (session && session!=info.round.measurementSession))
+            return false;
+        auto* box=lookup(info.round);
+        if (box) {
+            expire(*box,when);
+            if (box->end) return false;
+        } else {
+            auto* newest=next ? &*next : front ? &*front : nullptr;
+            if (info.round<=sealedThrough || info.round<lastBoundary ||
+                (newest && info.round<newest->info.round)) return false;
+            info.instance=++serial;
+            if (info.round==lastBoundary && when>=boundaryAt+RingVideoDeadline::grace) {
+                sealedThrough=std::max(sealedThrough,info.round);
+                lock.unlock();
+                report(rejected(info,QStringLiteral("input_after_deadline")));
+                return false;
+            }
+            if (newest && !newest->end && newest->closingReason.isEmpty())
+                close(*newest,when,QStringLiteral("next_round"));
+            if (next) {
+                // The two slots include an encoder currently in Finalize.
+                // Reject this whole third round once, never silently restart
+                // halfway through it or charge its loss to the previous slot.
+                sealedThrough=std::max(sealedThrough,info.round);
+                lock.unlock();
+                cv.notify_one();
+                report(rejected(info,QStringLiteral("video_round_queue_full")));
+                return false;
+            }
+            auto& slot=front ? next : front;
+            slot.emplace();
+            box=&*slot;
+            box->info=std::move(info);
+            box->life.start=box->life.last=when;
+            if (box->info.round==missed) ++box->dropped;
+            if (box->info.round==lastBoundary) {
+                box->life.close(boundaryAt);
+                box->closingReason=boundaryReason;
+            }
+        }
+        if (!box->life.accept(when)) { expire(*box,when); cv.notify_one(); return false; }
+        ++box->inputFrames;
+        if (terminal) {
+            box->terminal=std::move(images);
+            close(*box,when,QStringLiteral("terminal_frame"));
+        } else {
+            replaced=std::move(box->latest);
+            if (replaced) ++box->overwritten; // expected latest-wins previews
+            box->latest=std::move(images);
+        }
+        lock.unlock();
+        cv.notify_one();
+        return true;
+    }
+
+    void seal(const QString& reason,bool shutdown=false,bool disable=false) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto* slot:{&front,&next})
+            if (*slot) close(**slot,Clock::now(),reason);
+        stopping|=shutdown; disabled|=disable;
+        cv.notify_one();
+    }
+
+    void releaseFront() {
+        front=std::move(next); next.reset(); draining=false;
+    }
+
+    void abortWorker() {
+        std::optional<Inbox> a,b;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping=true;
+            a=std::move(front); b=std::move(next);
+            front.reset(); next.reset();
+        }
+        for(auto* slot:{&a,&b}) if(*slot)
+            report(rejected((*slot)->info,QStringLiteral("worker_exception_unconfirmed")));
     }
 
     void run()
     {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
         std::optional<MediaFoundation> mf;
         std::optional<Recording> recording;
         for (;;) {
@@ -574,40 +651,49 @@ struct RingVideoRecorder::State {
             Clock::time_point cutoff;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                if (recording) {
-                    cv.wait_until(lock, recording->nextWake(), [this] { return front->end.has_value(); });
-                } else {
-                    cv.wait(lock, [this] { return front || stopping || disabled; });
+                for (;;) {
+                    if (!front) {
+                        if (stopping) return;
+                        cv.wait(lock);
+                        continue;
+                    }
+                    const auto now=Clock::now();
+                    expire(*front,now);
+                    if (next) expire(*next,now);
+                    const auto due=front->life.expires();
+                    auto wake=due;
+                    if (recording && front->life.boundary==RingVideoDeadline::Time::max())
+                        wake=std::min(wake,recording->nextWake());
+                    if (!recording || front->end || wake<=now) break;
+                    cv.wait_until(lock,wake);
                 }
-                if (!front) {
-                    retiring = true;
-                    return;
-                }
-                cutoff = Clock::now();
+                cutoff=std::max(front->info.start,front->life.cutoff(Clock::now()));
+                batch.info=front->info;
+                batch.latest=std::exchange(front->latest,std::nullopt);
                 if (front->end) {
-                    batch = popFront();
-                } else {
-                    batch.info = front->info;
-                    batch.latest = std::exchange(front->latest, std::nullopt);
+                    batch.terminal=std::exchange(front->terminal,std::nullopt);
+                    batch.end=front->end;
+                    batch.inputFrames=front->inputFrames;
+                    batch.dropped=front->dropped;
+                    batch.overwritten=front->overwritten;
+                    draining=true;
                 }
             }
-
+#ifdef RING_VIDEO_RECORDER_TEST
+            if(batch.info.failPhase==4) throw VideoFailure{QStringLiteral("worker_exception")};
+#endif
             try {
                 if (!recording) {
                     recording.emplace(batch.info);
                     if (!mf) {
                         mf.emplace();
-                        try {
-                            mf->start(simulateMissingMf);
-                        } catch (...) {
-                            mf.reset();
-                            throw;
-                        }
+                        try { mf->start(simulateMissingMf); }
+                        catch (...) { mf.reset(); throw; }
                     }
-                    recording->open(batch.info, *mf);
+                    recording->open(batch.info,*mf);
                 }
                 if (batch.latest) recording->cache(*batch.latest);
-                recording->writeDue(*mf, batch.end ? batch.end->when : cutoff);
+                recording->writeDue(*mf,batch.end ? batch.end->when : cutoff);
                 if (batch.terminal && recording->hasWriter()) {
                     recording->cache(*batch.terminal);
                     if (recording->hasWriter()) recording->writeNext(*mf);
@@ -619,22 +705,19 @@ struct RingVideoRecorder::State {
                 if (!recording) throw;
                 recording->fail(QStringLiteral("record_video_exception"));
             }
-
             if (!batch.end && !recording->hasWriter()) {
-                // Both channels failed. Report once per round and keep accepting
-                // future rounds. The failed round cannot reopen on each preview.
-                Inbox failed;
-                {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    sealedThrough = std::max(sealedThrough, front->info.round);
-                    failed = popFront();
-                }
-                failed.end = RoundEnd{Clock::now(), QStringLiteral("recording_failed")};
-                batch = std::move(failed);
+                std::lock_guard<std::mutex> lock(mutex);
+                close(*front,Clock::now(),QStringLiteral("recording_failed"));
+                batch=*front;
+                draining=true;
             }
             if (batch.end) {
-                auto result = recording->finish(batch, *batch.end);
+                auto result=recording->finish(batch,*batch.end);
                 recording.reset();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    releaseFront();
+                }
                 report(std::move(result));
             }
         }
@@ -644,124 +727,131 @@ struct RingVideoRecorder::State {
 #ifdef RING_VIDEO_RECORDER_TEST
 bool RingVideoRecorder::verifyCapacityReceipts()
 {
-    // Deterministic: no worker can drain a slot until the test releases it.
     Result rejected;
-    int reports = 0;
-    State state([&](Result r) { ++reports; rejected = std::move(r); }, false);
-    const auto add = [&](std::uint64_t n, bool final) {
-        state.submit({{1,n}, {}, {}, {}, Clock::now()}, {}, final);
+    int reports=0;
+    State state([&](Result r) { ++reports; rejected=std::move(r); });
+    const auto add=[&](std::uint64_t n,bool final) {
+        return state.submit({{1,n},{},{},{},Clock::now()},{},final);
     };
-    add(0, false); add(1, false); add(2, false); add(2, true); add(2, true);
-    if (reports != 1 || rejected.round != Round{1,2} || rejected.saved() ||
-        rejected.droppedInputFrames != 2 || state.next->dropped) return false;
-    add(3, false);
-    state.popFront();
-    add(3, true);
-    if (reports != 1 || state.next->info.round != Round{1,3} ||
-        state.next->inputFrames != 2 || state.next->dropped != 1) return false;
-    add(4, false);
-    state.seal({1,4}, QStringLiteral("timeout_boundary"));
-    return reports == 2 && rejected.round == Round{1,4} && rejected.droppedInputFrames == 1;
+    add(0,false);
+    state.boundary({1,0},QStringLiteral("count"),Clock::now());
+    add(1,false); add(2,false); add(2,true); add(2,true);
+    if (reports!=1 || rejected.round!=Round{1,2} || rejected.saved() ||
+        rejected.droppedInputFrames!=1 || state.next->dropped) return false;
+    if (!add(0,true) || !state.front->terminal || add(0,true)) return false;
+    state.releaseFront();
+    state.seal(QStringLiteral("recording_disabled"),false,true);
+    state.disabled=false;
+    return !add(1,false) && !add(2,true) && add(3,true);
+}
+void RingVideoRecorder::injectFailure(int phase,int track,int stallMs) {
+    m_state->failPhase=phase; m_state->failTrack=track; m_state->stallMs=stallMs;
 }
 #endif
 
-RingVideoRecorder::RingVideoRecorder(Completion completion) : m_completion(std::move(completion)) {}
+RingVideoRecorder::RingVideoRecorder(Completion completion)
+    :m_completion(std::move(completion)),m_state(std::make_shared<State>(m_completion)) {}
 
 RingVideoRecorder::~RingVideoRecorder()
 {
-    if (!m_state) return;
     requestShutdown();
     {
-        const std::lock_guard<std::mutex> lock(m_state->completionMutex);
-        m_state->completion = {};
+        std::lock_guard<std::mutex> lock(m_state->completionMutex);
+        m_state->completion={};
     }
-    // The worker owns its state and Media Foundation handles even if a blocked
-    // system call outlives the GUI's shutdown grace.
-    if (m_worker.joinable()) m_worker.detach();
+    if (m_worker.joinable()) {
+        if (stopped()) m_worker.join();
+        else m_worker.detach(); // self-owned state, no callbacks to the destroyed GUI
+    }
 }
 
-void RingVideoRecorder::setConfig(const RingVideoConfig& config)
-{
-    if (m_state && m_config.enabled != config.enabled) {
-        if (config.enabled) m_state->enable();
-        else m_state->seal({}, QStringLiteral("recording_disabled"), false, true);
+void RingVideoRecorder::setConfig(const RingVideoConfig& config) {
+    if (!config.enabled) m_state->seal(QStringLiteral("recording_disabled"),false,true);
+    else {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        m_state->disabled=false;
     }
-    m_config = config.normalized();
+    m_config=config.normalized();
 }
 
-void RingVideoRecorder::submitFrame(Round round, const QString& directory, const QString& suffix,
-                                   const QImage& img532, const QImage& img1064, bool roundComplete)
+RingVideoRecorder::BoundarySink RingVideoRecorder::boundarySink() const {
+    return [weak=std::weak_ptr<State>(m_state)](Round round,const QString& reason,Time now) {
+        if(auto s=weak.lock()) s->boundary(round,reason,now);
+    };
+}
+
+void RingVideoRecorder::beginMeasurement(quint64 session) {
+    m_state->seal(QStringLiteral("session_changed"));
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    m_state->session=session;
+}
+
+void RingVideoRecorder::missFrame(Round round,bool terminal) {
+    m_state->miss(round,terminal);
+}
+
+QString RingVideoRecorder::status() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (!m_config.enabled) return QStringLiteral("录像未开启");
+    const auto* box=m_state->next ? &*m_state->next : m_state->front ? &*m_state->front : nullptr;
+    if (!box) return QStringLiteral("录像：等待保存、成像和有效输入");
+    if (box->end || !box->closingReason.isEmpty()) return QStringLiteral("录像：封口中");
+    return box->info.partial ? QStringLiteral("录像中（部分轮）") : QStringLiteral("录像中");
+}
+
+bool RingVideoRecorder::submitFrame(Round round,const QString& directory,const QString& suffix,
+                                    const QImage& img532,const QImage& img1064,bool roundComplete,
+                                    bool partialStart)
 {
-    if (!m_config.enabled || directory.isEmpty() || img532.isNull() || img1064.isNull() ||
-        !round.valid() || m_shutdownRequested || m_threadStartFailure == round) return;
-    RoundInfo info{round, directory, suffix, m_config, Clock::now()};
-    if (m_state && stopped()) {
-        m_worker.detach();
-        m_state.reset();
+    if (!m_config.enabled || !round.valid() || m_shutdownRequested || m_threadStartFailure==round)
+        return false;
+    if (directory.isEmpty() || img532.isNull() || img1064.isNull()) {
+        missFrame(round,roundComplete);
+        return false;
     }
-    if (!m_state) {
-        try {
-            bool simulateMissingMf = false;
+    RoundInfo info{round,directory,suffix,m_config,Clock::now()};
+    info.partial=partialStart;
 #ifdef RING_VIDEO_RECORDER_TEST
-            simulateMissingMf = m_simulateMissingMf;
+    info.failPhase=m_state->failPhase; info.failTrack=m_state->failTrack; info.stallMs=m_state->stallMs;
 #endif
-            auto state = std::make_shared<State>(m_completion, simulateMissingMf);
-            m_worker = std::thread([state] {
-                try {
-                    state->run();
-                } catch (...) {
-                    // Keep the application alive even if the worker cannot
-                    // continue after an unexpected runtime failure.
-                }
+    if (!m_worker.joinable()) {
+        try {
+#ifdef RING_VIDEO_RECORDER_TEST
+            m_state->simulateMissingMf=m_simulateMissingMf;
+#endif
+            m_worker=std::thread([state=m_state] {
+                try { state->run(); } catch (...) { state->abortWorker(); }
                 {
-                    const std::lock_guard<std::mutex> lock(state->mutex);
-                    state->exited.store(true, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->exited.store(true,std::memory_order_release);
                 }
                 state->cv.notify_all();
             });
-            m_state = std::move(state);
         } catch (...) {
-            m_threadStartFailure = round;
-            Result result;
-            result.round = round;
-            result.config = m_config;
-            result.directory = directory;
-            result.reason = QStringLiteral("worker_start_failed");
-            result.inputFrames = 1;
-            for (auto& track : result.tracks) track.error = result.reason;
-            if (m_completion) m_completion(std::move(result));
-            return;
+            m_threadStartFailure=round;
+            if (m_completion) m_completion(State::rejected(info,QStringLiteral("worker_start_failed")));
+            return false;
         }
     }
-    if (!stopped()) m_state->submit(std::move(info), {img532, img1064}, roundComplete);
+    return m_state->submit(std::move(info),{img532,img1064},roundComplete);
 }
-
-void RingVideoRecorder::finalizeRound(Round round)
-{
-    if (m_state && round.valid()) m_state->seal(round, QStringLiteral("timeout_boundary"));
+void RingVideoRecorder::finalizeRound(Round round) {
+    boundarySink()(round,QStringLiteral("timeout_boundary"),Clock::now());
 }
-
-void RingVideoRecorder::finalizeActive(const QString& reason)
-{
-    if (m_state) m_state->seal({}, reason);
-}
-
-void RingVideoRecorder::requestShutdown()
-{
+void RingVideoRecorder::finalizeActive(const QString& reason) { m_state->seal(reason); }
+void RingVideoRecorder::requestShutdown() {
     if (m_shutdownRequested) return;
-    m_shutdownRequested = true;
-    if (m_state) m_state->seal({}, QStringLiteral("window_closed"), true);
+    m_shutdownRequested=true;
+    m_state->seal(QStringLiteral("window_closed"),true);
 }
-
-bool RingVideoRecorder::stopped() const
-{
-    return !m_state || m_state->exited.load(std::memory_order_acquire);
+void RingVideoRecorder::markShutdownTimeout() { m_state->timedOut=true; }
+bool RingVideoRecorder::stopped() const {
+    return !m_worker.joinable() || m_state->exited.load(std::memory_order_acquire);
 }
-
-bool RingVideoRecorder::shutdown(int timeoutMs)
-{
+bool RingVideoRecorder::shutdown(int timeoutMs) {
     requestShutdown();
-    if (!m_state) return true;
     std::unique_lock<std::mutex> lock(m_state->mutex);
-    return m_state->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] { return stopped(); });
+    const bool done=m_state->cv.wait_for(lock,std::chrono::milliseconds(timeoutMs),[this]{return stopped();});
+    if (!done) markShutdownTimeout();
+    return done;
 }

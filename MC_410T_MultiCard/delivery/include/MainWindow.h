@@ -3,6 +3,7 @@
 #include "TimeoutPresentation.h"
 #include "RingPngWriter.h"
 #include "RingVideoConfig.h"
+#include "RingVideoRecorder.h"
 
 #include <QMainWindow>
 #include <QTimer>
@@ -432,6 +433,12 @@ private:
                               const QImage& image1064, bool roundComplete);
     void finalizeRingVideo(const QString& reason);
     RingVideoConfig m_ringVideoConfig;
+    std::shared_ptr<RingVideoRecorder::SourceEdges> m_videoEdges;
+    QLabel* m_videoStatus=nullptr;
+    paimage::RoundIdentity m_videoPartial, m_videoWaitThrough, m_videoMissed;
+    quint64 m_videoEpoch=0;
+    void updateVideoStatus();
+    void markVideoCutIn();
     std::unique_ptr<RingVideoRecorder> m_ringVideoRecorder;
     paimage::RoundIdentity m_ringVideoDirectoryRound;
     quint64 m_ringVideoDirectoryRequest = 0;

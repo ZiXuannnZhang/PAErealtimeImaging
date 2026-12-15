@@ -197,7 +197,7 @@ QImage gradient(int width, int height, int level)
 
 std::array<Decoded, 2> checkPair(Decoder& decoder, const Result& result)
 {
-    if (!result.saved())
+    if (!result.publishedPair())
         throw std::runtime_error(QStringLiteral("video failed: [%1] [%2]").arg(
             result.tracks[0].error, result.tracks[1].error).toStdString());
     QDir directory(result.directory);
@@ -357,6 +357,8 @@ void verifyRoundRoutingAndPressure(Decoder& decoder, const QTemporaryDir& work)
             coordinator.currentGeneration() == count.newSessionGen, "quiet immutable binding lookup");
     require(coordinator.resolveRound(5, 2).failed && events == beforePeek + 1,
             "video lookup suppressed the authoritative missing-binding diagnostic");
+    recorder.boundarySink()({5,0},"count_boundary",Clock::now());
+    std::this_thread::sleep_for(80ms);
     recorder.submitFrame({5, 0}, QDir(old).filePath("recon_png"), {}, terminal, terminal, true);
     recorder.submitFrame({5, 1}, QDir(next).filePath("recon_png"), {}, terminal, a, false);
     recorder.finalizeRound({5, 1});
@@ -376,11 +378,63 @@ void verifyRoundRoutingAndPressure(Decoder& decoder, const QTemporaryDir& work)
     recorder.submitFrame({5, 2}, work.filePath("disable-while-active/recon_png"), {}, a, a, false);
     recorder.setConfig({false, 960, 30});
     const auto disabled = receipts.wait(2);
-    require(disabled.reason == "recording_disabled" && recorder.shutdown(3000), "disable did not close the round");
+    require(!nextResult.saved() && !nextResult.terminal,"missing terminal must be partial");
+    require(disabled.reason == "recording_disabled" && !disabled.saved() && recorder.shutdown(3000),
+            "disable did not close the round");
     checkPair(decoder, disabled);
     std::cout << "PASS " << oldResult.overwrittenInputFrames
               << " coalesced previews under 2000 submissions, late CountBoundary terminal kept its old directory, "
                  "next-round config, timeout seal and disable seal confirmed\n";
+}
+void verifyEndConditions(Decoder& decoder,const QTemporaryDir& work)
+{
+    const auto a=gradient(640,640,20), b=gradient(640,640,180);
+    for (int mode=0;mode<=4;++mode) {
+        Receipts receipts;
+        RingVideoRecorder recorder(receipts.callback());
+        recorder.setConfig({true,640,24});
+        recorder.beginMeasurement(8);
+        auto notify=recorder.boundarySink();
+        const Round id{8,0};
+        const auto folder=work.filePath(QString("end-%1").arg(mode));
+        require(recorder.submitFrame(id,folder,{},a,a,false,mode==3),"admit end test");
+        notify({7,0},"old_session",Clock::now());
+        if (mode==0) notify(id,"imaging_input_limit",Clock::now());
+        if (mode==1) recorder.missFrame(id,true);
+        if (mode==2) {
+            recorder.setConfig({false,640,24}); recorder.setConfig({true,640,24});
+            require(!recorder.submitFrame(id,folder,{},b,b,true),"same round may not reopen");
+        }
+        if (mode==3) require(recorder.submitFrame(id,folder,{},b,b,true),"partial terminal");
+        // mode 4 has no boundary or next input: only the independent idle cap.
+        auto r=receipts.wait();
+        require(r.publishedPair() && !r.saved() && r.instance && r.round==id,"partial pair misclassified");
+        require(r.tracks[0].duration100ns==r.tracks[0].frames*10000000/24,"receipt PTS");
+        if(mode==0) require(r.reason=="imaging_input_limit" && r.wallDurationMs<1000,"gate moved cutoff");
+        if(mode==4) require(r.reason=="idle_limit" && r.wallDurationMs<=8000,"missing idle cap");
+        checkPair(decoder,r);
+        require(recorder.shutdown(3000),"partial shutdown");
+    }
+    for (int phase=1;phase<=5;++phase) {
+        Receipts receipts;
+        RingVideoRecorder recorder(receipts.callback());
+        recorder.setConfig({true,640,24});
+        recorder.injectFailure(phase,0,phase==5 ? 3400 : 0);
+        recorder.submitFrame({9,0},work.filePath(QString("fail-%1").arg(phase)),{},a,b,true);
+        if (phase==5) require(!recorder.shutdown(3000),"blocked WriteSample false shutdown confirmation");
+        auto r=receipts.wait();
+        if (phase<=4) require(!r.saved() && !r.publishedPair(),"failed pair marked saved");
+        if (phase==5) require(!r.saved() && r.unconfirmed,"late completion hid grace timeout");
+        if (phase<=3) {
+            require(r.tracks[1].published && !r.tracks[0].published,"other track lost");
+            decoder.decode(r.tracks[1],r.config);
+        }
+        if (phase==3) require(r.tracks[0].finalized && QFile::exists(r.tracks[0].retainedTemp),
+                              "MoveFile-only failure lost finalized temp");
+        if (phase==2) require(!r.tracks[0].finalized,"Finalize failure marked finalized");
+        require(recorder.shutdown(3000),"failure cleanup");
+    }
+    std::cout<<"PASS gate/idle/terminal loss, old source, mid-start, disable, write/finalize/move, worker failure and shutdown grace\n";
 }
 } // namespace
 
@@ -398,6 +452,7 @@ int main(int argc, char** argv)
         verifyWallClock(decoder, work, 30);
         verifyWallClock(decoder, work, 60);
         verifyRoundRoutingAndPressure(decoder, work);
+        verifyEndConditions(decoder,work);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL ring_video_recorder_test: " << error.what() << '\n';
