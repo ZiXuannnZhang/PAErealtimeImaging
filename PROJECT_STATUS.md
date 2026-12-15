@@ -20,17 +20,15 @@
 
 - 便携：在 `b8f7ba2` 用 Debian GCC 14.2、C++17、`-O1 -fsanitize=undefined -fno-sanitize-recover=all` 重编运行 11/11 通过，无 UBSan 报警，构建残留 3 条既有未使用参数/局部变量和缩进警告。环形组块、UI 状态、FBP 结算、保存与生命周期证据、显示映射、分数延迟，加上 `paimage_core` 的采集、转换、控制、队列、物理归一化五项；其中有 879 组双轮控制前缀、12 组收包和 112 组 FBP 组件回放。这不是 Windows 线程或实际 GPU 验收。
 - Windows：Qt 6.8 / MinGW，回环 UDP、真实 Media Foundation 编解码和本机 CUDA 合成输入。未更改算法或重编 CUDA 内核；旧 import lib 缺少所需符号，测试用匹配 DLL 重新生成导入库。构建期间工具链辅助进程受限，使用增量续编及单独部署 Qt 依赖；这不是异机部署验收。
-  - `b8f7ba2`：控制器默认与 `--lifecycle-recovery` 串行通过（4.57 s、16.17 s）；测量事务、生产触发缺口及停监听、HostOutput、FileSaver、目录协调、Count 绑定均通过。其中 Count 绑定取同提交一次完整结束的记录（2.71 s），不把另一次中断的重跑当成通过。
+  - `b8f7ba2`：控制器默认与 `--lifecycle-recovery` 串行通过（4.57 s、16.17 s）；测量事务、生产触发缺口及停监听、HostOutput、FileSaver、目录协调、Count 绑定均通过。其中 Count 绑定两次完整记录为 2.71 s 和 1.75 s，另一次被中断的重跑不计。
   - `b8f7ba2`：MainWindow 串行 6/6 通过：默认启动与重启 46.62 s、监听重启与 PNG 15.15 s、操作日志 0.30 s、迟到终帧 0.58 s、预览压力 1.78 s、PNG 关窗 31.35 s。
-  - `6dbbc84`：`ring_fbp_service_test --two-channels` 和 `ring_video_recorder_test` 已通过；后续 `b8f7ba2` 仅修改控制器测试及其条件编译的故障注入，这两个用例及其生产实现不变。此处只记已经取得回执的提交，不视为全套 CTest 通过。
+  - `6dbbc84`：`ring_fbp_service_test --two-channels` 和 `ring_video_recorder_test` 已通过；后续 `b8f7ba2` 仅修改控制器测试及其条件编译的故障注入。切到 `b8f7ba2` 后重跑这两个依赖未变的 `6dbbc84` 测试目标，双通道融合通过（0.98 s），录像程序退出码 0（15 组双轨解码及压力、异常恢复、迟到终帧）。控制器及主窗口在 `b8f7ba2` 重编。这是选定用例，不等于全套 CTest 通过。
   - 曾并行占用本机 IPC：控制器出现 `Address in use`，UI 默认启动也曾出现“环形成像配置发送失败”，后者没有单独证实根因。分开运行后上述两项均在 `b8f7ba2` 通过。
 - 复跑入口：主工程开启 `BUILD_MAINWINDOW_START_TEST=ON`，构建配套 `ImagingSvc` 和 `mainwindow_start_integration_test`；另配置 `MC_410T_MultiCard/delivery/tests`，按构建规范指定本机 CUDA 依赖，确保测试副本中的服务和 DLL 匹配。各启动用例共享本机端口 5555、采集端口或映射名，请勿同时运行两个 CTest 或生产程序。分别在两处构建目录串行运行（先把 `$uiBuild`、`$testsBuild` 设为对应的构建目录；用 `ctest -N` 确认用例已注册）：
 
 ```powershell
 ctest --test-dir "$uiBuild" --output-on-failure -j1 -R '^mainwindow_'
-ctest --test-dir "$testsBuild" --output-on-failure -j1 -R '^(auto_save_round_coordinator|measurement_session_transaction|paimage_host_output|paimage_production_gap|filesaver_round_boundary|count_boundary_save_binding|ring_video_recorder|ring_fbp_service|ring_fbp_fusion_two_channel|ring_fbp_controller|ring_fbp_recovery|ring_lifecycle_evidence)_test
-
-**仍待设备核对**：实际单/多卡的 K=0、1、3 控制前缀、16 位回绕、换向、首扫描缺失、全部可见前缀之前的盲区，以及独立硬件轮标记和激光波长同步。没有这些证据就不能把软件相对顺序写成物理首触发已证。另待压力与长期运行、异机、真实断线、关窗、录像和原始尾迹对照；不能由软件回放断定旧设备“约 140 次刷新”的根因。后续交付须在准确目标提交重新 configure 与配套构建，按 [BUILD_STANDARD.md](BUILD_STANDARD.md) 核查 BuildIdentity、依赖和设备条件。
+ctest --test-dir "$testsBuild" --output-on-failure -j1 -R '^(auto_save_round_coordinator|measurement_session_transaction|paimage_host_output|paimage_production_gap|filesaver_round_boundary|count_boundary_save_binding|ring_video_recorder|ring_fbp_service|ring_fbp_fusion_two_channel|ring_fbp_controller|ring_fbp_recovery|ring_lifecycle_evidence)_test$'
 ```
 
 - 特殊用例：`--video-late-terminal` 用模拟控制器缓冲走真实 Qt 渲染和视频编码；`--listener-restart-png` 使用回环 UDP 配套真实服务，检查监听重启、原始文件与 PNG；`--lifecycle-recovery` 增设带测试宏的独立子进程，在真实共享内存 ACK 后注入快照失败并抑制致命报文，检查退出码 73 及随后生产服务重新启动。生产服务不提供故障注入开关。
