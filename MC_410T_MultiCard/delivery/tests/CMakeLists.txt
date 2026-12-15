@@ -491,7 +491,7 @@ if(WIN32)
         ../src/FramePublisher.cpp ../include/FramePublisher.h)
     target_include_directories(count_boundary_save_binding_test PRIVATE ../include)
     target_compile_definitions(count_boundary_save_binding_test PRIVATE
-        WIN32_LEAN_AND_MEAN NOMINMAX)
+        WIN32_LEAN_AND_MEAN NOMINMAX FILESAVER_TEST_SEAM)
     target_link_libraries(count_boundary_save_binding_test PRIVATE paimage_socket Qt6::Core Qt6::Gui)
     add_test(NAME count_boundary_save_binding_test COMMAND count_boundary_save_binding_test)
     add_executable(paimage_trace_bundle_test paimage_trace_bundle_test.cpp

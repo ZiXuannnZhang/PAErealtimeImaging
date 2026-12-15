@@ -455,6 +455,7 @@ private:
 
     // ══ 自动保存会话代（物理边界协调器）══════════════════════════
     paimage::AutoSaveRoundCoordinator m_autoSaveCoordinator;
+    std::atomic<std::uint64_t> m_autoSaveActive{0};
 
     std::vector<std::unique_ptr<MultiPortReceiver>> m_receivers;
 

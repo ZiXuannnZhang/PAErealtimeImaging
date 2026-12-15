@@ -21,7 +21,7 @@ SocketReceiver::SocketReceiver(Config c,std::vector<Endpoint> e,Endpoint feedbac
  :config_(c),endpoints_(std::move(e)),feedback_(std::move(feedback)),targets_(std::move(targets)),trace_(trace),timing_(timing),loopLog_(loopLog),
   core_(c,std::move(card),std::move(sync),[this](const Observation& o){if(trace_){TraceRecord r;
       r.monotonicNs=o.time;r.session=session_.load();r.correlation=o.firstIngressId?o.firstIngressId:correlation_;r.threadId=GetCurrentThreadId();
-      r.card=std::int16_t(o.card);r.trigger=o.trigger;r.packet=o.packet;r.value=o.count;r.stage=2;r.reason=std::uint8_t(o.decision);trace_->push(r);}if(observationSink)observationSink(o);}){}
+      r.card=std::int16_t(o.card);r.trigger=o.trigger;r.packet=o.packet;r.value=o.count;r.stage=2;r.reason=std::uint8_t(o.decision);trace_->push(r);}if(rawGapSink)rawGapSink(o);if(observationSink)observationSink(o);}){}
 SocketReceiver::~SocketReceiver(){stop();}
 void SocketReceiver::timing(TimingKind kind,Time start,Time end,int card,std::uint16_t port,
     std::uint32_t value0,std::uint32_t value1,std::uint64_t correlation,std::uint16_t flags,bool force)noexcept{

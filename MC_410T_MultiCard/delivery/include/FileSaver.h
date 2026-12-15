@@ -7,6 +7,7 @@
 #include <optional>
 #include "DataTypes.h"
 #include "RoundIdentity.h"
+#include "PaimageAcquisition/RawSaveAudit.h"
 #include "third_party/concurrentqueue.h"
 
 // Low-frequency observability for file rollovers. Distinguishes capacity
@@ -86,6 +87,8 @@ public:
     // routing, batching and float16 conversion as the historical run() path.
     bool consumeTriggerGroup(const TriggerGroupPtr& group);
     void sealRound(paimage::RoundIdentity identity);
+    void setWriteAudit(paimage::RawAuditPtr audit) { m_writeAudit=std::move(audit); }
+    bool pairOpen() const { return m_fileChannelA || m_fileChannelB; } // worker/after fence only
     void serviceCloseRequest();
     SaveResult suspendForSourceRestart();
     void failSaveCallback();
@@ -207,6 +210,7 @@ private:
     std::vector<uint16_t> m_writeAccumA;
     std::vector<uint16_t> m_writeAccumB;
     int m_accumTriggers = 0;
+    paimage::RawAuditPtr m_writeAudit, m_accumAudit; // sole save worker
 
     // 将积累缓冲写入当前打开的文件并清空。
     // 返回 false = 本次刷盘失败（IO错误或短写），已把 A/B 双双回退到本次刷盘

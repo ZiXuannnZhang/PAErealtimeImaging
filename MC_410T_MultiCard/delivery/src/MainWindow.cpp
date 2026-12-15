@@ -2443,7 +2443,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         ui->btnStartMeasure->setProperty("state", QVariant());
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
         ui->btnStartMeasure->style()->polish(ui->btnStartMeasure);
-        logMessage(QString("测量会话已停止：%1").arg(sessionId));
+        logMessage(QString("STOP 已发送，本机已停止接收：%1（非硬件停机或原始写盘确认）").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
             this, [this](const QString& sessionId, const QString& reason) {

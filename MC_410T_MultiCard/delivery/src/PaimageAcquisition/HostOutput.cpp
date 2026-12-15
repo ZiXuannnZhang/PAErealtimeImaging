@@ -35,6 +35,7 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
      frontendImagingGateClosedSink_(std::move(frontendImagingGateClosedSink)) {
     if(processors_.size()!=savers_.size())throw std::invalid_argument("host card mapping");
     activeAssemblies_.resize(processors_.size());
+    auditCards_.resize(savers_.size());
     tails_.resize(processors_.size());cardSaveRounds_.resize(processors_.size());
     if(logicalTriggersPerRound){
         normalizer_=std::make_unique<PhysicalRoundNormalizer>(logicalTriggersPerRound,
@@ -59,6 +60,8 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
                     ? saveSessionResolver_(event.measurementSession, event.roundGeneration - 1) : 0;
                 if (observer) observer(event);
                 if (canFail && saveBoundaryFaulted_()) failSaveBoundary(event, oldGeneration);
+                else if (event.kind==PhysicalRoundEvent::Kind::CountBoundary &&
+                         !failedBoundary_ && sourceSaveRequest_) countBoundary(event);
             });
         normalizer_->setTimeoutResetSec(physicalRoundTimeoutSec);
         normalizer_->setStartupFilterTriggerCount(startupFilterTriggerCount);
@@ -86,8 +89,8 @@ void HostOutput::stop()
 void HostOutput::requestStop()
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
-    cancelTailState(true);
-    expireFailedBoundary(0, nullptr, true);
+    finishCapture(configurationRestart_.load() ? "reconfigure" : "listener");
+    captureSession_=0;
     sourceSaveRequest_.reset();
     workers_.requestStop();
 }
@@ -99,16 +102,159 @@ void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t in
         if(s.measurementSession==session && s.currentPhysicalDistinctCount)
             a.round={session,s.roundGeneration};}
 }
-void HostOutput::sealCard(int card,RoundIdentity round){
-    workers_.enqueueSaveBarrier([this, card, round] {
-        try { savers_.at(card)->sealRound(round); }
-        catch (...) { savers_.at(card)->failSaveCallback(); }
+void HostOutput::beginCapture(const PhysicalRoundNormalizer::Snapshot& s)
+{
+    if (!captureSession_ || !normalizer_ || !sourceSaveRequest_) return;
+    for (int c=0;c<int(auditCards_.size());++c) {
+        auto& slot=auditCards_[c];
+        slot={};
+        slot.scope=std::make_shared<RawSaveScope>();
+        slot.scope->sink=sourceSaveRequest_->audit;
+        slot.scope->capture=captureId_;
+        slot.scope->session=captureSession_;
+        slot.scope->card=c;
+        slot.first={captureSession_,s.roundGeneration};
+        slot.partial=s.currentPhysicalDistinctCount!=0;
+        if (slot.partial) slot.scope->publish({slot.first,c,captureId_,{},"partial_start",{}});
+    }
+}
+
+void HostOutput::finishCapture(const char* reason)
+{
+    // An expired failed tail can release deferred stop/restart controls.
+    // Queue them only after fencing the old capture.
+    auto controls=std::move(deferredSaveControls_);
+    deferredSaveControls_.clear();
+    cancelTailState(true);
+    expireFailedBoundary(0,nullptr,true);
+    for (int c=0;c<int(auditCards_.size());++c) {
+        auto& slot=auditCards_[c];
+        if (!slot.scope) continue;
+        if (slot.count.valid()) sealCard(c,slot.count);
+        if (slot.open) {
+            const auto id=slot.open->round;
+            if (std::string(reason)!="measurement") slot.open->totals.partial=true;
+            sealCard(c,id);
+        }
+        auto scope=slot.scope;
+        const auto interruptions=slot.interruptions;
+        workers_.enqueueSaveBarrier([this,scope,interruptions,reason,c] {
+            auto& totals=scope->completed;
+            totals.add(scope->empty);
+            totals.interrupted+=interruptions;
+            totals.ioFault |= !savers_[c]->isSaving() || savers_[c]->pairOpen();
+            scope->publish({{scope->session,0},c,scope->capture,totals,reason,{}});
+        });
+        slot={};
+    }
+    for (auto& apply:controls) apply();
+}
+
+RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id)
+{
+    auto& slot=auditCards_.at(c);
+    if (!slot.scope || !id.valid() || id.measurementSession!=slot.scope->session ||
+        id<slot.first || (slot.sealed.valid() && id<=slot.sealed)) return {};
+    if (slot.open && slot.open->round<id) sealCard(c,slot.open->round);
+    if (slot.open && id<slot.open->round) return {};
+    if (!slot.open) {
+        slot.open=std::make_shared<RawSaveAudit>();
+        slot.open->scope=slot.scope;
+        slot.open->round=id;
+        auto& t=slot.open->totals;
+        t.variable=normalizer_->disableCountBoundary();
+        t.expected=t.variable ? 0 : normalizer_->configuredLogicalTriggersPerRound();
+        t.partial=slot.partial && slot.first==id;
+    }
+    return slot.open;
+}
+
+void HostOutput::observeSourceGap(const Observation& o)
+{
+    if (o.decision!=Decision::TriggerGap && o.decision!=Decision::StopTruncated &&
+        o.decision!=Decision::StopBufferedDiscard && o.decision!=Decision::StartupOverflow &&
+        o.decision!=Decision::StartFenceOverflow && o.decision!=Decision::ListenerActiveDiscard &&
+        o.decision!=Decision::ListenerBufferedDiscard) return;
+    std::lock_guard<std::mutex> lock(normalizationMutex_);
+    if (o.card<0 || o.card>=int(auditCards_.size()) || !auditCards_[o.card].scope) return;
+    // The source has no logical classification yet. Do not advance this
+    // card's seal because another card already crossed Count.
+    const auto& slot=auditCards_[o.card];
+    auto row=slot.open ? slot.open :
+        roundFor(o.card,{captureSession_,normalizerSnapshot().roundGeneration});
+    if (!row) { ++auditCards_[o.card].interruptions; return; }
+    if (o.decision==Decision::TriggerGap) row->totals.sourceGap+=o.count;
+    else ++row->totals.truncated;
+    row->warn(o.decision==Decision::TriggerGap ? "source_gap" : "source_truncated");
+}
+
+void HostOutput::countBoundary(const PhysicalRoundEvent& e)
+{
+    if(!e.roundGeneration) return;
+    const RoundIdentity old{e.measurementSession,e.roundGeneration-1};
+    for(int c=0;c<int(auditCards_.size());++c) {
+        closeCountBefore(c,old);
+        auto& slot=auditCards_[c];
+        if (!roundFor(c,old)) continue;
+        // Observer runs BEFORE pushCard of the triggering frame. Only a
+        // matching final admission, newer identity on THIS card, or bounded
+        // watermark may arm the worker close fence.
+        slot.count=old;
+        slot.deadline=boundaryObservedNs_+kSaveTailGraceNs;
+    }
+}
+void HostOutput::closeCountBefore(int c,RoundIdentity id)
+{
+    const auto pending=auditCards_[c].count;
+    if (pending.valid() && pending<id && !waitingForFailedCount(c,id)) sealCard(c,pending);
+}
+void HostOutput::expireCounts(Time now,const std::vector<Time>* watermarks)
+{
+    for (int c=0;c<int(auditCards_.size());++c) {
+        auto& slot=auditCards_[c];
+        const auto watermark=watermarks && c<int(watermarks->size()) ? (*watermarks)[c] : now;
+        if (slot.count.valid() && (watermark>slot.deadline || now>slot.deadline+kSaveTailGraceNs))
+            sealCard(c,slot.count);
+    }
+}
+void HostOutput::sealCard(int card,RoundIdentity round)
+{
+    auto& slot=auditCards_.at(card);
+    if (!slot.scope || !round.valid() || round<slot.first ||
+        (slot.sealed.valid() && round<=slot.sealed)) return;
+    auto row=roundFor(card,round);
+    if (!row) return;
+    slot.open.reset();
+    slot.sealed=round;
+    if (slot.count.valid() && slot.count<=round) slot.count={};
+    queueSeal(card,round,std::move(row));
+}
+void HostOutput::queueSeal(int card,RoundIdentity round,RawAuditPtr row)
+{
+    if (!row->totals.admitted) {
+        // Under a blocked writer, an endless succession of fully rejected
+        // short rounds must not create an unbounded secondary control FIFO.
+        // No write for this row can still be in flight.
+        if (row->totals.gap()) row->warn("no_admission");
+        row->scope->empty.add(row->totals);
+        row->scope->publish({round,card,row->scope->capture,row->totals,"round",{}});
+        return;
+    }
+    workers_.enqueueSaveBarrier([this,card,round,row=std::move(row)] {
+        auto* saver=savers_.at(card);
+        if (!row->fragment) {
+            try { saver->sealRound(round); }
+            catch (...) { saver->failSaveCallback(); }
+        }
+        row->totals.ioFault |= !saver->isSaving();
+        row->settle();
         updateSaveHealth(card);
     });
 }
 void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
     if(!event.roundGeneration)return;
     const RoundIdentity old{event.measurementSession,event.roundGeneration-1};
+    for (std::size_t c=0;c<auditCards_.size();++c) closeCountBefore(int(c),old);
     const Time cutoff=preBoundarySnapshot_.lastDistinctTriggerTimeNs+preBoundarySnapshot_.timeoutResetNs;
     for(std::size_t c=0;c<tails_.size();++c){
         // A newer Timeout seal would advance FileSaver's watermark past
@@ -233,7 +379,11 @@ void HostOutput::pushSaveFrame(const Frame& frame, const PhysicalRoundClassifica
     const RoundIdentity round{classification.measurementSession, classification.roundGeneration};
     if (!failedBoundary_) {
         if (closedFailedCountRound_.valid() && round.measurementSession == closedFailedCountRound_.measurementSession &&
-            round <= closedFailedCountRound_) return;
+            round <= closedFailedCountRound_) {
+            if (sourceSaveRequest_ && auditCards_[frame->card].scope)
+                ++auditCards_[frame->card].interruptions;
+            return;
+        }
         enqueueSaveFrame(frame, true);
         return;
     }
@@ -290,6 +440,7 @@ bool HostOutput::pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<
     const bool result = idleWatermark > 0 && normalizer_->timeoutBoundaryIfIdle(idleWatermark);
     if (!now) now = idleWatermark;
     finishTailSeals(now, cardWatermarks);
+    expireCounts(now,cardWatermarks);
     expireFailedBoundary(now, cardWatermarks);
     return result;
 }
@@ -310,6 +461,9 @@ void HostOutput::card(Frame f){
         const bool oldControl=classification.roundGeneration==t.round.roundGeneration &&
                               classification.decision==PhysicalTriggerDecision::OperationalStartupControl;
         if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl && (!token || oldControl)){
+            const RoundIdentity control{classification.measurementSession,classification.roundGeneration};
+            closeCountBefore(f->card,control);
+            if (auto row=roundFor(f->card,control)) ++row->totals.controls;
             // SourceCore::Decision::Timeout is a single-card packet assembly
             // timeout. It must never be promoted to a physical-round idle
             // boundary; only the normalizer's monotonic idle check owns that
@@ -440,19 +594,83 @@ void HostOutput::observe(Frame f,std::uint8_t stage,std::uint8_t reason,std::uin
         r.card=f->card;r.trigger=f->trigger;r.packet=f->basePacket;r.sourceIPv4=f->sourceIPv4;}
     trace_->push(r);
 }
-HostOutput::SaveTailOutcome HostOutput::enqueueSaveFrame(const Frame& frame, bool eligible)
+HostOutput::SaveTailOutcome HostOutput::enqueueSaveFrame(const Frame& frame,bool eligible)
 {
-    auto* card = sourceSaveRequest_ ? &sourceSaveRequest_->cards[frame->card] : nullptr;
-    const bool fault = card && card->fault.load();
-    OutputWorkers::Result rejection = OutputWorkers::Result::CardDisabled;
-    if (eligible && !fault && workers_.pushCard(frame, &rejection)) {
-        if (card) ++card->admitted;
-        return frame->complete ? SaveTailOutcome::Admitted : SaveTailOutcome::SourceIncomplete;
+    if (!sourceSaveRequest_) return SaveTailOutcome::Rejected;
+    const int c=frame->card;
+    auto& card=sourceSaveRequest_->cards[c];
+    auto& slot=auditCards_[c];
+    const auto route=converter_.saveRoute(frame);
+    const auto id=route.round;
+    const bool waiting=waitingForFailedCount(c,id);
+    RawAuditPtr row;
+    if (slot.scope && id.valid()) {
+        if (waiting && !eligible) {
+            // A quarantined frame in R+1 must not close a recoverable R.
+            row=slot.open;
+        } else if (id.measurementSession!=slot.scope->session || id<slot.first) {
+            ++card.rejected;
+            ++slot.interruptions;
+            slot.scope->warn(id,"unbound_identity");
+            return SaveTailOutcome::BindingUnavailable;
+        } else {
+            closeCountBefore(c,id);
+            if (slot.count==id && frame->closed>slot.deadline) sealCard(c,id);
+            row=roundFor(c,id);
+            if (!row) {
+                row=std::make_shared<RawSaveAudit>();
+                row->scope=slot.scope;
+                row->round=id;
+                row->fragment=true;
+                row->totals.partial=true;
+                converter_.tagSaveOverride(frame,id.measurementSession,id.roundGeneration,
+                                           route.generation,true);
+            }
+        }
     }
-    if (card) ++card->rejected;
-    if (fault) return SaveTailOutcome::WriterFault;
-    if (rejection == OutputWorkers::Result::CardFull) return SaveTailOutcome::QueueFull;
-    return SaveTailOutcome::Rejected;
+    if (row) {
+        if (!frame->complete) { ++row->totals.incomplete; row->warn("source_incomplete"); }
+        if (eligible && !route.tail && !route.late && !row->fragment) {
+            if (!row->totals.partial && route.index!=row->nextIndex) {
+                row->totals.orderUnknown=true;
+                row->warn("logical_order");
+            }
+            row->nextIndex=route.index+1;
+        }
+        converter_.tagAudit(frame,row);
+    }
+    const bool fault=card.fault.load();
+    const bool missing=route.generation==AutoSaveRoundCoordinator::kFailedGeneration;
+    OutputWorkers::Result rejection=OutputWorkers::Result::CardDisabled;
+    SaveTailOutcome outcome=SaveTailOutcome::Rejected;
+    if (eligible && !fault && !missing && workers_.pushCard(frame,&rejection)) {
+        ++card.admitted;
+        if (row) ++row->totals.admitted;
+        outcome=frame->complete ? SaveTailOutcome::Admitted : SaveTailOutcome::SourceIncomplete;
+    } else {
+        ++card.rejected;
+        const char* reason="rejected";
+        if (fault) {
+            outcome=SaveTailOutcome::WriterFault;
+            if (row) ++row->totals.writerRejected;
+            reason="writer_fault";
+        } else if (missing) {
+            outcome=SaveTailOutcome::BindingUnavailable;
+            if (row) ++row->totals.binding;
+            reason="binding_missing";
+        } else if (rejection==OutputWorkers::Result::CardFull) {
+            outcome=SaveTailOutcome::QueueFull;
+            if (row) ++row->totals.queueFull;
+            reason="queue_full";
+        } else if (row) {
+            if (!eligible && (route.late || waiting)) ++row->totals.excluded;
+            else ++row->totals.otherRejected;
+        }
+        if (row && (eligible || missing || fault || !(route.late || waiting))) row->warn(reason);
+    }
+    if (row && row->fragment) queueSeal(c,id,row);
+    else if (slot.count==id && id.valid() && route.final) sealCard(c,id);
+    return outcome;
 }
 
 void HostOutput::updateSaveHealth(int card, bool notify)
@@ -467,11 +685,14 @@ void HostOutput::updateSaveHealth(int card, bool notify)
 
 void HostOutput::consumeCard(Frame f){
     const auto begin=SocketReceiver::now();
+    const auto row=converter_.audit(f);
     if (!writerSaveRequest_ || writerSaveRequest_->cards[f->card].fault.load()) {
+        if (row) { ++row->totals.discarded; row->warn("admitted_discard"); }
         observe(f, 5, std::uint8_t(OutputWorkers::Result::SavingDiscard));
         return;
     }
     auto* saver = savers_[f->card];
+    saver->setWriteAudit(row);
     const auto acceptedBefore = saver->acceptedCount();
     DataProcessor::DeliveryResult result;
     try {
@@ -479,6 +700,11 @@ void HostOutput::consumeCard(Frame f){
         result = processors_.at(f->card)->deliverAssembled(group, true, false);
     } catch (...) {
         result.exception = true;
+    }
+    saver->setWriteAudit({});
+    if (row && (result.exception || !result.saveAccepted)) {
+        ++row->totals.consumerFailed;
+        row->warn(saver->isSaving() ? "consumer_failed" : "writer_fault");
     }
     if (result.exception) {
         if (acceptedBefore == saver->acceptedCount())
@@ -521,9 +747,24 @@ std::uint64_t HostOutput::configureSaving(std::shared_ptr<SaveRequest> request,
 {
     const auto generation = workers_.reserveSavingConfiguration();
     auto control = [this, request = std::move(request), generation, apply = std::move(apply)]() mutable {
-        cancelTailState(false);
+        finishCapture("request");
         if (request) failedBoundary_.reset();
         sourceSaveRequest_ = std::move(request);
+        const auto snapshot=captureSession_ ? normalizerSnapshot() : PhysicalRoundNormalizer::Snapshot{};
+        if (sourceSaveRequest_ && sourceSaveRequest_->activate &&
+            !sourceSaveRequest_->activate(snapshot)) {
+            const auto rejected=std::move(sourceSaveRequest_);
+            workers_.configureSaving(false,[this,rejected] {
+                settleSaveRequest(false);
+                for (int card=0;card<int(savers_.size());++card) {
+                    FileSaver::SaveResult result{}; result.cardId=card; result.rejected=1;
+                    if (rejected->settled) rejected->settled(result);
+                }
+                if (rejected->healthChanged) rejected->healthChanged(0,int(savers_.size()));
+            },generation);
+            return;
+        }
+        if (sourceSaveRequest_) beginCapture(snapshot);
         workers_.configureSaving(bool(sourceSaveRequest_), std::move(apply), generation);
     };
     if (waitingForFailedBoundary()) deferredSaveControls_.push_back(std::move(control));
@@ -578,10 +819,13 @@ void HostOutput::settleSaveRequest(bool reconfigure)
 
 std::uint64_t HostOutput::startSaving(const QString& dir, int count, const QString& suffix,
                                      std::function<QString(std::uint64_t)> directoryFor,
-                                     SaveResultSink settled, SaveHealthSink health)
+                                     SaveResultSink settled, SaveHealthSink health,
+                                     RawSaveSink audit, Activate activate)
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     auto request = std::make_shared<SaveRequest>(savers_.size(), std::move(settled), std::move(health));
+    request->audit=std::move(audit);
+    request->activate=std::move(activate);
     return configureSaving(request, [this, request, dir, count, suffix,
                                       directoryFor = std::move(directoryFor)] {
         applySaveRequest(request, [&](FileSaver& saver) {
@@ -597,10 +841,11 @@ std::uint64_t HostOutput::stopSaving()
     return configureSaving({}, [this] { settleSaveRequest(false); });
 }
 
-std::uint64_t HostOutput::resumeSaving(SaveResultSink settled, SaveHealthSink health)
+std::uint64_t HostOutput::resumeSaving(SaveResultSink settled, SaveHealthSink health, RawSaveSink audit)
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     auto request = std::make_shared<SaveRequest>(savers_.size(), std::move(settled), std::move(health));
+    request->audit=std::move(audit);
     return configureSaving(request, [this, request] {
         applySaveRequest(request, [](FileSaver& saver) { saver.resumeAfterSourceRestart(); });
     });

@@ -2,6 +2,38 @@
 #include <optional>
 #include <stdexcept>
 namespace paimage {
+FrameConverter::SaveRoute FrameConverter::saveRoute(Frame frame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SaveRoute route;
+    auto i=entries_.find(frame.get());
+    if(i==entries_.end() || i->second->source.lock()!=frame) return route;
+    const auto& entry=*i->second;
+    route.generation=entry.saveSession;
+    if(entry.normalization) {
+        const auto& n=*entry.normalization;
+        route.round={n.measurementSession,n.roundGeneration};
+        route.index=n.logicalTriggerIndex;
+        route.final=n.isFinalLogicalTrigger;
+    }
+    if(entry.saveOverride) {
+        const auto& o=*entry.saveOverride;
+        route.round={o.session,o.round};
+        route.generation=o.generation;
+        route.late=o.late;
+        route.tail=!o.late;
+        route.final=false;
+    }
+    return route;
+}
+void FrameConverter::tagAudit(Frame frame,const RawAuditPtr& audit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.at(frame.get())->audit=audit;
+}
+RawAuditPtr FrameConverter::audit(Frame frame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto i=entries_.find(frame.get());
+    return i!=entries_.end() && i->second->source.lock()==frame ? i->second->audit : nullptr;
+}
 void FrameConverter::tagSaveOverride(Frame frame,std::uint64_t session,std::uint64_t round,std::uint64_t generation,bool late){
     std::lock_guard<std::mutex> lock(mutex_);auto& entry=entries_[frame.get()];
     if(!entry||entry->source.lock()!=frame){entry=std::make_shared<Entry>();entry->source=frame;}

@@ -27,6 +27,7 @@ Backend::Backend(Settings settings,std::vector<DataProcessor*> p,std::vector<Fil
     });
     },SocketReceiver::now){
     if(settings_.targets.size()!=std::size_t(settings_.acquisition.cards))throw std::invalid_argument("target/card mapping");
+    receiver_.rawGapSink=[this](const Observation& o){output_.observeSourceGap(o);};
     receiver_.setAssemblySink([this](int card,std::uint64_t session,std::uint64_t ingress,Time first){output_.assemblyStarted(card,session,ingress,first);});
     receiver_.feedbackSink=[this](int card,int type,std::int64_t receivedNs){if(feedbackSink)feedbackSink(card,type,receivedNs);};
 }
@@ -56,7 +57,7 @@ bool Backend::stopMeasurement(){
     const bool sent=control_.stop([&]{receiver_.prepareStop();},[&](bool ok){receiver_.completeStop(ok);});
     // measurement stop/disarm：让 pending frontend work 清理/失效，
     // 保证停止后不会继续把旧 frame 分发到 Display/Ring。
-    output_.endSession();
+    output_.endSession(sent);
     return sent;
 }
 }

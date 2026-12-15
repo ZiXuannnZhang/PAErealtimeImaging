@@ -1,5 +1,6 @@
 #pragma once
 #include "SourceCore.h"
+#include "RawSaveAudit.h"
 #include "DataTypes.h"
 #include <atomic>
 #include <mutex>
@@ -16,6 +17,15 @@ public:
         :bits_(bits),wallMs_(wallMs),monotonic_(monotonic),afterSnapshot_(std::move(afterSnapshot)){}
     TriggerGroupPtr convert(Frame);
     TriggerGroupPtr convertForSave(Frame);
+    struct SaveRoute {
+        RoundIdentity round;
+        std::uint64_t generation=0;
+        std::int64_t index=-1;
+        bool late=false, tail=false, final=false;
+    };
+    SaveRoute saveRoute(Frame);
+    void tagAudit(Frame, const RawAuditPtr&);
+    RawAuditPtr audit(Frame);
     void tagSaveOverride(Frame,std::uint64_t session,std::uint64_t round,std::uint64_t generation,bool late);
     void tagSaveSession(Frame, std::uint64_t, const std::shared_ptr<const std::string>& captureId = {});
     void tagNormalization(Frame,const PhysicalRoundClassification&);
@@ -32,6 +42,7 @@ private:
     ControlAnchor control_[4]{}; // protected by mutex_, never shared across cards
     struct Entry {
         std::weak_ptr<const CardFrame> source;
+        RawAuditPtr audit;
         std::once_flag once;
         TriggerGroupPtr group;
         std::uint64_t saveSession=0;

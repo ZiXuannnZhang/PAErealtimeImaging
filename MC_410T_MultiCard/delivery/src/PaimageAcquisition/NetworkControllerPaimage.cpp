@@ -631,9 +631,62 @@ void NetworkController::applyPaimageSaveRequest(bool resume)
             emit rawSaveHealthChanged(healthy, total);
         }, Qt::QueuedConnection);
     };
-    m_paimageSaveGeneration = resume ? m_paimage->output().resumeSaving(resultSink, healthSink)
+    const auto intent=rawSaveIntent();
+    const auto activate=[this,intent](const paimage::PhysicalRoundNormalizer::Snapshot& s) {
+        if (!intent.automatic) return true;
+        if (intent.autoSaveRequestId!=autoSaveRequestId() || !m_autoSaveCoordinator.enabled()) return false;
+        if (s.measurementSession) {
+            const auto bound=bindAutoSaveMeasurementRound(s.measurementSession,s.roundGeneration,
+                QStringLiteral("source_atomic_auto_enable"));
+            if (!bound.committed || bound.requestId!=intent.autoSaveRequestId) return false;
+        }
+        m_autoSaveActive=intent.autoSaveRequestId;
+        return true;
+    };
+    const auto audit=[this,request](const paimage::RawSaveReceipt& r) {
+        const auto& t=r.totals;
+        const QString phase=QString::fromLatin1(r.event);
+        const QString capture=r.capture ? QString::fromStdString(*r.capture) : QString{};
+        const bool round=phase=="round" || phase=="fragment";
+        const bool end=phase=="measurement" || phase=="request" || phase=="listener" ||
+                       phase=="reconfigure" || phase=="superseded";
+        const bool alarm=!round && !end && phase!="partial_start";
+        const auto identity=QStringLiteral("原始保存 #%1 / 会话 %2 / 卡 %3")
+            .arg(request).arg(r.round.measurementSession).arg(r.card+1);
+        if (alarm || phase=="partial_start") {
+            // Queued only: this may run under the receiver's core lock.
+            const auto message=identity+QStringLiteral(" / 轮 %1：").arg(r.round.roundGeneration)+
+                (alarm ? QStringLiteral("数据不完整，已记录缺口：%1").arg(phase) :
+                         QStringLiteral("中途开启，本轮仅部分保存"));
+            QMetaObject::invokeMethod(this,[this,message]{ emit statusMessage(message); },Qt::QueuedConnection);
+        }
+        recordDiagnosticEvent("paimage.save","raw_save_audit",
+            (t.gap() || alarm) ? DiagnosticRecorder::Severity::Warning : DiagnosticRecorder::Severity::Info,
+            {{"requestId",QString::number(request)},{"captureId",capture},{"phase",phase},
+             {"traceSession",QString::number(r.round.measurementSession)},{"card",r.card},
+             {"round",QString::number(r.round.roundGeneration)},{"expected",QString::number(t.expected)},
+             {"controls",QString::number(t.controls)},{"excluded",QString::number(t.excluded)},
+             {"admitted",QString::number(t.admitted)},{"pairedConfirmed",QString::number(t.confirmed)},
+             {"sourceIncomplete",QString::number(t.incomplete)},{"sourceGap",QString::number(t.sourceGap)},
+             {"truncated",QString::number(t.truncated)},{"interrupted",QString::number(t.interrupted)},
+             {"queueFull",QString::number(t.queueFull)},{"missingBinding",QString::number(t.binding)},
+             {"writerRejected",QString::number(t.writerRejected)},{"otherRejected",QString::number(t.otherRejected)},
+             {"consumerFailed",QString::number(t.consumerFailed)},{"admittedDiscard",QString::number(t.discarded)},
+             {"fragments",QString::number(t.fragments)},{"fragmentA",QString::fromStdString(r.firstFragment)},
+             {"partial",t.partial},{"variable",t.variable},{"orderUnknown",t.orderUnknown},
+             {"ioFault",t.ioFault},{"softwareCovered",t.covered()}});
+        if (end || t.fragments) {
+            const auto status=t.ioFault ? QStringLiteral("写入失败或未确认") :
+                t.gap() ? QStringLiteral("不完整") : t.fragments ? QStringLiteral("存在隔离分片，需核对") :
+                t.covered() ? QStringLiteral("A/B 软件范围已核对，物理相位未验证") :
+                t.admitted ? QStringLiteral("部分或非固定轮，完整性未确认") : QStringLiteral("无已接纳数据");
+            emit statusMessage(identity+QStringLiteral("（%1）：%2；接纳 %3，双路确认 %4，队列满 %5，分片 %6")
+                .arg(phase,status).arg(t.admitted).arg(t.confirmed).arg(t.queueFull).arg(t.fragments));
+        }
+    };
+    m_paimageSaveGeneration = resume ? m_paimage->output().resumeSaving(resultSink, healthSink, audit)
         : m_paimage->output().startSaving(m_paimageSaveDir, m_paimageSaveCount, m_paimageSaveSuffix,
-              m_autoSaveCoordinator.directoryResolver(), resultSink, healthSink);
+              m_autoSaveCoordinator.directoryResolver(), resultSink, healthSink, audit, activate);
     m_paimageSaveAppliedLogged = false;
 }
 
@@ -752,6 +805,8 @@ bool NetworkController::startPaimageMeasurement(){
 }
 bool NetworkController::stopPaimageMeasurement(){
     m_paimageStartPending=false;m_pendingMeasurementSessionId.clear();
+    if (m_paimageSavingRequested)
+        emit statusMessage(QStringLiteral("会话 %1：STOP 处理中，原始保存待排水确认").arg(m_measurementSessionToken));
     const bool ok=m_paimage->stopMeasurement();
     recordDiagnosticEvent("paimage.measure",ok?"measurement_stopped":"measurement_stop_failed",DiagnosticRecorder::Severity::Info,
         {{"measurementSessionId",m_measurementSessionId},{"traceSession",QString::number(m_measurementSessionToken)},{"configId",m_currentConfigId},{"commandSucceeded",ok}});

@@ -438,6 +438,7 @@ bool FileSaver::flushWriteBuffers()
     if (ok) {
         m_confirmedA += bytesA; m_confirmedB += bytesB;
         m_savedCount.fetch_add(static_cast<uint64_t>(m_accumTriggers), std::memory_order_relaxed);
+        if (m_accumAudit) m_accumAudit->totals.confirmed += m_accumTriggers;
         writeRawMetadata(m_rawMetadataBatch);
     } else {
         // An interrupted/rolled-back raw pair has no successful end record.
@@ -490,6 +491,7 @@ bool FileSaver::flushWriteBuffers()
     }
     m_rawMetadataBatch.clear();
     m_writeAccumA.clear(); m_writeAccumB.clear(); m_accumTriggers = 0;
+    m_accumAudit.reset();
     return ok;
 }
 
@@ -564,6 +566,12 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
             handleWriteFault(QStringLiteral("迟到帧保存")); return false;
         }
         m_savedCount.fetch_add(1,std::memory_order_relaxed);
+        if (m_writeAudit) {
+            ++m_writeAudit->totals.confirmed;
+            ++m_writeAudit->totals.fragments;
+            if (m_writeAudit->firstFragment.empty())
+                m_writeAudit->firstFragment=late.generateFileName("A").toStdString();
+        }
         emit statusMessage(QStringLiteral("Card%1: 隔离迟到帧 session=%2 round=%3 trigger=%4")
                            .arg(m_cardId+1).arg(identity.measurementSession).arg(identity.roundGeneration).arg(group->triggerSeq),
                            /*diagnosticOnly=*/true);
@@ -721,6 +729,7 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         return false;
     }
 
+    if (!m_accumTriggers) m_accumAudit=m_writeAudit;
     ++m_accumTriggers;
     if (m_sourceBits != 0 && m_currentFileTriggers == 0 && group->captureId && logical && identity.valid())
         m_rawFileRound = identity;

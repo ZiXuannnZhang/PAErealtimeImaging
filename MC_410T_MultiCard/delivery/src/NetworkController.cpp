@@ -593,6 +593,7 @@ void NetworkController::stopSaving() {
     if(m_paimage){
         if (!m_paimageSavingRequested) return;
         m_paimageSavingRequested = false;
+        m_autoSaveActive=0;
         {
             const std::lock_guard<std::mutex> lock(m_rawSaveIntentMutex);
             m_rawSaveIntent = {};
@@ -623,16 +624,9 @@ NetworkController::AutoSaveCommit NetworkController::beginAutoSaveSession(
     std::uint64_t measurementSession, const QString& phase)
 {
     auto result = m_autoSaveCoordinator.beginSession(measurementSession, phase);
-    if (result.committed)
-        requestCloseSavers();
-    if (!result.failed && m_measurementRunning && m_measurementSessionToken != 0) {
-        const auto round = physicalRoundSnapshot().roundGeneration;
-        const auto binding = bindAutoSaveMeasurementRound(
-            m_measurementSessionToken,
-            round, QStringLiteral("ui_auto_save_enable_active_round"));
-        if (binding.failed)
-            return binding;
-    }
+    // PAimage activates the prepared request and binds the then-current
+    // physical identity atomically in HostOutput::configureSaving.
+    if (result.committed && !m_paimage) requestCloseSavers();
     return result;
 }
 
@@ -659,7 +653,7 @@ NetworkController::AutoSaveCommit NetworkController::commitAutoSaveBoundary(
 {
     auto result = m_autoSaveCoordinator.commitBoundary(
         measurementSession, roundGeneration, boundaryKind, phase);
-    if (result.committed && !(m_paimage && boundaryKind==paimage::AutoSaveBoundaryKind::Timeout))
+    if (result.committed && !m_paimage)
         requestCloseSavers();
     return result;
 }
@@ -671,7 +665,8 @@ void NetworkController::disableAutoSave()
 
 bool NetworkController::autoSaveEnabled() const
 {
-    return m_autoSaveCoordinator.enabled();
+    return m_autoSaveCoordinator.enabled() &&
+        (!m_paimage || m_autoSaveActive.load()==m_autoSaveCoordinator.requestId());
 }
 
 bool NetworkController::autoSaveFaulted() const

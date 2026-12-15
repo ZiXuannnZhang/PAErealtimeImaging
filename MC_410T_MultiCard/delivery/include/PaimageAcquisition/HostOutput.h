@@ -47,8 +47,7 @@ public:
     void requestStop();
     void beginSession(std::uint64_t s){
         std::lock_guard<std::mutex> lock(normalizationMutex_);
-        cancelTailState(true);
-        expireFailedBoundary(0, nullptr, true);
+        finishCapture("superseded");
         closedFailedCountRound_ = {};
         lastFrontendGateClosedRound_ = {};
         captureSession_ = s;
@@ -57,6 +56,7 @@ public:
         if(measurementSessionBinder_)
             measurementSessionBinder_(s);
         if(normalizer_)normalizer_->beginSession(s);
+        if(sourceSaveRequest_) beginCapture(normalizerSnapshot());
         workers_.beginSession(s);
         // Frames queued or in flight for the previous measurement session must
         // not reach Display/Ring after the session advanced.
@@ -64,13 +64,23 @@ public:
     }
     // Measurement stop/disarm: pending frontend work is invalidated so no old
     // frame is dispatched after the measurement stopped.
-    void endSession(){
+    void endSession(bool stopAccepted=true){
         std::lock_guard<std::mutex> lock(normalizationMutex_);
-        cancelTailState(true);
-        expireFailedBoundary(0, nullptr, true);
+        if (stopAccepted) {
+            finishCapture("measurement");
+            captureSession_=0;
+        } else {
+            // Receiver resumed: a STOP attempt may have interrupted admission,
+            // but is not a fence. Keep the old request and tail routes alive.
+            for (auto& slot: auditCards_) if (slot.scope) {
+                ++slot.interruptions;
+                slot.scope->warn({captureSession_,normalizerSnapshot().roundGeneration},"stop_failed");
+            }
+        }
         lastFrontendGateClosedRound_ = {};
         if(frontendSessionSink_)frontendSessionSink_(0);
     }
+    void observeSourceGap(const Observation&);
     void setFrontendSessionSink(FrontendSessionSink sink){
         frontendSessionSink_=std::move(sink);
     }
@@ -125,12 +135,14 @@ public:
     }
     using SaveResultSink = std::function<void(const FileSaver::SaveResult&)>;
     using SaveHealthSink = std::function<void(int healthy, int total)>;
+    using Activate = std::function<bool(const PhysicalRoundNormalizer::Snapshot&)>;
     std::uint64_t startSaving(const QString&, int, const QString&,
                               std::function<QString(std::uint64_t)> directoryFor = {},
-                              SaveResultSink = {}, SaveHealthSink = {});
+                              SaveResultSink = {}, SaveHealthSink = {},
+                              RawSaveSink = {}, Activate = {});
     std::uint64_t stopSaving();
     void prepareConfigurationRestart(){configurationRestart_=true;}
-    std::uint64_t resumeSaving(SaveResultSink = {}, SaveHealthSink = {});
+    std::uint64_t resumeSaving(SaveResultSink = {}, SaveHealthSink = {}, RawSaveSink = {});
     bool savingApplied(std::uint64_t g)const{return workers_.savingConfigurationApplied(g);}
     void requestClose();
     unsigned cardDepth(int card){return workers_.cardDepth(card);}
@@ -158,10 +170,28 @@ private:
             : cards(count), settled(std::move(result)), healthChanged(std::move(health)),
               healthy(int(count)) {}
         std::vector<Card> cards;
+        RawSaveSink audit;
+        Activate activate;
         SaveResultSink settled;
         SaveHealthSink healthChanged;
         int healthy; // Sole saving worker.
     };
+    struct AuditCard {
+        std::shared_ptr<RawSaveScope> scope;
+        RawAuditPtr open;
+        RoundIdentity sealed, first, count;
+        Time deadline=0;
+        bool partial=false;
+        std::uint64_t interruptions=0;
+    };
+    std::vector<AuditCard> auditCards_;
+    void beginCapture(const PhysicalRoundNormalizer::Snapshot&);
+    void finishCapture(const char*);
+    RawAuditPtr roundFor(int, RoundIdentity);
+    void countBoundary(const PhysicalRoundEvent&);
+    void closeCountBefore(int, RoundIdentity);
+    void expireCounts(Time,const std::vector<Time>*);
+    void queueSeal(int,RoundIdentity,RawAuditPtr);
     std::uint64_t configureSaving(std::shared_ptr<SaveRequest>, std::function<void()> apply);
     SaveTailOutcome enqueueSaveFrame(const Frame&, bool eligible);
     void updateSaveHealth(int card, bool notify = true);

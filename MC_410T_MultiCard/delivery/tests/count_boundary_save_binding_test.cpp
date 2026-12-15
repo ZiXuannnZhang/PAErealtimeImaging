@@ -1055,6 +1055,117 @@ int main(int argc, char** argv)
         check(hasSize(dataFile(root.path(),0,"cache"),32),"T4 old file unchanged");
         check(hasSize(dataFile(QDir(root.path()).filePath("_late/session-6004-round-0"),0,"cache"),32),"T4 late exists");
     }
+    // A/B evidence: call the same source-side endSession fence as successful
+    // STOP, without toggling saving. Check physical bytes BEFORE stopSaving.
+    for (const int n : {0,3,15,16,17}) {
+        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        DataProcessor processor(0,nullptr,nullptr,cfg);
+        std::atomic<int> ends{0};
+        RawSaveReceipt receipts[2];
+        HostOutput out(32,50,{&processor},{&saver},nullptr,nullptr,40,{},0,0);
+        out.start();
+        out.startSaving(root.path(),100,"stop",{},{},{},[&](const RawSaveReceipt& r){
+            if (std::string(r.event)=="measurement" && ends<2) {
+                receipts[ends.load()]=r;
+                ++ends;
+            }
+        });
+        out.beginSession(7000);
+        for (int i=1;i<=n;++i) out.card(makeFrame(7000,0,i,i,i));
+        out.endSession();
+        check(until([&]{return ends==1;}),"STOP fenced receipt");
+        check(saver.isSaving() && !saver.pairOpen() && receipts[0].totals.confirmed==unsigned(n)
+              && receipts[0].totals.admitted==unsigned(n) && !receipts[0].totals.covered(),
+              "STOP closes both files, partial/empty never certified");
+        for(const auto channel : {"A","B"}) {
+            QFile file(root.filePath(QString("Card1_Ch%1_stop_000.dat").arg(channel)));
+            if (!n) { check(!file.exists(),"empty STOP creates no files"); continue; }
+            check(file.open(QIODevice::ReadOnly) && file.size()==32*n,"STOP exact A/B length");
+            const auto data=file.readAll();
+            for (int i=1;i<=n && data.size()>=32*i;++i) {
+                std::uint16_t actual=0;
+                std::memcpy(&actual,data.constData()+(i-1)*32,2);
+                int e=0; while ((2<<e)<=i) ++e;
+                check(actual==((e+15)<<10)+((i-(1<<e))<<(10-e)),"STOP exact A/B trigger ID");
+            }
+        }
+        out.beginSession(7001);
+        out.card(makeFrame(7001,0,40,40,1));
+        out.endSession(false);
+        check(ends==1,"failed STOP no settlement");
+        out.card(makeFrame(7001,0,41,41,2));
+        out.observeSourceGap({Decision::StopTruncated,0,42,0,1,42,0});
+        out.endSession();
+        check(until([&]{return ends==2;}) && receipts[1].round.measurementSession==7001 &&
+              receipts[1].capture!=receipts[0].capture && receipts[1].totals.confirmed==2 &&
+              receipts[1].totals.truncated==1 && receipts[1].totals.interrupted==1 &&
+              receipts[1].totals.gap(),"retry preserves old request, interruptions and capture identity");
+        out.stop();
+    }
+    for (int after : {0,1}) {
+        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        DataProcessor processor(0,nullptr,nullptr,cfg);
+        AutoSaveRoundCoordinator coord;
+        bool active=false;
+        HostOutput out(32,50,{&processor},{&saver},nullptr,nullptr,2,
+            [&](const PhysicalRoundEvent& e){
+                if(active && e.kind==PhysicalRoundEvent::Kind::CountBoundary)
+                    coord.commitBoundary(e.measurementSession,e.roundGeneration,AutoSaveBoundaryKind::Count,"cut");
+            },0,0);
+        out.setSaveSessionResolver([&](auto s,auto r){return active ? coord.resolveRound(s,r).sessionGen : 0;});
+        out.start(); out.beginSession(7100);
+        out.card(makeFrame(7100,0,1,10,1));
+        coord.configure(root.path(),0);
+        const auto initial=coord.beginSession(0);
+        if(after) out.card(makeFrame(7100,0,2,20,2));
+        out.startSaving(initial.directory,100,"cut",coord.directoryResolver(),{},{},{},
+            [&](const PhysicalRoundNormalizer::Snapshot& s){
+                active=coord.bindMeasurementRound(s.measurementSession,s.roundGeneration).committed;
+                return active;
+            });
+        if(!after) out.card(makeFrame(7100,0,2,20,2));
+        out.card(makeFrame(7100,0,3,30,3)); out.card(makeFrame(7100,0,4,40,4));
+        const auto target=coord.resolveRound(7100,1);
+        const auto stale=coord.bindMeasurementRound(7100,0);
+        check(stale.failed && !coord.faulted() && coord.resolveRound(7100,1).sessionGen==target.sessionGen,
+              "active retry preserves newer binding");
+        out.endSession(); out.stop();
+        for(const auto channel: {"A","B"}) {
+            QFile file(QDir(coord.directoryFor(target.sessionGen)).filePath(
+                QString("Card1_Ch%1_cut_000.dat").arg(channel)));
+            check(file.open(QIODevice::ReadOnly) && file.size()==64,"cutover R+1 pair length");
+            if(file.size()==64) {
+                const auto bytes=file.readAll(); std::uint16_t a=0,b=0;
+                std::memcpy(&a,bytes.constData(),2); std::memcpy(&b,bytes.constData()+32,2);
+                check(a==0x4200 && b==0x4400,"cutover R+1 ordered IDs");
+            }
+        }
+    }
+    // A healthy writer must remain writable after a single full queue.
+    {
+        QTemporaryDir root; FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
+        DataProcessor pa(0,nullptr,nullptr,cfg),pb(1,nullptr,nullptr,cfg);
+        std::atomic<bool> held{false},release{false},alert{false};
+        RawSaveTotals summary;
+        a.setOpenRaceForTest([&](auto,auto){held=true;until([&]{return release.load();});});
+        HostOutput out(32,50,{&pa,&pb},{&a,&b},nullptr,nullptr,500,{},0,0);
+        out.start();out.beginSession(7200);
+        out.startSaving(root.path(),500,"loss",{},{},{},[&](const RawSaveReceipt& r){
+            if (r.card==1 && std::string(r.event)=="queue_full") alert=true;
+            if (r.card==1 && std::string(r.event)=="measurement") summary=r.totals;
+        });
+        out.card(makeFrame(7200,0,1,1,1));
+        check(until([&]{return held.load();}),"writer held");
+        for(int i=1;i<=401;++i) out.card(makeFrame(7200,1,i,i,1));
+        check(alert && out.stats().saveQueueFull==1,"401st alerts before drain");
+        release=true;
+        check(until([&]{return b.acceptedCount()==400;}),"400 preserved");
+        out.card(makeFrame(7200,1,402,402,2));
+        out.endSession();out.stop();
+        check(summary.gap() && !summary.ioFault && summary.queueFull==1 &&
+              summary.admitted==401 && summary.confirmed==401 && a.savedCount()==1,
+              "queue loss sticky, recovered writes and other card preserved");
+    }
     if (g_failures == 0) {
         std::cout << "count_boundary_save_binding_test: C1-C10 ALL PASS\n";
         return 0;
