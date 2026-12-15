@@ -1,8 +1,43 @@
 # PAERealtimeImaging 当前项目状态
 
-> 实现分支更新时间：2026-12-14（UTC+8）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
+> 实现分支更新时间：2026-12-16（UTC+8）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
 
-## 当前实现分支：改进 FBP 逐流结算（2026-12-14，UTC+8）
+## 本分支当前候选：原始保存、录像、FBP 生命周期（2026-12-16，UTC+8）
+
+本轮按指定分支 `codex/ring-preview-status-20261214` 自 `be82b62c4c8e8289d39dd4c4d376070b50caddf1` 线性推进。对照 `main` 为 `cb04e9fa15b2dbf36069d8043e79cc0bf749d647`，未接入、未重写历史。**这是软件回归候选，不是正式采集或硬件验收版本。** 不改 DAS 和 FBP 数学、共享内存布局、频率滤波、采集协议或激光相位资格。
+
+- 原始数据（`0ad58be`、`8fd0b8f`）：保存请求在归一化顺序内挂接；真正新测量才重置轮次绑定。Count 切目录不等于立即关旧文件：逐卡末帧入队、该卡出现后续身份或等待达到截止时间后，才由同一个写线程依次封尾。按单卡收包进度等待 100 ms，收包进度停滞时在 200 ms 后的轮询封尾；更迟且身份已知的帧以 `_late` 分片隔离，不能标记为整轮连续写入。正常停测路径只在 STOP 发送成功后封本次接纳，不取消下一测量的保存设置；失败保留旧请求，并记接纳中断。STOP 不是硬件停机确认，队列空也不是写盘确认。
+- 对账：在诊断事件 `paimage.save/raw_save_audit` 按请求 ID、采集段 ID、测量会话、轮次、卡号查 `expected/admitted/pairedConfirmed`，另看控制排除、源缺口、截断、拒绝、消费失败及分片。以 A/B 成对写入、刷新、关闭和回执为准，不承诺断电持久。中途挂接、非固定轮、分片、无已知预期或欠账都不能自证整轮；单次队列满告警后继续保存可写数据，后来的成功不抹掉已知损失。
+- 录像（`3fbdd06`）：源侧旧轮 Count/Timeout 或输入上限启动有限收尾，最多再等匹配终帧 2 s；连续 8 s 无输入或单轮 15 min 封口；同轮关闭重开要等下一轮，不无限补冻结画面。双轮槽含正在封装的一轮；超限拒绝新轮并回报。界面分别显示重建和录像；`ring_video_saved` 仅表示声明的预览录像范围，不等于原始采集无损或每次预览均保留，另有 `ring_video_partial` / `ring_video_failed`。核对终帧、实际 PTS、两轨 Finalize、发布和暂存路径。3 s 关窗宽限超时是未确认，不保证临时文件可恢复。
+- FBP（`1fdadb5`）：主程序和 ImagingSvc **必须配套**。只有本实例配置和 START 两道回执匹配、服务完成复位，才开放输入；配置预热与 START 的等待上限分别为 120 s 和 5 s，若配置接近 120 s 才返回，原配置计时器可能先到，仍拒绝接收，不会误报就绪。快照、清零或处理失败导致服务不可用时关闭接纳，致命消息即使丢失也由子进程退出兜底。人工重勾选后等下一物理轮；不以剩余后半轮发正常终帧。普通预览锁瞬时超时不是致命故障。软件覆盖、物理相位、预览输出、原始写入和视频封装分开报告。
+- 回归增强（`70b68e9`）：旧监听重启断言把“旧终帧不能换屏”误等同于“服务不能报告重建完整”。现分别核对旧显示身份、零预览与零帧末计数、同会话同轮服务 2/2 证据及像素可解码的 PNG；恢复用例在回环合成数据进入真实服务后注入匹配的致命错误，检查本轮只续存 raw、下一轮实出 FBP/PNG。另核对慢卡跨 50 ms 和超过截止水位的实际 A/B 触发内容。
+- 双人复审补正（`b394526`、`6dbbc84`）：停监听先冻结接收并保留最后的源观测，再封原始保存；在途装配和启动缓冲不能因停监听而从账中消失。视频编码异常只退役受影响的实例，旧轮拒绝重开，下一轮可重用原 recorder。即使后一轮已先显示，宽限内前一轮终帧仍可交给同一会话、同一实例，不能使 UI 倒退。源称末块但 FBP 未达完整条件时，普通预览锁 Timeout 只丢弃预览，必须报告不匹配并复位；真正失效的锁仍按故障处理。
+- 测试注入补正（`b8f7ba2`）：`6dbbc84` 的恢复用例出现 `premature or duplicate FBP readiness`，原因是测试在准备阶段构造的提前 START 已消耗一次性丢包，真实 ACK 到达时反而通过。现在只在 Starting 阶段丢弃匹配的真实 ACK，分别检查旧消息、假消息、当前消息、超时、进程退出和输出，生产握手不放宽。
+
+### 本轮证据与下一道门
+
+源码与测试：`b8f7ba2bb5171ae5df028121eaf3af2ec4a04d69`，对应 `MC_410T_MultiCard` 子树 `7ecf4d902ebe0338895d0bd50af9454c48134af3`。文档提交不改变此子树。下列均为合成输入或故障注入，不能替代采集卡和光源验证。
+
+- 便携：在 `b8f7ba2` 用 Debian GCC 14.2、C++17、`-O1 -fsanitize=undefined -fno-sanitize-recover=all` 重编运行 11/11 通过，无 UBSan 报警，构建残留 3 条既有未使用参数/局部变量和缩进警告。环形组块、UI 状态、FBP 结算、保存与生命周期证据、显示映射、分数延迟，加上 `paimage_core` 的采集、转换、控制、队列、物理归一化五项；其中有 879 组双轮控制前缀、12 组收包和 112 组 FBP 组件回放。这不是 Windows 线程或实际 GPU 验收。
+- Windows：Qt 6.8 / MinGW，回环 UDP、真实 Media Foundation 编解码和本机 CUDA 合成输入。未更改算法或重编 CUDA 内核；旧 import lib 缺少所需符号，测试用匹配 DLL 重新生成导入库。构建期间工具链辅助进程受限，使用增量续编及单独部署 Qt 依赖；这不是异机部署验收。
+  - `b8f7ba2`：控制器默认与 `--lifecycle-recovery` 串行通过（4.57 s、16.17 s）；测量事务、生产触发缺口及停监听、HostOutput、FileSaver、目录协调、Count 绑定均通过。其中 Count 绑定取同提交一次完整结束的记录（2.71 s），不把另一次中断的重跑当成通过。
+  - `b8f7ba2`：MainWindow 串行 6/6 通过：默认启动与重启 46.62 s、监听重启与 PNG 15.15 s、操作日志 0.30 s、迟到终帧 0.58 s、预览压力 1.78 s、PNG 关窗 31.35 s。
+  - `6dbbc84`：`ring_fbp_service_test --two-channels` 和 `ring_video_recorder_test` 已通过；后续 `b8f7ba2` 仅修改控制器测试及其条件编译的故障注入，这两个用例及其生产实现不变。此处只记已经取得回执的提交，不视为全套 CTest 通过。
+  - 曾并行占用本机 IPC：控制器出现 `Address in use`，UI 默认启动也曾出现“环形成像配置发送失败”，后者没有单独证实根因。分开运行后上述两项均在 `b8f7ba2` 通过。
+- 复跑入口：主工程开启 `BUILD_MAINWINDOW_START_TEST=ON`，构建配套 `ImagingSvc` 和 `mainwindow_start_integration_test`；另配置 `MC_410T_MultiCard/delivery/tests`，按构建规范指定本机 CUDA 依赖，确保测试副本中的服务和 DLL 匹配。各启动用例共享本机端口 5555、采集端口或映射名，请勿同时运行两个 CTest 或生产程序。分别在两处构建目录串行运行（先把 `$uiBuild`、`$testsBuild` 设为对应的构建目录；用 `ctest -N` 确认用例已注册）：
+
+```powershell
+ctest --test-dir "$uiBuild" --output-on-failure -j1 -R '^mainwindow_'
+ctest --test-dir "$testsBuild" --output-on-failure -j1 -R '^(auto_save_round_coordinator|measurement_session_transaction|paimage_host_output|paimage_production_gap|filesaver_round_boundary|count_boundary_save_binding|ring_video_recorder|ring_fbp_service|ring_fbp_fusion_two_channel|ring_fbp_controller|ring_fbp_recovery|ring_lifecycle_evidence)_test
+
+**仍待设备核对**：实际单/多卡的 K=0、1、3 控制前缀、16 位回绕、换向、首扫描缺失、全部可见前缀之前的盲区，以及独立硬件轮标记和激光波长同步。没有这些证据就不能把软件相对顺序写成物理首触发已证。另待压力与长期运行、异机、真实断线、关窗、录像和原始尾迹对照；不能由软件回放断定旧设备“约 140 次刷新”的根因。后续交付须在准确目标提交重新 configure 与配套构建，按 [BUILD_STANDARD.md](BUILD_STANDARD.md) 核查 BuildIdentity、依赖和设备条件。
+```
+
+- 特殊用例：`--video-late-terminal` 用模拟控制器缓冲走真实 Qt 渲染和视频编码；`--listener-restart-png` 使用回环 UDP 配套真实服务，检查监听重启、原始文件与 PNG；`--lifecycle-recovery` 增设带测试宏的独立子进程，在真实共享内存 ACK 后注入快照失败并抑制致命报文，检查退出码 73 及随后生产服务重新启动。生产服务不提供故障注入开关。
+
+**仍待设备核对**：实际单/多卡的 K=0、1、3 控制前缀、16 位回绕、换向、首扫描缺失、全部可见前缀之前的盲区，以及独立硬件轮标记和激光波长同步。没有这些证据就不能把软件相对顺序写成物理首触发已证。另待压力与长期运行、异机、真实断线、关窗、录像和原始尾迹对照；不能由软件回放断定旧设备“约 140 次刷新”的根因。后续交付须在准确目标提交重新 configure 与配套构建，按 [BUILD_STANDARD.md](BUILD_STANDARD.md) 核查 BuildIdentity、依赖和设备条件。
+
+## 上一阶段：改进 FBP 逐流结算（2026-12-14，UTC+8）
 
 `codex/ring-preview-status-20261214` 沿实际重建状态提交 `7bcab7175f498626bddcca9faea65a526ee38216` 和仅更新文档的 `e30583f234749ba20f31d6c9caea4c268c50c9ff` 线性推进。源码及测试 `130d711aa85da925b6ec54008ba5ef18e1251079`。以下定义取代本分支上一版 FBP 进度语义。未接入 `main`，未作正式构建或实机验收；DAS 算法暂缓，不据此判定原设备约 140 次刷新现象的根因。
 

@@ -1,6 +1,12 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
-> 实现分支接力（2026-12-14）：`codex/ring-preview-status-20261214` 最初从 `cb6af6a` 分出，沿实际重建进度 `7bcab71` 与文档 `e30583f` 线性推进；改进 FBP 逐流结算、触发顺序保护、标定与保存异常回执见 `130d711`，复核补正同卡控制序号锚及换轮/换向提示见 `bdebb04`，逐卡完整控制前缀核验见 `70693de`。DAS 暂缓，未作 Windows/CUDA 或硬件验收；接力步骤见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。以下 canonical `main` 交付/验收仍保持原状。
+> 2026-12-16（UTC+8）· 实现分支 `codex/ring-preview-status-20261214`。本轮从 `be82b62` 线性推进；源码和测试 `b8f7ba2bb5171ae5df028121eaf3af2ec4a04d69`，`MC_410T_MultiCard` 子树 `7ecf4d902ebe0338895d0bd50af9454c48134af3`。未改 `main`、DAS 或物理相位判据，不用于正式采集。
+
+1. 先读 [当前证据和复跑方法](PROJECT_STATUS.md)，主程序与 ImagingSvc 配套构建，不能混用旧服务；新 FBP 入口要求同实例的配置与 START 两次回执。
+2. 先用回放逐轮核对 `raw_save_audit`、双轨录像回执、软件重建进度和末帧 PNG。界面预览合并不是重建丢块；录像正常不证明原始数据已对账，软件覆盖也不证明物理首触发。重建出错后手动重勾，实测下一物理轮恢复，不拿本轮剩余块判完整。
+3. 后续设备验收需有独立触发头和激光相位记录；另测跨卡时序、慢盘压力、停测尾迹、异机部署和长时间运行。新包须按 [BUILD_STANDARD.md](BUILD_STANDARD.md) 在实际交付 SHA 重新配置和构建。
+
+> 上一阶段接力（2026-12-14）：`codex/ring-preview-status-20261214` 最初从 `cb6af6a` 分出，沿实际重建进度 `7bcab71` 与文档 `e30583f` 线性推进；改进 FBP 逐流结算、触发顺序保护、标定与保存异常回执见 `130d711`，复核补正同卡控制序号锚及换轮/换向提示见 `bdebb04`，逐卡完整控制前缀核验见 `70693de`。DAS 暂缓，未作 Windows/CUDA 或硬件验收；接力步骤见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。以下 canonical `main` 交付/验收仍保持原状。
 
 
 > 更新时间：2026-12-03（UTC+8）。新开发基准仍为 latest `origin/main`。

@@ -2,7 +2,11 @@
 
 Windows 多卡实时光声采集与成像项目。当前正式源码与开发基线均为 canonical `main`。
 
-## Current status
+## 实现分支进展（2026-12-16，UTC+8）
+
+本分支 `codex/ring-preview-status-20261214` 在 `be82b62` 之后增加逐卡原始保存对账、有界双轨录像收尾及改进 FBP 的启动确认和故障恢复，源码和测试见 `b8f7ba2`。主程序和 ImagingSvc 必须配套。**软件测试候选，不代表实机验收或接入 main。** 证据及待测项见 [PROJECT_STATUS.md](PROJECT_STATUS.md)，接手步骤见 [HANDOFF.md](HANDOFF.md)。
+
+## Current status (canonical main)
 
 用户于 2026-12-03 使用 `光声内窥实时成像系统-0889454`（`0889454eb306520508fb74147aa15af76da38426`）完成实机测试，
 确认双波长实时成像窗口同步放大功能正常、主窗口名称已按版本正确更新，授权将实现分支

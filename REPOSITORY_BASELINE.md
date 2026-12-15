@@ -2,6 +2,8 @@
 
 > Updated 2026-12-03 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
 
+> Branch-only note, 2026-12-16 (UTC+8). By explicit request, continue `codex/ring-preview-status-20261214` linearly from `be82b62c4c8e8289d39dd4c4d376070b50caddf1`. This candidate neither updates nor merges `main`. See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the source/test SHA and tree. Hardware acceptance and deployment remain separate gates.
+
 ## Canonical integration
 
 ### 2026-11-04 lowpass and motor integration
