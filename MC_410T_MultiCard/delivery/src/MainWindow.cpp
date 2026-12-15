@@ -736,6 +736,7 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_imagingController, &ImagingController::svcStopped, this, [this]() {
         m_imagingServiceReady.store(false, std::memory_order_release);
+        stopRingFeedWorker();
         if (!m_closing) settlePendingTerminalPngs(QStringLiteral("service_cancelled"));
         m_pendingRingDirectionRevision = 0;
         m_ringDirectionTarget = {};
@@ -752,7 +753,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_imagingController && m_imagingController->isRingMode())
             m_imagingTimer->stop();
 
-        if (m_restartRingOnSvcStop) {
+        if (m_restartRingOnSvcStop && !m_closing) {
             // 运行中修改了环形参数：停止完成后用新参数自动重启，保持实时成像开启
             m_restartRingOnSvcStop = false;
             if (m_imagingController) m_imagingController->startSvc();
@@ -762,6 +763,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
+            m_chkRealtimeImaging->setEnabled(!m_closing);
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
             finalizeRingVideo(QStringLiteral("imaging_stopped"));
@@ -794,6 +796,9 @@ MainWindow::MainWindow(QWidget *parent)
         updateRingImagingStatus();
     });
     connect(m_imagingController, &ImagingController::svcReady, this, [this]() {
+        // No per-click connection: a cancelled request cannot attach to a later START.
+        if (m_closing || !m_imagingController->isRunning()) return;
+        const bool initial = !m_imagingEnabled;
         m_ringSnapshotAdmissionBlocked.store(false, std::memory_order_release);
         m_lastPresentedRingSubmit = 0;
         m_lastPresentedRingRound = {};
@@ -805,10 +810,15 @@ MainWindow::MainWindow(QWidget *parent)
         m_imagingServiceReady.store(true, std::memory_order_release);
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
-            const bool running = m_imagingController->isRunning();
-            m_chkRealtimeImaging->setChecked(running);
-            if (running) setImagingParamControlsEnabled(false);
+            m_chkRealtimeImaging->setChecked(true);
+            m_chkRealtimeImaging->setEnabled(true);
+            setImagingParamControlsEnabled(false);
         }
+        recordDiagnosticAction(QStringLiteral("imaging_service_ready"),
+            {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
+        m_imagingEnabled = true;
+        if (!m_imagingController->isRingMode()) m_imagingTimer->start();
+        if (initial) onImagingStarted();
         updateRingImagingStatus();
     });
 
@@ -2979,6 +2989,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 // 此时 svcReady 不会再发出，直接恢复馈送与 UI 状态，
                 // 避免环形模式无成像弹窗/线性模式定时器不启动
                 m_imagingEnabled = true;
+                m_imagingServiceReady.store(true, std::memory_order_release);
                 if (m_imagingController->isRingMode()) {
                     configureRingAssembler();
                     startRingFeedWorker();
@@ -2992,29 +3003,9 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             }
             if (m_imagingController->isRingMode())
                 m_lblImagingStatus->setText(QStringLiteral("环形成像服务准备中…"));
-            auto conn = std::make_shared<QMetaObject::Connection>();
-            *conn = connect(m_imagingController, &ImagingController::svcReady,
-                            this, [this, conn]() {
-                disconnect(*conn);
-                recordDiagnosticAction(QStringLiteral("imaging_service_ready"),
-                    {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
-                m_imagingEnabled = true;
-                if (!(m_imagingController && m_imagingController->isRingMode()))
-                    m_imagingTimer->start();   // 环形模式由独立工作线程馈送
-                if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
-                onImagingStarted();
-                updateRingImagingStatus();   // 环形模式：服务就绪后先显示“成像中，等待重建数据…”
-            });
-            QTimer::singleShot(5000, this, [this, conn]() {
-                if (m_chkRealtimeImaging && !m_chkRealtimeImaging->isEnabled()) {
-                    disconnect(*conn);
-                    m_imagingEnabled = m_imagingController->isRunning();
-                    recordDiagnosticAction(QStringLiteral("imaging_service_ready_timeout"),
-                        {{"monotonicNs", QString::number(paimage::SocketReceiver::now())},
-                         {"serviceRunning", m_imagingEnabled}});
-                    m_chkRealtimeImaging->setEnabled(true);
-                }
-            });
+            // A checked box can cancel preparation, never authorize input.
+            // Only the controller's matched START ACK raises serviceReady.
+            m_chkRealtimeImaging->setEnabled(true);
         } else {
             recordDiagnosticAction(QStringLiteral("imaging_start_failed"),
                 {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
@@ -5178,20 +5169,25 @@ void MainWindow::onImagingError(const QString &error)
 {
     finalizeRingVideo(QStringLiteral("imaging_stopped"));
     m_imagingServiceReady.store(false, std::memory_order_release);
+    m_restartRingOnSvcStop = false;
+    m_ringSnapshotAdmissionBlocked.store(true, std::memory_order_release);
+    stopRingFeedWorker();
     settlePendingTerminalPngs(QStringLiteral("service_error"));
     if (m_imagingBypass) m_imagingBypass->setServiceReady(false);
     logMessage(QString("成像错误: %1").arg(error));
     m_imagingTimer->stop();
     m_roundUi.clearPreviewRound();
     m_imagingEnabled = false;
+    const bool releasing = m_imagingController && m_imagingController->hasActiveService()
+                            && !m_imagingController->isRunning();
     if (m_chkRealtimeImaging) {
-        m_chkRealtimeImaging->setEnabled(true);
+        m_chkRealtimeImaging->setEnabled(!m_closing && !releasing);
         QSignalBlocker blocker(m_chkRealtimeImaging);
         m_chkRealtimeImaging->setChecked(false);
     }
-    setImagingParamControlsEnabled(true);   // 启动失败等场景不会经过 svcStopped，直接恢复控件
+    setImagingParamControlsEnabled(!releasing);  // 有活动资源时由 svcStopped 重新开放入口
     if (m_lblImagingStatus) {
-        m_lblImagingStatus->setText("成像错误");
+        m_lblImagingStatus->setText(QStringLiteral("成像失败，释放后请重新勾选（原始采集独立）"));
         m_lblImagingStatus->setStyleSheet(
             "color: #FF4444; background: transparent; padding: 2px 8px;"
             "font-size: 12px;");
@@ -5719,8 +5715,8 @@ void MainWindow::updateRingImagingStatus()
         .arg(progress.accumulated).arg(progress.expected); break;
     case State::Draining:
         status = progress.valid() && progress.accumulated < progress.expected
-            ? QStringLiteral("采集已到上限，重建中 %1 / %2 块").arg(progress.accumulated).arg(progress.expected)
-            : QStringLiteral("采集已到上限，重建完整性待确认");
+            ? QStringLiteral("本轮成像输入已达上限，重建中 %1 / %2 块").arg(progress.accumulated).arg(progress.expected)
+            : QStringLiteral("本轮成像输入已达上限，重建完整性待确认");
         break;
     case State::Complete: status = QStringLiteral("本轮重建完整 · %1 / %2 块（软件覆盖，物理相位未验证）")
         .arg(progress.accumulated).arg(progress.expected); break;
@@ -5742,6 +5738,7 @@ void MainWindow::updateRingImagingStatus()
     if (progress.calibrationFallback)
         status += QStringLiteral(" · 文件标定未应用，使用基础参数");
     m_lblImagingStatus->setText(status);
+    m_lblImagingStatus->setToolTip(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }
 

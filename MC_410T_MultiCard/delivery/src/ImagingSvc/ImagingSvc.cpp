@@ -74,6 +74,7 @@ bool ImagingSvc::initialize()
     try {
         m_zmqCtx    = new zmq::context_t(1);
         m_zmqSocket = new zmq::socket_t(*m_zmqCtx, zmq::socket_type::pair);
+        m_zmqSocket->set(zmq::sockopt::linger,0);
         m_zmqSocket->connect(ZMQ_IPC_ENDPOINT);
     } catch (const zmq::error_t &e) {
         qCritical() << "ImagingSvc: ZMQ connect failed:" << e.what();
@@ -124,7 +125,7 @@ void ImagingSvc::pollControlMessages()
 
     try {
         zmq::message_t msg;
-        while (m_zmqSocket->recv(msg, zmq::recv_flags::dontwait)) {
+        while (!m_retiring && m_zmqSocket->recv(msg, zmq::recv_flags::dontwait)) {
             QByteArray data(static_cast<const char *>(msg.data()),
                             static_cast<int>(msg.size()));
             QJsonDocument doc = QJsonDocument::fromJson(data);
@@ -142,6 +143,7 @@ void ImagingSvc::pollControlMessages()
 // =====================================================================
 void ImagingSvc::processMessage(const QJsonObject &msg)
 {
+    if (m_retiring) return;
     QString cmd = msg["cmd"].toString();
 
     if (cmd == "configure") {
@@ -212,6 +214,12 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
         m_ringRound.close();
         if (!resetRingRecon()) return;
     } else if (cmd == "start") {
+        if (m_ringMode && m_fbpSettings.enabled) {
+            if (m_running || m_startToken.isEmpty() ||
+                msg.value("token").toString()!=m_startToken ||
+                msg.value("mapping_epoch").toString()!=m_mappingEpoch ||
+                QString::number(m_ringEpoch)!=m_mappingEpoch) return;
+        }
         m_ringObs.beginSession();
         m_ringRound.resetSession();
         m_ringExpectedSeq = 0; m_ringSequenceIncomplete = false;
@@ -229,6 +237,12 @@ void ImagingSvc::processMessage(const QJsonObject &msg)
             m_ringPrevAngle[c] = 0.0f;
             m_ringPrevRadius[c] = 0.0f;
         }
+        if (m_ringMode && m_fbpSettings.enabled) {
+            const QJsonObject ack{{"cmd","ring_fbp_started"},{"token",m_startToken},
+                                  {"mapping_epoch",m_mappingEpoch}};
+            if (!trySendProgress(QJsonDocument(ack).toJson(QJsonDocument::Compact)))
+                retireFbp(); // No input expected until the controller sees this ACK.
+        }
     } else if (cmd == "stop") {
         sendRingObservation("final", m_ringObs.snapshot());
         m_running = false;
@@ -245,6 +259,9 @@ void ImagingSvc::processConfigure(const QJsonObject &params)
     // 环形扫描并行分支：与线性 pa_recon 完全独立
     if (params["imagingMode"].toString() == "ring") {
         m_ringMode = true; m_ringConfigReady = false; m_running = false;
+        const auto ring=params.value("ring").toObject();
+        m_startToken=ring.value("fbpPrepareToken").toString();
+        m_mappingEpoch=ring.value("fbpMappingEpoch").toString();
         if (params.value("ringInputProtocolVersion").toInt() != 3) {
             m_running = false; m_ringEpoch = 0; m_ringSharedMemory.close();
             sendError("环形输入协议版本不匹配（需要 v3）", 2010); return;
@@ -719,9 +736,13 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
              << "blockSize=" << m_ringBlockSize
              << "frameSize=" << m_ringFrameSize << "nx=" << nx;
     if(fbpSettings.enabled&&m_zmqSocket){
-        const QByteArray data=QJsonDocument(QJsonObject{{"cmd","ring_fbp_configured"},{"token",ring.value("fbpPrepareToken")}}).toJson(QJsonDocument::Compact);
-        try{m_zmqSocket->send(zmq::buffer(data.constData(),size_t(data.size())),zmq::send_flags::dontwait);}
-        catch(const zmq::error_t&e){sendError(QString::fromUtf8(e.what()),2016);}
+        if (m_startToken.isEmpty() || m_mappingEpoch!=QString::number(m_ringEpoch)) {
+            sendError(QStringLiteral("FBP 配置身份不匹配"),2016,true);
+            return;
+        }
+        const QJsonObject ack{{"cmd","ring_fbp_configured"},{"token",m_startToken},
+                              {"mapping_epoch",m_mappingEpoch}};
+        if (!trySendProgress(QJsonDocument(ack).toJson(QJsonDocument::Compact))) retireFbp();
     }
 }
 
@@ -955,14 +976,18 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
     }
     // FBP publishes its physical RF sum; DAS retains its accepted acc/accW snapshot.
     if (hasOutput && (fbp ?
-        (ring_fbp_snapshot(m_fbp[0],m_ringDisplay0.data()) || ring_fbp_snapshot(m_fbp[1],m_ringDisplay1.data())) :
+        (
+#ifdef RING_TIMEVAR_TEST_SEAM
+         m_testSnapshotFailure ||
+#endif
+         ring_fbp_snapshot(m_fbp[0],m_ringDisplay0.data()) || ring_fbp_snapshot(m_fbp[1],m_ringDisplay1.data())) :
         (ring_recon_cuda_snapshot(m_ringCuda[0], m_ringDisplayNx, m_ringDisplayStep,
                                  m_ringDisplay0.data()) != 0 ||
         ring_recon_cuda_snapshot(m_ringCuda[1], m_ringDisplayNx, m_ringDisplayStep,
                                  m_ringDisplay1.data()) != 0))) {
         if (fbp) { m_running = false; m_ringRound.close(); }
         sendError(QString("ring_recon_cuda_snapshot failed: %1")
-                      .arg(QString::fromUtf8(m_fbpSettings.enabled?ring_fbp_error():ring_recon_cuda_last_error())), 2011);
+                      .arg(QString::fromUtf8(m_fbpSettings.enabled?ring_fbp_error():ring_recon_cuda_last_error())), 2011,fbp);
         return;
     }
     ++m_ringBlockIndex; // processed inputs, not a count of complete FBP blocks
@@ -994,6 +1019,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
                            {"source_ended", sourceRoundComplete}};
         ring_round_identity::add(status, round);
         if (fbp) {
+            status["recon_algorithm"] = "exact_fbp";
             status["fbp_received"] = m_ringBlockIndex;
             status["rows_per_stream"] = m_fbpLedger.minRows(m_ringChannels);
             status["pending_rows"] = m_fbpLedger.pendingRows;
@@ -1073,7 +1099,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
         if (outputLock != ring_input::Result::Ok && outputLock != ring_input::Result::Abandoned) {
             if (sourceRoundComplete) { m_ringRound.close(); resetRingRecon(); }
             sendError(QStringLiteral("环形输出锁失败 session=%1 round=%2 submit=%3")
-                          .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2019);
+                          .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2019,fbp);
             return;
         }
         auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
@@ -1238,7 +1264,7 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
         // A failed batch never publishes a half-updated wavelength pair.
         m_running=false;
         if (!resetRingRecon()) return false;
-        sendError(QString::fromUtf8(e.what()),2017);return false;
+        sendError(QString::fromUtf8(e.what()),2017,true);return false;
     }
 }
 
@@ -1358,6 +1384,9 @@ void ImagingSvc::sendRingObservation(const char *kind,
 bool ImagingSvc::resetRingRecon()
 {
     const int failed = paimage::resetFbpPair([this](int w) {
+#ifdef RING_TIMEVAR_TEST_SEAM
+        if (m_testResetFailure && w==0) return true;
+#endif
         return m_fbp[w] && ring_fbp_reset(m_fbp[w]) != 0;
     });
     m_fbpLedger = {};
@@ -1366,7 +1395,7 @@ bool ImagingSvc::resetRingRecon()
         m_running = false;
         m_ringConfigReady = false;
         m_ringRound.close();
-        sendError(QStringLiteral("FBP 清零失败，停止本次成像，需重新配置 (mask=%1)").arg(failed), 2018);
+        sendError(QStringLiteral("FBP 清零失败，停止本次成像，需重新配置 (mask=%1)").arg(failed), 2018,true);
         return false;
     }
     for(auto& c:m_fbpStreams)for(auto& s:c)s.reset();
@@ -1550,24 +1579,25 @@ void ImagingSvc::sendStatus(float fps)
     }
 }
 
-void ImagingSvc::sendError(const QString &errMsg, int code)
+void ImagingSvc::retireFbp()
 {
-    QJsonObject msg;
-    msg["cmd"] = "error";
-    msg["msg"] = errMsg;
-    msg["code"] = code;
+    if (m_retiring) return;
+    m_retiring=true;
+    m_running=false;
+    m_ringConfigReady=false;
+    m_ringRound.close();
+    if (m_pollTimer) m_pollTimer->stop();
+    emit fatalStopRequested();
+}
 
-    QJsonDocument doc(msg);
-    QByteArray data = doc.toJson(QJsonDocument::Compact);
-
-    zmq::message_t zmsg(static_cast<size_t>(data.size()));
-    std::memcpy(zmsg.data(), data.constData(), static_cast<size_t>(data.size()));
-
-    try {
-        if (m_zmqSocket) {
-            m_zmqSocket->send(zmsg, zmq::send_flags::dontwait);
-        }
-    } catch (...) {
-        // 静默
-    }
+void ImagingSvc::sendError(const QString &errMsg,int code,bool invalidatesFbp)
+{
+    // A transient preview timeout has its own observation and never calls
+    // this path. Configuration rejection is fatal to this unreleased START;
+    // runtime errors are classified by the caller, not the numeric code.
+    const bool fatal=invalidatesFbp || (m_ringMode && !m_running && !m_startToken.isEmpty());
+    QJsonObject msg{{"cmd","error"},{"msg",errMsg},{"code",code},{"fatal",fatal},
+                    {"token",m_startToken},{"mapping_epoch",m_mappingEpoch}};
+    trySendProgress(QJsonDocument(msg).toJson(QJsonDocument::Compact));
+    if (fatal) retireFbp(); // finished() is authoritative even if the message was dropped
 }

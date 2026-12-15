@@ -73,7 +73,8 @@ struct RawSaveAudit {
         if (totals.gap()) warn("unconfirmed");
         scope->completed.add(totals);
         // Missing in one round and an extra column elsewhere never cancel.
-        scope->completed.orderUnknown |= totals.gap() && totals.admitted != totals.expected;
+        scope->completed.orderUnknown |= totals.gap() &&
+            (totals.admitted != totals.expected || totals.admitted != totals.confirmed);
         scope->publish({round,scope->card,scope->capture,totals,
                         fragment ? "fragment" : "round", firstFragment});
     }

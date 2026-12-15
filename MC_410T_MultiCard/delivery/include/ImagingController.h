@@ -23,6 +23,7 @@
 #include "RingTimevarLowpassConfig.h"
 #include "RingFbpSettings.h"
 #include "RingFbpSettlement.h"
+#include "RingFbpHandshake.h"
 #include "RingShmObservability.h"
 #include "RingSnapshotCopy.h"
 #include "RingTerminalSnapshot.h"
@@ -55,6 +56,7 @@ public:
     void stopSvc();
     bool isRunning() const;
     bool hasActiveService() const { return m_svcResourcesActive; }
+    bool preparingFbp() const { return m_fbpPreparing.load(); }
 
     // 配置（在 startSvc 之前调用）
     void configure(const GeneralParams &general,
@@ -202,6 +204,8 @@ private:
     QJsonObject m_fbpCalibration;
     std::atomic<bool> m_fbpPreparing{false};
     quint64 m_fbpPrepareToken=0;
+    RingFbpHandshake m_fbpHandshake;
+    void failFbp(const QString& reason);
     quint64 m_svcLifecycleToken = 0;
     bool m_stopping = false;
     bool m_svcResourcesActive = false;
@@ -212,6 +216,7 @@ private:
     ring_input::NativeMapping m_ringMapping;
     ring_input::Mutex m_ringInputMutex;
 #ifdef RING_INPUT_TEST_SEAM
+    bool m_testDropStartAck=false, m_testDroppedStartAck=false;
     std::atomic<int> m_testFailRingNotifications{0};
     friend struct RingLayoutRegression;
     std::function<void()> m_testBeforeRingCopy;

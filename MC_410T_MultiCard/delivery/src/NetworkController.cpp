@@ -593,13 +593,13 @@ void NetworkController::stopSaving() {
     if(m_paimage){
         if (!m_paimageSavingRequested) return;
         m_paimageSavingRequested = false;
-        m_autoSaveActive=0;
         {
             const std::lock_guard<std::mutex> lock(m_rawSaveIntentMutex);
             m_rawSaveIntent = {};
         }
         const auto request = m_saveRequestId;
         const auto generation = m_paimageConfigDrain ? 0 : m_paimage->output().stopSaving();
+        m_autoSaveActive=0; // no boundary can observe a disabled route before the admission fence
         if (m_paimageConfigDrain && m_paimageSaveReceipt != m_suspendedSaveReceipt)
             finishPaimageSaveReceipt(m_paimageSaveReceipt, QStringLiteral("stopped_before_activation"));
         recordDiagnosticEvent("paimage.save","save_stop_requested",DiagnosticRecorder::Severity::Info,

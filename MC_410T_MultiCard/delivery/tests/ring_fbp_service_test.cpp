@@ -138,6 +138,8 @@ static void run(bool twoOnly=false){
             ring_input::Identity identity{1,id,1,generation,0,seq,direction,final,seq};
             need(ring_input::publish(inputMutex,shm.data(),shm.capacity(),identity,rawCopy.data(),angleCopy.data(),channelCopy.data(),20)==ring_input::Result::Ok,"v3 publish");
         };
+        int retired=0;
+        QObject::connect(&svc,&ImagingSvc::fatalStopRequested,&svc,[&] { ++retired; });
         const auto *prepared0=svc.m_fbp[0], *prepared1=svc.m_fbp[1];
         const auto *preparedPreprocessing=svc.m_fbpDevice.get();
         need(svc.m_ringTimevarGpu.active()==timevar,"GPU STFT selection mismatch");
@@ -208,11 +210,30 @@ static void run(bool twoOnly=false){
             need(!ring_fbp_snapshot(svc.m_fbp[0],image.data()),"GPU duplicate test snapshot");
             need(std::any_of(image.begin(),image.end(),[](float v){return v!=0;}),"GPU duplicate test had no accumulation");
             need(!svc.processFbpBlock(raw,angles,channels,false)&&!svc.m_running,"GPU duplicate accepted");
+            need(svc.m_retiring && retired==1,"GPU processing error did not retire service");
             for(auto* fbp:svc.m_fbp){
                 need(!ring_fbp_snapshot(fbp,image.data()),"GPU duplicate reset snapshot");
                 need(std::all_of(image.begin(),image.end(),[](float v){return v==0;}),"GPU duplicate left a partial image");
             }
             for(auto& c:svc.m_fbpHistoryAngle)for(auto& a:c)need(!a,"GPU error left median history");
+        }
+        if(twoOnly && ccw && !splice && !layered) {
+            need(!retired,"normal progress or invalid draft retired a running service");
+            if(timevar) {
+                svc.m_testResetFailure=true;
+                need(!svc.resetRingRecon(),"failed reset returned success");
+            } else {
+                svc.m_testSnapshotFailure=true;
+                publish(4,0,1,false,ccw);
+                svc.processRingPulse(1,4,{0,5,5});
+                ring_input::View copied{};
+                need(ring_input::layout(shm.data(),shm.capacity(),true,copied) &&
+                     copied.meta->acknowledged_id==4,"fault must occur after the real SHM acknowledgement");
+            }
+            need(retired==1 && svc.m_retiring && !svc.m_running && !svc.m_ringConfigReady,
+                 "unrecoverable fault left a live service after ACK");
+            svc.retireFbp();
+            need(retired==1,"duplicate fatal callback");
         }
         std::cout<<"service PASS M="<<M<<" ccw="<<ccw<<" splice="<<splice<<" layered="<<layered
                  <<" timevar="<<timevar<<" staged="<<staged<<'\n';

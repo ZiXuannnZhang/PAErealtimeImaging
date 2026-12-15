@@ -1286,7 +1286,7 @@ public:
             check(window.m_roundUi.closePreviewGate({statusSession, 0}, 2000),
                   "late start UI reset erased the already admitted gate identity");
             window.updateRingImagingStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("采集已到上限")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮成像输入已达上限")),
                   "cap status did not reach the label");
             auto reportProgress = [&](int accumulated, bool verified, bool sourceEnded) {
                 QJsonObject message{{"cmd", "ring_reconstruction_progress"},

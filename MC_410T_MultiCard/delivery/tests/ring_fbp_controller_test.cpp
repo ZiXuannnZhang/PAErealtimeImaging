@@ -297,6 +297,47 @@ static int faultsTest(QCoreApplication &app)
 
 // Real controller -> ZMQ -> deployed ImagingSvc -> CUDA -> SHM readiness test.
 struct RingLayoutRegression {
+    static QJsonObject activeAck(ImagingController& controller) {
+        const auto& id=controller.m_fbpHandshake;
+        return {{"cmd","ring_fbp_started"},{"token",QString::number(id.token)},
+                {"mapping_epoch",QString::number(id.mapping)}};
+    }
+    static bool preparing(ImagingController& controller,const QJsonObject& oldAck,bool drop) {
+        controller.m_testDropStartAck=drop;
+        controller.processMessage(oldAck);
+        auto wrong=activeAck(controller);
+        wrong["mapping_epoch"]=oldAck.value("mapping_epoch");
+        wrong["cmd"]="ring_fbp_configured";
+        controller.processMessage(wrong);
+        controller.processMessage(activeAck(controller)); // START before configure
+        return !controller.isRunning() && !controller.m_ringAdmission &&
+               controller.preparingFbp() &&
+               controller.m_fbpHandshake.stage==RingFbpHandshake::Stage::Preparing;
+    }
+    static bool lostAck(const ImagingController& controller) {
+        return controller.m_testDroppedStartAck && !controller.isRunning() && !controller.m_ringAdmission;
+    }
+    static bool challengeRunning(ImagingController& controller,QJsonObject previous) {
+        controller.processMessage(activeAck(controller)); // duplicate
+        previous["cmd"]="error"; previous["fatal"]=true; previous["code"]=2017;
+        previous["msg"]="stale fatal";
+        controller.processMessage(previous);
+        auto current=activeAck(controller);
+        current["cmd"]="error"; current["fatal"]=false;
+        current["msg"]="observation";
+        for (const int code : {2011,2017,2018}) {
+            current["code"]=code;
+            controller.processMessage(current);
+        }
+        return controller.isRunning() && controller.m_ringAdmission &&
+               controller.m_fbpHandshake.stage==RingFbpHandshake::Stage::Ready;
+    }
+    static void failRunning(ImagingController& controller) {
+        auto event=activeAck(controller);
+        event["cmd"]="error"; event["code"]=2017;
+        event["msg"]="injected current fatal"; event["fatal"]=true;
+        controller.processMessage(event);
+    }
     static int optionalCalibration() {
         QTemporaryDir files;
         if (!files.isValid()) return 1;
@@ -627,9 +668,25 @@ int main(int argc,char**argv){
     for(int ch=0;ch<8;++ch){c.enabledChannels[ch]=ch<4;c.radiusPerChannel[ch]=.004;}
     RingTimevarLowpassConfig tv;tv.fcMaxMhz=4;tv.fcMinMhz=1;
     RingFbpSettings fbp;fbp.enabled=true;fbp.angularSamples=129;
-    int ready=0,frames=0,phase=0,result=1;bool prepared=false,failed=false;
+    const bool exerciseRecovery=app.arguments().contains(QStringLiteral("--lifecycle-recovery"));
+    // Cancel during prepare, drop a real START ACK, reject a matched runtime
+    // fatal without another input, then reconstruct on a fresh real process.
+    const int finalPhase=exerciseRecovery ? 3 : 1;
+    int ready=0,frames=0,phase=0,result=1,expectedFailures=0;
+    bool prepared=false,failed=false;
+    QJsonObject previous,current;
     auto fail=[&](const QString& e){std::cerr<<e.toStdString()<<'\n';failed=true;QTimer::singleShot(0,&controller,&ImagingController::stopSvc);QTimer::singleShot(2000,&app,&QCoreApplication::quit);};
-    QObject::connect(&controller,&ImagingController::svcError,&app,fail);
+    QObject::connect(&controller,&ImagingController::svcError,&app,[&](const QString& why){
+        if(exerciseRecovery && phase==1 && expectedFailures==0 && !ready &&
+           why.contains(QStringLiteral("启动未获服务确认")) && RingLayoutRegression::lostAck(controller)) {
+            ++expectedFailures; return;
+        }
+        if(exerciseRecovery && phase==2 && expectedFailures==1 && ready==1 &&
+           why=="injected current fatal" && RingLayoutRegression::lostAck(controller)) {
+            ++expectedFailures; return;
+        }
+        fail(why);
+    });
     QObject::connect(&controller,&ImagingController::svcStatus,&app,[&](const QString&s,float){if(s==QStringLiteral("FBP 走时表和精确核准备完成"))prepared=true;});
     auto submit=[&]{QVector<float>raw(24*512),angles(24);QVector<quint8> channels(24);
         for(int j=0;j<6;++j)for(int ch=0;ch<4;++ch){int p=j*4+ch;channels[p]=ch;angles[p]=float(c.sectorStartDeg+ch*90+(frames*3+j/2+j%2)*10);
@@ -637,20 +694,42 @@ int main(int argc,char**argv){
         if(!controller.submitRingBlock(raw,angles,channels,{1,0},frames,nullptr,frames==2,1,
                                        {frames,frames*6+5,frames*6+5}))fail("submit rejected after ready");};
     QObject::connect(&controller,&ImagingController::svcReady,&app,[&]{
-        ++ready;if(phase!=1||!prepared||ready!=1){fail("premature or duplicate FBP readiness");return;}submit();});
+        ++ready;
+        if(!prepared || phase!=ready+(exerciseRecovery?1:0) ||
+           !RingLayoutRegression::challengeRunning(controller,previous)) {
+            fail("premature or duplicate FBP readiness"); return;
+        }
+        if(exerciseRecovery && phase==2) {
+            RingLayoutRegression::failRunning(controller); return;
+        }
+        if(phase!=finalPhase || expectedFailures!=(exerciseRecovery?2:0)) {
+            fail("missing failure evidence"); return;
+        }
+        submit();
+    });
     QObject::connect(&controller,&ImagingController::ringSnapshotReady,&app,
         [&](int,quint64,bool,quint64,quint64,bool complete,int buffer){
             controller.releaseSnapshotBuffer(buffer);++frames;
             if(complete!=(frames==3)){fail("source final contract changed");return;}
-            if(frames==3){result=0;phase=2;controller.stopSvc();}else submit();});
+            if(frames==3){result=0;phase=99;controller.stopSvc();}else submit();});
     QObject::connect(&controller,&ImagingController::svcStopped,&app,[&]{
-        if(failed||phase==2){app.quit();return;}
-        phase=1;if(!controller.startSvc())fail("restart failed");});
+        if(failed||phase==99){app.quit();return;}
+        if(phase>=finalPhase || expectedFailures!=phase){fail("unexpected stop");return;}
+        ++phase; prepared=false;
+        previous=current;
+        if(!controller.startSvc()){fail("restart failed");return;}
+        current=RingLayoutRegression::activeAck(controller);
+        if(!RingLayoutRegression::preparing(controller,previous,exerciseRecovery&&phase==1))
+            fail("stale preparation acknowledged");
+    });
     if(!controller.configureRing(c,tv,nullptr,fbp)||!controller.startSvc())return 2;
+    current=RingLayoutRegression::activeAck(controller);
     QTimer::singleShot(50,&controller,&ImagingController::stopSvc);
-    QTimer::singleShot(30000,&app,[&]{fail("controller integration timed out");});
+    QTimer::singleShot(50000,&app,[&]{fail("controller integration timed out");});
     app.exec();
-    if(!failed&&result==0&&ready==1&&frames==3)std::cout<<"PASS FBP cancelled startup, prepared acknowledgement, restart, 3 real service snapshots and final\n";
+    if(!failed&&result==0&&ready==(exerciseRecovery?2:1)&&frames==3)
+        std::cout<<"PASS FBP prepare/START, stale ACK isolation, failures="<<expectedFailures
+                 <<", restart, 3 real service snapshots and final\n";
     else result=1;
     return result;
 }

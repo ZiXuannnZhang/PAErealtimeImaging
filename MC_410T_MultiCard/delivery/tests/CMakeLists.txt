@@ -58,6 +58,8 @@ add_custom_command(TARGET ring_fbp_controller_test POST_BUILD COMMAND ${CMAKE_CO
     "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/zeromq/bin/libzmq-v141-mt-4_3_5.dll"
     "$<TARGET_FILE_DIR:ring_fbp_controller_test>")
 add_test(NAME ring_fbp_controller_test COMMAND ring_fbp_controller_test)
+add_test(NAME ring_fbp_recovery_test COMMAND ring_fbp_controller_test --lifecycle-recovery)
+set_tests_properties(ring_fbp_recovery_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 add_test(NAME ring_fbp_optional_calibration_test COMMAND ring_fbp_controller_test --calibration)
 add_test(NAME ring_fbp_controller_burst_test COMMAND ring_fbp_controller_test --burst)
 add_test(NAME ring_fbp_controller_faults_test COMMAND ring_fbp_controller_test --faults)
@@ -177,6 +179,9 @@ add_executable(ring_block_assembler_test
 target_include_directories(ring_block_assembler_test PRIVATE ../include)
 target_compile_features(ring_block_assembler_test PRIVATE cxx_std_17)
 enable_testing()
+add_executable(ring_lifecycle_evidence_test ring_lifecycle_evidence_test.cpp)
+target_include_directories(ring_lifecycle_evidence_test PRIVATE ../include)
+add_test(NAME ring_lifecycle_evidence_test COMMAND ring_lifecycle_evidence_test)
 if(WIN32)
     add_executable(ring_video_recorder_test ring_video_recorder_test.cpp
         ../src/RingVideoRecorder.cpp ../src/PaimageAcquisition/AutoSaveRoundCoordinator.cpp)

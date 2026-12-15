@@ -190,7 +190,11 @@ bool ImagingController::startSvc()
     // 300ms 在系统负载高时 ZMQ PAIR 连接可能尚未建立，configure 会丢失，
     // 加长到 1000ms 保证连接就绪（PAIR connect 前发送的消息会被丢弃）。
     const bool prepareFbp=m_ringMode&&m_fbpSettings.enabled;
-    if(prepareFbp){m_fbpPreparing=true;m_running=true;++m_fbpPrepareToken;}
+    if (prepareFbp) {
+        m_fbpPreparing=true;
+        m_running=false;
+        m_fbpHandshake.arm(++m_fbpPrepareToken,m_ringActiveEpoch);
+    }
     const auto token=m_fbpPrepareToken;
     const auto lifecycle = m_svcLifecycleToken;
     QTimer::singleShot(1000, this, [this,prepareFbp,token,lifecycle]() {
@@ -204,7 +208,7 @@ bool ImagingController::startSvc()
 
 void ImagingController::stopSvc()
 {
-    m_fbpPreparing=false;++m_fbpPrepareToken;
+    m_fbpPreparing=false;++m_fbpPrepareToken; m_fbpHandshake.clear();
 #ifdef MAINWINDOW_START_TEST_SEAM
     ++m_testSvcStops;
 #endif
@@ -251,7 +255,7 @@ void ImagingController::finishStopSvc()
     if (!m_svcResourcesActive) return;
     ++m_svcLifecycleToken;
     m_stopping = true;
-    m_fbpPreparing = false; ++m_fbpPrepareToken;
+    m_fbpPreparing = false; ++m_fbpPrepareToken; m_fbpHandshake.clear();
     if (m_pollTimer) { m_pollTimer->stop(); delete m_pollTimer; m_pollTimer = nullptr; }
     // 先置停止标志，再无条件汇合环形帧工作线程（不再用超时放行），
     // 最后释放共享内存/ZMQ，杜绝工作线程访问已释放资源。
@@ -628,9 +632,13 @@ void ImagingController::pumpRingInput()
           m_ringPendingBytes = 0; m_ringPendingCount = 0;
           // Invalidate a possibly still-ready slot on the next pump.
           m_ringRequestedEpoch = newRingEpoch(); }
-        emit ringInputFailed();
         m_ringInFlight = RingBlock{}; m_ringHasInFlight = false; m_ringPublished = false;
-        emit svcError(QStringLiteral("环形输入中止：") + reason);
+        if (m_fbpHandshake.stage!=RingFbpHandshake::Stage::Off) {
+            failFbp(QStringLiteral("环形输入中止：")+reason);
+        } else {
+            emit ringInputFailed();
+            emit svcError(QStringLiteral("环形输入中止：") + reason);
+        }
     };
     const auto now = std::chrono::steady_clock::now();
     if (rejectionOverflow) { fail(QStringLiteral("容量拒收证据队列溢出")); return; }
@@ -1140,28 +1148,34 @@ std::uint64_t ImagingController::ringLastSubmitIndex() const
 // =====================================================================
 void ImagingController::onSvcStarted()
 {
+    if (sender()!=m_svcProcess || m_stopping || !m_svcResourcesActive) return;
     emit svcStatus(QString("ImagingSvc 进程已启动, PID=%1")
                        .arg(m_svcProcess ? m_svcProcess->processId() : 0), 0, /*diagnosticOnly=*/true);
 }
 
 void ImagingController::onSvcFinished(int exitCode, QProcess::ExitStatus status)
 {
+    if (sender()!=m_svcProcess || !m_svcResourcesActive) return;
+    const auto lifecycle=m_svcLifecycleToken;
     m_running = false;
     closeRingAdmission();
     if (m_ringMode) emit ringInputFailed();
-    if (status == QProcess::CrashExit && !m_suppressSvcCrashError) {
-        emit svcError(QString("ImagingSvc crashed (exit code %1)").arg(exitCode));
-    }
-    finishStopSvc();
+    if (!m_suppressSvcCrashError && !m_stopping)
+        emit svcError(QStringLiteral("ImagingSvc 意外退出（%1，代码 %2），请重新开启成像")
+            .arg(status==QProcess::CrashExit ? "crash" : "normal").arg(exitCode));
+    if (lifecycle==m_svcLifecycleToken) finishStopSvc();
 }
 
 void ImagingController::onSvcErrorOccurred(QProcess::ProcessError error)
 {
+    if (sender()!=m_svcProcess || !m_svcResourcesActive || m_stopping) return;
+    const auto lifecycle=m_svcLifecycleToken;
     m_running = false;
     closeRingAdmission();
     if (m_ringMode) emit ringInputFailed();
     if (!m_suppressSvcCrashError)
         emit svcError(QString("ImagingSvc process error: %1").arg(error));
+    if (lifecycle!=m_svcLifecycleToken) return;
     if (error == QProcess::FailedToStart) finishStopSvc();
     else stopSvc();
 }
@@ -1174,6 +1188,7 @@ void ImagingController::pollControlMessages()
     const auto lifecycle = m_svcLifecycleToken;
     if (m_ringAdmission.load()) ensureRingWorkerStarted();
     pumpRingInput();
+    if (lifecycle!=m_svcLifecycleToken) return;
     try {
         while (lifecycle == m_svcLifecycleToken) {
             zmq::message_t msg;
@@ -1198,21 +1213,56 @@ void ImagingController::pollControlMessages()
 // =====================================================================
 // 信令处理
 // =====================================================================
+void ImagingController::failFbp(const QString& reason)
+{
+    if (m_stopping || !m_svcResourcesActive) return;
+    const auto lifecycle=m_svcLifecycleToken;
+    m_running=false;
+    m_fbpPreparing=false;
+    m_fbpHandshake.clear();
+    closeRingAdmission();
+    emit ringInputFailed();
+    emit svcError(reason);
+    if (lifecycle==m_svcLifecycleToken) stopSvc();
+}
+
 void ImagingController::processMessage(const QJsonObject &msg)
 {
     QString cmd = msg["cmd"].toString();
 
-    if(cmd=="ring_fbp_configured"){
-        const auto token=msg["token"].toString().toULongLong();
-        // Defer the transition and ignore readiness from a superseded startup.
-        QTimer::singleShot(0,this,[this,token]{
-            if(!m_fbpPreparing||token!=m_fbpPrepareToken||!m_running)return;
-            if(!sendCommand({{"cmd","start"}})){emit svcError("FBP 启动命令发送失败");stopSvc();return;}
-            m_fbpPreparing=false;
-            m_ringAdmission.store(true);
-            emit svcStatus(QStringLiteral("FBP 走时表和精确核准备完成"),0);
-            emit svcReady();
-        });
+    if (cmd=="ring_fbp_configured" || cmd=="ring_fbp_started") {
+        const auto token=msg.value("token").toString().toULongLong();
+        const auto mapping=msg.value("mapping_epoch").toString().toULongLong();
+        if (!m_fbpPreparing || !m_svcResourcesActive || m_stopping ||
+            !m_svcProcess || m_svcProcess->state()!=QProcess::Running) return;
+        if (cmd=="ring_fbp_configured") {
+            if (!m_fbpHandshake.configure(token,mapping)) return;
+            if (!sendCommand({{"cmd","start"},{"token",QString::number(token)},
+                              {"mapping_epoch",QString::number(mapping)}})) {
+                failFbp(QStringLiteral("FBP 启动命令发送失败"));
+                return;
+            }
+            const auto lifecycle=m_svcLifecycleToken;
+            QTimer::singleShot(5000,this,[this,lifecycle,token,mapping] {
+                if (lifecycle==m_svcLifecycleToken && m_fbpHandshake.matches(token,mapping) &&
+                    m_fbpHandshake.stage==RingFbpHandshake::Stage::Starting)
+                    failFbp(QStringLiteral("FBP 启动未获服务确认，请重试"));
+            });
+            return;
+        }
+#ifdef RING_INPUT_TEST_SEAM
+        if (m_testDropStartAck && m_fbpHandshake.matches(token,mapping)) {
+            m_testDropStartAck=false;
+            m_testDroppedStartAck=true;
+            return;
+        }
+#endif
+        if (!m_fbpHandshake.started(token,mapping)) return;
+        m_fbpPreparing=false;
+        m_running=true;
+        m_ringAdmission.store(true);
+        emit svcStatus(QStringLiteral("FBP 走时表和精确核准备完成"),0);
+        if (m_fbpHandshake.matches(token,mapping) && !m_stopping) emit svcReady();
     } else if (cmd == "ring_reconstruction_progress") {
         const auto round = ring_round_identity::parse(msg);
         std::uint64_t epoch = 0;
@@ -1220,6 +1270,11 @@ void ImagingController::processMessage(const QJsonObject &msg)
             ring_round_identity::parseDecimalUint64(msg.value("input_epoch"), epoch) &&
             epoch != 0 && epoch == m_ringActiveEpoch &&
             msg.value("coverage_verified").isBool() && msg.value("source_ended").isBool()) {
+#ifdef MAINWINDOW_START_TEST_SEAM
+            // The terminal SHM lane is independent of ordinary preview delivery.
+            if (msg.value("snapshot_ready").toBool() && msg.value("input_end").toBool())
+                m_testLastRingAlgorithm = msg.value("recon_algorithm").toString();
+#endif
             // A legacy service can report successful input counts but cannot
             // attest to per-stream drainage. Do not upgrade such FBP receipts.
             const bool settled = !m_fbpSettings.enabled ||
@@ -1281,8 +1336,13 @@ void ImagingController::processMessage(const QJsonObject &msg)
         emit imageReady(frameDataToImage(frameData, m_scanParams.nx, m_scanParams.ny), seq);
 
     } else if (cmd == "error") {
-        if(m_fbpPreparing.exchange(false))QTimer::singleShot(0,this,[this]{stopSvc();});
-        emit svcError(msg["msg"].toString());
+        if (m_fbpHandshake.stage!=RingFbpHandshake::Stage::Off) {
+            const auto token=msg.value("token").toString().toULongLong();
+            const auto epoch=msg.value("mapping_epoch").toString().toULongLong();
+            if (!m_fbpHandshake.matches(token,epoch)) return;
+            if (msg.value("fatal").toBool() || m_fbpPreparing) failFbp(msg["msg"].toString());
+            else emit svcStatus(msg["msg"].toString(),0);
+        } else if (!m_stopping) emit svcError(msg["msg"].toString());
 
     } else if (cmd == "status") {
         emit svcStatus("running", static_cast<float>(msg["fps"].toDouble()));
@@ -1319,7 +1379,7 @@ void ImagingController::sendConfigureAndStart()
 {
     if (!m_zmqSocket) return;
 
-    m_running = true;
+    m_running = !m_fbpPreparing.load();
     if (!m_ringMode) emit svcReady();
 
     // ══ 环形扫描并行分支：下发完整可配置参数 ══
@@ -1386,7 +1446,8 @@ void ImagingController::sendConfigureAndStart()
         ring["timevarLowpass"] = ring_timevar::toJson(m_ringTimevarConfig);
         ring["exactFbp"] = ring_fbp_settings::toJson(m_fbpSettings);
         ring["fbpCalibration"] = m_fbpCalibration;
-        ring["fbpPrepareToken"]=QString::number(m_fbpPrepareToken);
+        ring["fbpPrepareToken"]=m_fbpSettings.enabled ? QString::number(m_fbpPrepareToken) : QString{};
+        ring["fbpMappingEpoch"]=QString::number(m_ringActiveEpoch);
 
                 QJsonObject params;
         params["imagingMode"] = "ring";
@@ -1398,7 +1459,7 @@ void ImagingController::sendConfigureAndStart()
             emit svcStatus(QStringLiteral("正在准备 FBP 走时表和精确核"),0);
             const auto token=m_fbpPrepareToken;
             QTimer::singleShot(120000,this,[this,token]{if(m_fbpPreparing&&token==m_fbpPrepareToken){
-                emit svcError("FBP 配置预热超时");stopSvc();}});
+                failFbp(QStringLiteral("FBP 配置预热超时"));}});
             return;
         }
         QThread::msleep(10);

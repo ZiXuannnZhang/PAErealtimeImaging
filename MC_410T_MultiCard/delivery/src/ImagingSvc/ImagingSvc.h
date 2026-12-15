@@ -48,12 +48,18 @@ public:
 
     bool initialize();
 
+signals:
+    // Observed by the standalone process entry only. In-process regression
+    // fixtures can verify the fault without terminating the test executable.
+    void fatalStopRequested();
+
 private slots:
     void pollControlMessages();
 
 private:
 #ifdef RING_TIMEVAR_TEST_SEAM
     friend struct RingTimevarServiceTest;
+    bool m_testSnapshotFailure=false, m_testResetFailure=false;
     // Test-only observation of actual post-filter, pre-WL2 lines. Absent in production.
 #endif
     void processMessage(const QJsonObject &msg);
@@ -77,7 +83,10 @@ private:
                                 const paimage::RoundIdentity &round, bool reconstructionComplete,
                                 uint64_t processUs);
     void sendStatus(float fps);
-    void sendError(const QString &errMsg, int code);
+    void sendError(const QString &errMsg, int code, bool invalidatesFbp=false);
+    void retireFbp();
+    QString m_startToken, m_mappingEpoch;
+    bool m_retiring=false;
 
     pa_recon_qt::PAReconstructor *m_reconstructor;
     QSharedMemory *m_sharedMemory;
