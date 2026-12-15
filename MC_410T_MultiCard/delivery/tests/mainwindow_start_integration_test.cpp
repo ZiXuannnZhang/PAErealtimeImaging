@@ -869,6 +869,7 @@ public:
                 waitFor([&]{ return window.m_isMeasuring; }, "card START accepted");
                 card.expectCommand(paimage::startCommand());
 
+                const auto presentedBefore=window.m_lastPresentedRingRound;
                 const auto previewGate = std::make_shared<QSemaphore>();
                 auto releasePreview = std::shared_ptr<void>(nullptr, [previewGate](void*) { previewGate->release(); });
                 window.m_previewRenderPool.start([previewGate] { previewGate->acquire(); });
@@ -923,10 +924,27 @@ public:
                 }
                 check(pngDir.entryList({"*.png"},QDir::Files).size() == 2, "exactly one PNG pair per round");
                 if (!pass) {
+                    // A stale *display* may not advance the presented identity or
+                    // counters. It cannot veto an independently verified service
+                    // receipt. The old negative label check conflated the two.
+                    waitFor([&] { return window.m_roundUi.snapshot().reconProgress.sourceEnded; },
+                            "matching service progress must arrive independently of display");
                     const auto state = window.m_roundUi.snapshot();
-                    check(state.frameCount == 0 && state.frameEndEvents == 0 &&
-                          !window.m_lblImagingStatus->text().contains(QStringLiteral("本轮重建完整")),
-                          "a stale terminal cannot change the current display state");
+                    check(state.frameCount==0 && state.frameEndEvents==0 &&
+                          window.m_lastPresentedRingRound==presentedBefore &&
+                          window.m_lastPresentedRingSubmit==(std::numeric_limits<quint64>::max)(),
+                          "stale terminal changed presented pixels or a preview counter");
+                    check(state.previewRound==completed.back() &&
+                          state.reconProgress.accumulated==2 && state.reconProgress.expected==2 &&
+                          state.reconProgress.coverageVerified &&
+                          state.reconProgressState==paimage::RingReconProgressState::Complete,
+                          "only the same session/round's verified 2/2 may mark software coverage");
+                    const auto label=window.m_lblImagingStatus->text();
+                    check(label.contains(QStringLiteral("本轮重建完整")) && label.contains("2 / 2") &&
+                          label.contains(QStringLiteral("软件覆盖，物理相位未验证")),
+                          "service progress must not be downgraded or promoted to physical proof");
+                    std::cout<<"PASS stale display 0/0, verified 2/2 session="<<state.previewRound.measurementSession
+                             <<" round="<<state.previewRound.roundGeneration<<", decoded terminal PNG pair\n";
                 }
                 window.onStartListenClicked();
                 card.expectCommand(paimage::stopCommand());
@@ -1009,13 +1027,14 @@ public:
             const auto waveform = [](int sample, int trigger, int fixture) {
                 return ((sample / 19 + trigger * 3) % 31 - 15) * 30 * fixture;
             };
-            const auto deliver = [&](int acquisitionNs, int columns, int fixture) {
-                for (int trigger = 0; trigger < columns; ++trigger) {
+            const auto deliver = [&](int acquisitionNs, int columns, int fixture,
+                                     int first=0,int wireOffset=0) {
+                for (int trigger = first; trigger < columns; ++trigger) {
                     for (int offset = 0; offset < acquisitionNs * 2; offset += 1440) {
                         const auto size = std::min(1440, acquisitionNs * 2 - offset);
                         std::vector<unsigned char> bytes(size + 4);
                         bytes[0] = offset / 1440;
-                        bytes[2] = trigger;
+                        bytes[2] = trigger+wireOffset;
                         for (int i = 0; i < size; i += 8) {
                             const int sample = (offset + i) / 8;
                             const std::int32_t a = waveform(sample, trigger, fixture);
@@ -1029,7 +1048,7 @@ public:
                 }
             };
             const auto stopAndCheckRaw = [&](QDir directory, int acquisitionNs, int columns, int fixture,
-                                             paimage::RoundIdentity expectedRound = {}) {
+                                             paimage::RoundIdentity expectedRound = {},QString prior = {}) {
                 if (expectedRound.valid()) {
                     const std::lock_guard<std::mutex> lock(window.m_ringAssemblerMutex);
                     check(expectedRound.measurementSession == window.m_ringAdmissionSession,
@@ -1038,28 +1057,32 @@ public:
                 window.onStartListenClicked();
                 card.expectCommand(paimage::stopCommand());
                 waitFor([&] { return !window.m_netController; }, "real listener and raw writer stopped");
-                check(directory.cdUp(), "resolve raw output directory");
-                const int samples = acquisitionNs / 4;
-                static_assert(sizeof(qfloat16) == 2);
-                for (int channel : {1, -1}) {
-                    const auto pattern = channel == 1 ? "Card1_ChA_*.dat" : "Card1_ChB_*.dat";
-                    const auto files = directory.entryList({QString::fromLatin1(pattern)}, QDir::Files);
-                    check(files.size() == 1, "one file per raw channel");
-                    QFile data(directory.filePath(files.front()));
-                    check(data.open(QIODevice::ReadOnly), "read confirmed waveform");
-                    const auto bytes = data.readAll();
-                    check(bytes.size() == qint64(columns) * samples * 2, "raw A/B sizes match capture");
-                    for (int trigger = 0; trigger < columns; ++trigger) {
-                        for (int sample = 0; sample < samples; ++sample) {
-                            qfloat16 value;
-                            std::memcpy(&value, bytes.constData() + 2 * (trigger * samples + sample), 2);
-                            check(float(value) == channel * waveform(sample, trigger, fixture),
-                                  "raw A/B contents match the packet fixture and column order");
+                const auto verifyPair=[&](QDir directory) {
+                    directory=QFileInfo(directory.absolutePath()).dir();
+                    const int samples = acquisitionNs / 4;
+                    static_assert(sizeof(qfloat16) == 2);
+                    for (int channel : {1, -1}) {
+                        const auto pattern = channel == 1 ? "Card1_ChA_*.dat" : "Card1_ChB_*.dat";
+                        const auto files = directory.entryList({QString::fromLatin1(pattern)}, QDir::Files);
+                        check(files.size() == 1, "one file per raw channel");
+                        QFile data(directory.filePath(files.front()));
+                        check(data.open(QIODevice::ReadOnly), "read confirmed waveform");
+                        const auto bytes = data.readAll();
+                        check(bytes.size() == qint64(columns) * samples * 2, "raw A/B sizes match capture");
+                        for (int trigger = 0; trigger < columns; ++trigger) {
+                            for (int sample = 0; sample < samples; ++sample) {
+                                qfloat16 value;
+                                std::memcpy(&value, bytes.constData() + 2 * (trigger * samples + sample), 2);
+                                check(float(value) == channel * waveform(sample, trigger, fixture),
+                                      "raw A/B contents match the packet fixture and column order");
+                            }
                         }
                     }
-                }
-                check(directory.entryList({"*.dat.jsonl"}, QDir::Files).isEmpty(),
-                      "no raw sidecar is created by the production save path");
+                    check(directory.entryList({"*.dat.jsonl"}, QDir::Files).isEmpty(),
+                          "no raw sidecar is created by the production save path");
+                };
+                verifyPair(directory);
+                if (!prior.isEmpty()) verifyPair(QDir(prior));
             };
 
             // Empty, valid and then deleted calibration on real START entries.
@@ -1081,7 +1104,7 @@ public:
                 }
                 const int starts = controller.m_testSvcStarts;
                 const auto oldRounds = completed.size();
-                const auto pngDirectory = start(durationNs);
+                auto pngDirectory = start(durationNs);
                 check(window.m_measurementRingImagingAvailable.load(), "optional calibration leaves FBP available");
                 waitFor([&] { return controller.m_testSvcStarts > starts && window.m_imagingServiceReady.load(); },
                         "reconfigured FBP service becomes ready before the next round");
@@ -1094,6 +1117,46 @@ public:
                 check(calibrationInput->text() == requestedPath &&
                       fallback.size() == (pass == 2 ? 1 : 0) && configurationErrors.isEmpty(),
                       "requested path stays visible and optional fallback is reported once");
+                QString interrupted;
+                if (!pass) {
+                    // Fail after a real consumed block. Only the control error
+                    // is injected, not the receiver, service restart, PNG or A/B.
+                    const int split=cfg.alinesPerChannelPerBlock;
+                    check(split>0 && split<triggers,"two-block recovery fixture");
+                    deliver(durationNs,split,1);
+                    waitFor([&] { return window.m_roundUi.snapshot().reconProgress.received==1; },
+                            "actual pre-failure FBP block");
+                    const auto old=controller.m_fbpHandshake;
+                    const auto session=window.m_netController->physicalRoundSnapshot().measurementSession;
+                    QJsonObject fault{{"cmd","error"},{"msg","injected controller recovery"},
+                        {"code",2017},{"fatal",true},{"token",QString::number(old.token)},
+                        {"mapping_epoch",QString::number(old.mapping)}};
+                    controller.processMessage(fault);
+                    waitFor([&] { return !controller.hasActiveService() && !window.m_imagingServiceReady.load() &&
+                        !window.m_chkRealtimeImaging->isChecked() && window.m_chkRealtimeImaging->isEnabled(); },
+                        "fatal FBP fully retired and recheck enabled");
+                    check(configurationErrors==QStringList{"injected controller recovery"} &&
+                          window.m_netController->isSaving() && window.m_isMeasuring,
+                          "fault must be explicit and leave raw acquisition active");
+                    configurationErrors.clear();
+                    window.m_chkRealtimeImaging->setChecked(true);
+                    waitFor([&] { return controller.isRunning() && window.m_imagingServiceReady.load(); },
+                            "operator recheck receives a new real START ACK");
+                    controller.processMessage(fault); // cannot stop the replacement
+                    check(controller.isRunning() && controller.m_fbpHandshake.mapping!=old.mapping &&
+                          configurationErrors.isEmpty() && window.m_isMeasuring &&
+                          window.m_netController->physicalRoundSnapshot().measurementSession==session &&
+                          window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")),
+                          "mid-round restart must keep session and defer reconstruction");
+                    interrupted=pngDirectory.absolutePath();
+                    deliver(durationNs,triggers,1,split);
+                    waitFor([&] { return window.m_reconSaveDir!=interrupted; },
+                            "raw Count advances across imaging failure");
+                    check(completed.size()==oldRounds && pngDirectory.entryList({"*.png"},QDir::Files).isEmpty() &&
+                          !window.m_roundUi.snapshot().reconProgress.valid(),
+                          "remaining suffix cannot become a complete round");
+                    pngDirectory=QDir(window.m_reconSaveDir);
+                }
                 const auto renderGate = std::make_shared<QSemaphore>();
                 auto releaseOnFailure = std::shared_ptr<void>(nullptr, [renderGate](void*) { renderGate->release(2); });
                 if (pass == 2) {
@@ -1103,7 +1166,7 @@ public:
                         window.m_terminalRenderPool.start([renderGate] { renderGate->acquire(); });
                 }
                 controller.m_testLastRingAlgorithm.clear();
-                deliver(durationNs, triggers, pass + 1);
+                deliver(durationNs,triggers,pass+1,0,interrupted.isEmpty()?0:triggers);
                 try {
                     waitFor([&] { return completed.size() == oldRounds + 1 &&
                                           controller.m_testLastRingAlgorithm == "exact_fbp"; },
@@ -1133,7 +1196,10 @@ public:
                     check(png.size() == 1 && QImage(pngDirectory.filePath(png.front())).size() ==
                           QSize(ring_png::kEdge, ring_png::kEdge), "one decodable terminal PNG per wavelength in this FBP round");
                 }
-                stopAndCheckRaw(pngDirectory, durationNs, triggers, pass + 1, round);
+                if(!interrupted.isEmpty())
+                    check(round.roundGeneration==1 && QDir(interrupted).entryList({"*.png"},QDir::Files).isEmpty(),
+                          "only the next physical round has an FBP terminal");
+                stopAndCheckRaw(pngDirectory,durationNs,triggers,pass+1,round,interrupted);
                 check(window.m_chkRealtimeImaging->isChecked() && !window.m_btnImagingConfig->isEnabled(),
                       "stopping acquisition alone must not unlock resident real-time imaging");
                 constexpr const char* scenarios[]{"empty", "valid with offsets", "removed before START"};

@@ -1141,6 +1141,58 @@ int main(int argc, char** argv)
             }
         }
     }
+    // The fast card crosses Count before its last frame enters the FIFO.
+    // Card 2 can lag across a real 50 ms writer-idle cycle, or past the
+    // source watermark. No GUI, stopSaving or next-round trigger is needed.
+    for (bool expired : {false,true}) {
+        QTemporaryDir root; FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
+        DataProcessor pa(0,nullptr,nullptr,cfg),pb(1,nullptr,nullptr,cfg);
+        RawSaveTotals summary[2];
+        std::string fragment;
+        std::atomic<int> closed{0};
+        HostOutput out(32,50,{&pa,&pb},{&a,&b},nullptr,nullptr,3,{},0,0);
+        out.start(); out.beginSession(7150);
+        out.startSaving(root.path(),100,"fence",{},{},{},[&](const RawSaveReceipt& r) {
+            if(std::string(r.event)=="measurement") summary[r.card]=r.totals;
+            if(std::string(r.event)=="fragment") fragment=r.firstFragment;
+            if(std::string(r.event)=="round") ++closed;
+        });
+        for(int j=1;j<=2;++j) for(int card=0;card<2;++card)
+            out.card(makeFrame(7150,card,j,j,j));
+        out.card(makeFrame(7150,0,3,3,3));
+        check(until([&] {return closed.load()==1 && b.acceptedCount()==2;}),
+              "fast card fenced only after final data; slow card still pending");
+        std::this_thread::sleep_for(65ms);
+        const Time now=expired ? 110000003 : 65000003;
+        const std::vector<Time> watermarks{now,now};
+        out.pollPhysicalRoundTimeout(0,&watermarks,now);
+        if(expired) check(until([&] {return closed.load()==2;}),"late limit sealed card");
+        else check(closed.load()==1,"writer-idle did not prematurely close a slow card");
+        out.card(makeFrame(7150,1,3,now,3));
+        out.endSession();out.stop();
+        check(summary[0].covered() && summary[0].confirmed==3 && summary[1].confirmed==3 &&
+              summary[1].covered()==!expired && summary[1].fragments==unsigned(expired),
+              "both cards reconcile official vs late files");
+        for(int card=0;card<2;++card) for(const auto side:{"A","B"}) {
+            const QString name=QString("Card%1_Ch%2_fence_000.dat").arg(card+1).arg(side);
+            QFile main(root.filePath(name));
+            const bool late=expired && card==1;
+            check(main.open(QIODevice::ReadOnly) && main.size()==(late?64:96),"official pair length");
+            const auto data=main.readAll();
+            for(int i=0; i<3 && data.size()>=32*(i+1); ++i) {
+                const std::uint16_t ids[]={0x3c00,0x4000,0x4200};
+                std::uint16_t actual=0;std::memcpy(&actual,data.constData()+32*i,2);
+                check(actual==ids[i],"official paired trigger order");
+            }
+            const auto path=root.filePath("_late/session-7150-round-0/"+name);
+            if(late) {
+                check(allHalfValues(path,0x4200,16),"only delayed ID in late pair");
+                if(QString::fromLatin1(side)=="A")
+                    check(QFileInfo(QString::fromStdString(fragment))==QFileInfo(path),
+                          "receipt names the actual retained fragment");
+            } else check(!QFile::exists(path),"normal Count produced no extra fragment");
+        }
+    }
     // A healthy writer must remain writable after a single full queue.
     {
         QTemporaryDir root; FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
