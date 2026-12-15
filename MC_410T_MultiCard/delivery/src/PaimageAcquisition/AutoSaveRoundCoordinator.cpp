@@ -191,13 +191,20 @@ AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::beginSession(
 AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::bindMeasurementSession(
     std::uint64_t measurementSession, const QString& phase)
 {
-    return bindMeasurementRound(measurementSession, 0, phase);
+    return bindRound(measurementSession, 0, phase, true);
 }
 
 AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::bindMeasurementRound(
     std::uint64_t measurementSession,
     std::uint64_t roundGeneration,
     const QString& phase)
+{
+    return bindRound(measurementSession, roundGeneration, phase, false);
+}
+
+AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::bindRound(
+    std::uint64_t measurementSession,std::uint64_t roundGeneration,
+    const QString& phase,bool newMeasurement)
 {
     CommitResult result;
     result.measurementSession = measurementSession;
@@ -242,12 +249,28 @@ AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::bindMeasurement
             // A measurement start is a lifecycle boundary.  The numeric
             // source token may be reused after a source restart, so never
             // retain an old session's round bindings or boundary ordering.
-            roundBindings_.clear();
-            boundaryBindings_.clear();
-            lookupFailureKeys_.clear();
-            hasLastBoundary_ = false;
-
             const QString roundKey = makeRoundKey(measurementSession, roundGeneration);
+            if (newMeasurement) {
+                roundBindings_.clear();
+                boundaryBindings_.clear();
+                lookupFailureKeys_.clear();
+                hasLastBoundary_ = false;
+            } else {
+                // The session-0 directory was prepared outside the receiver
+                // lock. A stale attach may not guess a generation for R.
+                if ((hasLastBoundary_ && lastMeasurementSession_ &&
+                     (lastMeasurementSession_!=measurementSession ||
+                      lastRoundGeneration_>roundGeneration)) ||
+                    roundBindings_.value(roundKey,result.oldSessionGen)!=result.oldSessionGen) {
+                    result.failed=true;
+                    result.error=QStringLiteral("保存挂接时物理轮已改变");
+                    return result;
+                }
+            }
+            hasLastBoundary_=true;
+            lastMeasurementSession_=measurementSession;
+            lastRoundGeneration_=roundGeneration;
+            lastBoundaryKind_=AutoSaveBoundaryKind::SessionStart;
             roundBindings_.insert(roundKey, result.oldSessionGen);
             boundaryBindings_.insert(result.boundaryKey, result.oldSessionGen);
             result.newSessionGen = result.oldSessionGen;

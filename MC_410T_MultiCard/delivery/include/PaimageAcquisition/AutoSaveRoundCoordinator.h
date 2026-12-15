@@ -121,8 +121,7 @@ public:
         const QString& phase = QStringLiteral("source_measurement_session_start"));
     // Manual -> auto-save transition while a measurement is already active:
     // bind the currently collecting physical round without allocating a new
-    // directory.  This has the same lifecycle reset semantics as the round-0
-    // source-start binding, but accepts the live round identity.
+    // directory. Active attachment must not reset a newer boundary.
     CommitResult bindMeasurementRound(
         std::uint64_t measurementSession,
         std::uint64_t roundGeneration,
@@ -155,6 +154,8 @@ public:
     QString baseDirectory() const;
 
 private:
+    CommitResult bindRound(std::uint64_t session, std::uint64_t round,
+                           const QString& phase, bool newMeasurement);
     static QString makeBoundaryKey(std::uint64_t measurementSession,
                                    std::uint64_t roundGeneration,
                                    AutoSaveBoundaryKind boundaryKind);
