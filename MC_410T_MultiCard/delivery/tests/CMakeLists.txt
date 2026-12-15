@@ -48,8 +48,11 @@ target_link_libraries(ring_fbp_controller_test PRIVATE Qt6::Gui "${RING_TEST_CUD
     "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/zeromq/lib/libzmq.dll.a")
 set_target_properties(ring_fbp_controller_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/controller-isolated")
 set_property(TARGET ring_fbp_controller_test APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../build/mingw_debug/bin/ImagingSvc.exe")
+add_dependencies(ring_fbp_controller_test ring_fbp_service_test)
+set_property(TARGET ring_fbp_controller_test APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:ring_fbp_service_test>")
 add_custom_command(TARGET ring_fbp_controller_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/../build/mingw_debug/bin/ImagingSvc.exe"
+    "$<TARGET_FILE:ring_fbp_service_test>"
     "${RING_TEST_CUDA_BIN}/ring_recon_cuda.dll" "${RING_TEST_CUDA_BIN}/cudart64_12.dll"
     "${RING_TEST_CUDA_BIN}/cublas64_12.dll" "${RING_TEST_CUDA_BIN}/cublasLt64_12.dll"
     "${RING_TEST_CUDA_BIN}/cufft64_11.dll"

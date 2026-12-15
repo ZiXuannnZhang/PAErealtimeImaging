@@ -85,6 +85,11 @@ public:
     BoundarySink boundarySink() const; // weak, callable directly on source thread
     void beginMeasurement(quint64 session);
     void missFrame(paimage::RoundIdentity round, bool terminal);
+    // Terminal publication may lag a newer preview. A matched recording owns
+    // its original directory, independent of the currently displayed round.
+    quint64 openInstance(paimage::RoundIdentity round) const;
+    bool deliverTerminal(paimage::RoundIdentity round, quint64 instance,
+                         const QImage& img532,const QImage& img1064);
     QString status() const;
     bool submitFrame(paimage::RoundIdentity round, const QString& reconPngDir,
                      const QString& suffix, const QImage& img532, const QImage& img1064,

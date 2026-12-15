@@ -216,7 +216,7 @@ private:
     ring_input::NativeMapping m_ringMapping;
     ring_input::Mutex m_ringInputMutex;
 #ifdef RING_INPUT_TEST_SEAM
-    bool m_testDropStartAck=false, m_testDroppedStartAck=false;
+    bool m_testDropStartAck=false, m_testDroppedStartAck=false, m_testLostFatalChild=false;
     std::atomic<int> m_testFailRingNotifications{0};
     friend struct RingLayoutRegression;
     std::function<void()> m_testBeforeRingCopy;

@@ -2,6 +2,9 @@
 #include <ws2tcpip.h>
 #include "NetworkController.h"
 #include "PaimageAcquisition/SourceCore.h"
+#include "PaimageAcquisition/Backend.h"
+#include <QTemporaryDir>
+#include <QFileInfo>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QThread>
@@ -57,6 +60,56 @@ struct FakeCard {
     }
     void trigger(std::uint16_t t,int packets){for(int s=0;s<packets;++s)packet(t,static_cast<std::uint16_t>(s));}
 };
+
+void shutdownRetainsSourceEvidence() {
+    // Production Backend sockets on loopback. One exact two-packet trigger
+    // closes R. Only the first packet of R+1 is present at listener shutdown.
+    for (bool bufferStartup : {false,true}) {
+        FakeCard card; require(card.open(),"listener-stop card sockets");
+        QTemporaryDir directory;
+        AcqConfig config; config.nCards=1; config.acqTimeNs=1024;
+        DataProcessor processor(0,nullptr,nullptr,config);
+        FileSaver saver(0);
+        paimage::Backend::Settings settings;
+        settings.acquisition={1,256,32,bufferStartup ? 10000 : 0};
+        settings.targets={"127.0.0.2"}; settings.localIp="127.0.0.1";
+        settings.logicalTriggersPerRound=1; settings.startupFilterTriggerCount=0;
+        std::atomic<bool> seen{false};
+        int receipts=0;
+        paimage::RawSaveTotals end;
+        paimage::Backend backend(settings,{&processor},{&saver},nullptr);
+        backend.receiver().observationSink=[&](const paimage::Observation& event) {
+            if (bufferStartup ? event.decision==paimage::Decision::StartupBuffered :
+                (event.decision==paimage::Decision::Accepted && event.trigger==11)) seen=true;
+        };
+        std::string why;
+        require(directory.isValid() && backend.listen(why),"start listener for final raw evidence");
+        require(backend.configure(1024,1000,1000),"configure raw shutdown fixture");
+        require(card.readCommand()==paimage::configCommand(1024,1000,1000),"listener-stop CONFIG");
+        backend.feedback(0,2);
+        backend.output().startSaving(directory.path(),100,"stop",{},{},{},
+            [&](const paimage::RawSaveReceipt& r) {
+                if (std::string(r.event)=="listener") { end=r.totals; ++receipts; }
+            });
+        require(backend.startMeasurement(811),"start raw listener measurement");
+        require(card.readCommand()==paimage::startCommand(),"listener-stop START");
+        card.trigger(10,2);
+        if (!bufferStartup) {
+            require(until([&]{return saver.savedCount()==1;}),"R sealed before interrupted R+1");
+            card.packet(11,0);
+        }
+        require(until([&]{return seen.load();}),"source accepted packet before stop");
+        backend.requestStop();
+        backend.stop();
+        require(receipts==1 && end.truncated==1 && end.gap() && !end.covered() &&
+                end.confirmed==(bufferStartup ? 0u : 1u) && !saver.pairOpen(),
+                "listener shutdown dropped active/buffered evidence or certified a partial capture");
+        if (!bufferStartup) for(auto side:{"A","B"})
+            require(QFileInfo(directory.filePath(QString("Card1_Ch%1_stop_000.dat").arg(side))).size()==512,
+                    "preceding exact raw pair changed at shutdown");
+    }
+    std::cout<<"PASS listener stop preserves active and startup-buffered source discards\n";
+}
 
 struct Scenario {
     FakeCard card;
@@ -268,6 +321,7 @@ int main(int argc,char** argv){
         { Scenario s;s.begin(512);s.card.packet(99,0,0);s.settle();
           require(s.stats().triggersComplete==0&&s.stats().triggersPartial==1,"header-only is partial in production");
           require(s.rings==0,"header-only never reaches sync imaging");s.end(); }
+        shutdownRetainsSourceEvidence();
         fullGapOnly();
         partialPlusGap();
         adjacentNoGap();

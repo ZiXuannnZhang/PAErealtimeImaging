@@ -323,6 +323,110 @@ public:
         std::cout << "PASS diagnostic-only counters, missing terminal with or without PNG, and one warning per affected round\n";
     }
 
+    static void lateVideoTerminal() {
+        check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),"isolated video settings");
+        QFile::remove(paimageSettingsPath());
+        QTemporaryDir output;
+        LoopbackCard card;
+        std::mutex receiptMutex;
+        std::vector<RingVideoRecorder::Result> receipts;
+        MainWindow w;
+        w.m_localBindIP="127.0.0.1"; w.m_sampleIntervalNs=4; w.m_bitsPerChannel=32;
+        w.m_cmbImagingMode->setCurrentIndex(1);
+        widget<QLineEdit>(w,"edtDataTime")->setText("6000");
+        widget<QCheckBox>(w,"chkAutoSave")->setChecked(false);
+        widget<QLineEdit>(w,"edtSaveDir")->setText(output.path());
+        widget<QLineEdit>(w,"edtTriggersPerFile")->setText("100");
+        w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
+        check(output.isValid() && w.m_isListening && w.m_netController,"video listener setup");
+        auto& network=*w.m_netController;
+        w.onToggleSaveClicked();
+        check(network.isSaving() && network.sendConfigCommand(6000,1000,1000) &&
+              network.sendStartMeasure(),"video raw prerequisites");
+        card.expectCommand(paimage::configCommand(6000,1000,1000));
+        card.send(8000,std::vector<unsigned char>(60));
+        waitFor([&]{return w.m_isMeasuring;},"video measurement");
+        card.expectCommand(paimage::startCommand());
+
+        // Synthetic controller buffers, real Qt routing/render workers and MF.
+        // Feed the same signal used by the SHM worker, not submitFrame directly.
+        const auto session=w.m_ringAdmissionSession;
+        check(session!=0,"video capture identity");
+        constexpr int nx=48;
+        auto& c=*w.m_imagingController;
+        c.m_pendingRingLayout.nx=nx;
+        c.m_ringMode=true;
+        w.m_imagingEnabled=true;
+        w.m_ringSnapshotAdmissionBlocked=false;
+        { QSignalBlocker blocker(w.m_chkRealtimeImaging); w.m_chkRealtimeImaging->setChecked(true); }
+        w.m_ringVideoConfig={true,640,24};
+        w.m_ringVideoRecorder=std::make_unique<RingVideoRecorder>([&](auto result){
+            std::lock_guard<std::mutex> lock(receiptMutex);
+            receipts.push_back(std::move(result));
+        });
+        auto& recorder=*w.m_ringVideoRecorder;
+        recorder.setConfig(w.m_ringVideoConfig);
+        recorder.beginMeasurement(session);
+        w.m_videoEdges->attach(recorder.boundarySink());
+        auto preview=[&](int round) {
+            const int submit=10+round*2;
+            c.m_dispBuf[0].assign(2*nx*nx,float(5+round));
+            c.m_dispSeq[0]=submit; c.m_dispConsumed[0]=false;
+            emit c.ringSnapshotReady(submit,submit,true,session,round,false,0);
+            waitFor([&]{return w.m_lastPresentedRingSubmit==quint64(submit) && c.m_dispConsumed[0] &&
+                recorder.openInstance({session,quint64(round)});},"newer preview reached GUI and recorder");
+        };
+        auto terminal=[&](int round) {
+            const int submit=11+round*2;
+            c.m_terminalBuffers[0]=std::make_shared<std::vector<float>>(2*nx*nx,300.f);
+            c.m_terminalConsumed[0]=false;
+            emit c.ringSnapshotReady(submit,submit,true,session,round,true,2);
+        };
+        preview(0);
+        for(int round=0;round<2;++round) {
+            const paimage::RoundIdentity old{session,quint64(round)};
+            const auto instance=recorder.openInstance(old);
+            w.m_videoEdges->notify(old,"count_boundary");
+            auto gate=std::make_shared<QSemaphore>();
+            auto release=std::shared_ptr<void>(nullptr,[gate](void*){gate->release(2);});
+            if(round) {
+                for(int i=0;i<2;++i) w.m_terminalRenderPool.start([gate]{gate->acquire();});
+                terminal(round); // overtaken during rendering
+            }
+            preview(round+1);
+            const auto before=w.m_lastPresentedRingSubmit;
+            const auto windowState=w.m_roundUi.snapshot();
+            const auto picture=w.m_imagingDisplayWindow->findChild<RingImageWidget*>()->image().copy();
+            if(!round) terminal(round); // already stale at signal delivery
+            release.reset();
+            waitFor([&]{
+                std::lock_guard<std::mutex> lock(receiptMutex);
+                return receipts.size()>std::size_t(round) && !w.m_terminalPreviewLease->load();
+            },"delayed matching video terminal did not close");
+            {
+                std::lock_guard<std::mutex> lock(receiptMutex);
+                const auto& r=receipts[round];
+                check(r.round==old && r.instance==instance && r.terminal && r.publishedPair() &&
+                      QFile::exists(r.tracks[0].path) && QFile::exists(r.tracks[1].path),
+                      "newer preview suppressed an earlier video terminal");
+            }
+            terminal(round); // duplicate must not reopen or repaint
+            pump(30);
+            check(w.m_lastPresentedRingSubmit==before && w.m_lastPresentedRingRound==
+                  paimage::RoundIdentity{session,quint64(round+1)} &&
+                  w.m_roundUi.snapshot().frameEndEvents==windowState.frameEndEvents &&
+                  w.m_imagingDisplayWindow->findChild<RingImageWidget*>()->image()==picture &&
+                  !recorder.openInstance(old),"late or duplicate video terminal regressed the display");
+        }
+        w.onStartListenClicked();
+        card.expectCommand(paimage::stopCommand());
+        waitFor([&]{return !w.m_netController;},"video listener shutdown");
+        check(recorder.shutdown(3000),"video worker shutdown");
+        { std::lock_guard<std::mutex> lock(receiptMutex);
+          check(receipts.size()==3,"a recording was lost or settled twice"); }
+        std::cout<<"PASS R+1 display overtakes R terminal at signal and render, old recording closes exactly once\n";
+    }
+
     static void previewPressure() {
         check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"), "isolated settings");
         QFile::remove(paimageSettingsPath());
@@ -1762,6 +1866,10 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
+        if (app.arguments().contains("--video-late-terminal")) {
+            MainWindowStartIntegrationTest::lateVideoTerminal();
+            return 0; // this case intentionally loads Media Foundation
+        }
         if (app.arguments().contains("--png-production-smoke"))
             MainWindowStartIntegrationTest::pngShutdown(true);
         else if (app.arguments().contains("--png-shutdown"))

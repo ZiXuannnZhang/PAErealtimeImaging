@@ -173,7 +173,8 @@ void HostOutput::observeSourceGap(const Observation& o)
 {
     if (o.decision!=Decision::TriggerGap && o.decision!=Decision::StopTruncated &&
         o.decision!=Decision::StopBufferedDiscard && o.decision!=Decision::StartupOverflow &&
-        o.decision!=Decision::StartFenceOverflow && o.decision!=Decision::ListenerActiveDiscard &&
+        o.decision!=Decision::StartFenceOverflow && o.decision!=Decision::StartFenceStopDiscard &&
+        o.decision!=Decision::StartFenceShutdownDiscard && o.decision!=Decision::ListenerActiveDiscard &&
         o.decision!=Decision::ListenerBufferedDiscard) return;
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     if (o.card<0 || o.card>=int(auditCards_.size()) || !auditCards_[o.card].scope) return;

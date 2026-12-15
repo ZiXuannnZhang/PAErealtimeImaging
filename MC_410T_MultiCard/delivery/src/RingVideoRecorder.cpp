@@ -496,7 +496,7 @@ struct RingVideoRecorder::State {
     void report(Result result)
     {
         const std::lock_guard<std::mutex> lock(completionMutex);
-        result.unconfirmed=timedOut.load();
+        result.unconfirmed |= timedOut.load();
         try { if (completion) completion(std::move(result)); } catch (...) {}
     }
 
@@ -557,7 +557,7 @@ struct RingVideoRecorder::State {
         return result;
     }
 
-    bool submit(RoundInfo info,Images images,bool terminal)
+    bool submit(RoundInfo info,Images images,bool terminal,quint64 existingOnly=0)
     {
         std::optional<Images> replaced;
         std::unique_lock<std::mutex> lock(mutex);
@@ -565,6 +565,7 @@ struct RingVideoRecorder::State {
         if (stopping || disabled || exited || (session && session!=info.round.measurementSession))
             return false;
         auto* box=lookup(info.round);
+        if (existingOnly && (!box || box->info.instance!=existingOnly)) return false;
         if (box) {
             expire(*box,when);
             if (box->end) return false;
@@ -629,16 +630,25 @@ struct RingVideoRecorder::State {
         front=std::move(next); next.reset(); draining=false;
     }
 
-    void abortWorker() {
-        std::optional<Inbox> a,b;
+    void retireFailedRecording() {
+        // run() unwound on the encoder thread: all its MF/COM resources
+        // have been released. Retire only the affected inbox. Keep the
+        // next one, the source identity, the shutdown flag and tombstones.
+        std::optional<Inbox> failed;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            stopping=true;
-            a=std::move(front); b=std::move(next);
-            front.reset(); next.reset();
+            if (!front) return;
+            sealedThrough=std::max(sealedThrough,front->info.round);
+            failed=std::move(front);
+            releaseFront();
         }
-        for(auto* slot:{&a,&b}) if(*slot)
-            report(rejected((*slot)->info,QStringLiteral("worker_exception_unconfirmed")));
+        auto result=rejected(failed->info,QStringLiteral("worker_exception_unconfirmed"));
+        result.inputFrames=failed->inputFrames;
+        result.overwrittenInputFrames=failed->overwritten;
+        result.droppedInputFrames+=failed->dropped;
+        result.partialStart=failed->info.partial;
+        result.unconfirmed=true;
+        report(std::move(result));
     }
 
     void run()
@@ -790,6 +800,19 @@ void RingVideoRecorder::missFrame(Round round,bool terminal) {
     m_state->miss(round,terminal);
 }
 
+quint64 RingVideoRecorder::openInstance(Round round) const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (m_state->stopping || m_state->disabled ||
+        (m_state->session && m_state->session!=round.measurementSession)) return 0;
+    const auto* box=m_state->lookup(round);
+    return box && !box->end && Clock::now()<box->life.expires() ? box->info.instance : 0;
+}
+
+bool RingVideoRecorder::deliverTerminal(Round round,quint64 instance,const QImage& a,const QImage& b) {
+    if (!instance || a.isNull() || b.isNull() || !m_config.enabled || m_shutdownRequested) return false;
+    return m_state->submit({round,{},{},m_config,Clock::now()},{a,b},true,instance);
+}
+
 QString RingVideoRecorder::status() const {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     if (!m_config.enabled) return QStringLiteral("录像未开启");
@@ -820,7 +843,10 @@ bool RingVideoRecorder::submitFrame(Round round,const QString& directory,const Q
             m_state->simulateMissingMf=m_simulateMissingMf;
 #endif
             m_worker=std::thread([state=m_state] {
-                try { state->run(); } catch (...) { state->abortWorker(); }
+                for (;;) {
+                    try { state->run(); break; }
+                    catch (...) { state->retireFailedRecording(); }
+                }
                 {
                     std::lock_guard<std::mutex> lock(state->mutex);
                     state->exited.store(true,std::memory_order_release);

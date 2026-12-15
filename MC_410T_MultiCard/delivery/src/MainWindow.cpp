@@ -477,8 +477,10 @@ MainWindow::MainWindow(QWidget *parent)
                      {"uiEpoch", QString::number(state.epoch)}});
             }
         }
+        const auto videoInstance=terminal && m_ringVideoConfig.enabled && m_ringVideoRecorder
+            ? m_ringVideoRecorder->openInstance(round) : 0;
         const int nx = controller->ringDisplayNx();
-        if ((!display && !target) || nx <= 0 || (roundComplete && !terminal)) {
+        if ((!display && !target && !videoInstance) || nx <= 0 || (roundComplete && !terminal)) {
             if (roundComplete && m_ringVideoRecorder) m_ringVideoRecorder->missFrame(round,true);
             if (target) reportRingPng(round, target, submitIndex, QStringLiteral("invalid_terminal"));
             release();
@@ -504,9 +506,8 @@ MainWindow::MainWindow(QWidget *parent)
                     return ImagingDisplayWindow::renderPngPair(*terminal, nx, r1, r2, mask, cancel);
                 });
         }
-        if (terminal && !display && m_ringVideoRecorder) m_ringVideoRecorder->missFrame(round,true);
         if (terminal || !display) release();
-        if (!display) return;
+        if (!display && !videoInstance) return;
 
         const auto lifecycle = controller->serviceLifecycleToken();
         const auto presentationEpoch = m_roundUi.snapshot().epoch;
@@ -523,6 +524,21 @@ MainWindow::MainWindow(QWidget *parent)
                 (void)lease; // Hold admission through queued GUI publication, including a stale drop.
                 if (!owner || !win || !ctrl || ctrl->serviceLifecycleToken() != lifecycle ||
                     ctrl->ringDisplayNx() != nx || !owner->m_imagingEnabled) return;
+                // A newer preview can overtake R's already-qualified terminal
+                // while it renders. Deliver to R's original, still-open inbox
+                // before any UI-only monotonic/timeout filter. This cannot
+                // create a recording, reopen a tombstone, or repaint R.
+                if (videoInstance && videoEpoch==owner->m_videoEpoch && owner->m_ringVideoRecorder &&
+                    owner->m_ringVideoConfig.enabled && !owner->m_closing && owner->m_isMeasuring &&
+                    owner->m_netController && owner->m_netController->isSaving() &&
+                    !owner->m_ringSnapshotAdmissionBlocked.load()) {
+                    bool current=false;
+                    { const std::lock_guard<std::mutex> lock(owner->m_ringAssemblerMutex);
+                      current=owner->m_ringAdmissionSession==round.measurementSession; }
+                    if (current)
+                        owner->m_ringVideoRecorder->deliverTerminal(round,videoInstance,image1,image2);
+                }
+                if (!display) return;
                 const auto ui = owner->m_roundUi.snapshot();
                 if (owner->m_ringSnapshotAdmissionBlocked.load() || ui.epoch != presentationEpoch ||
                     !owner->m_timeoutPresentation.accepts(measurementSession, roundGeneration)) return;
@@ -563,7 +579,7 @@ MainWindow::MainWindow(QWidget *parent)
                     owner->m_timeoutPresentation.publish(measurementSession, roundGeneration,
                         win->capturePngRender(win->lastSeq()));
                 }
-                if (owner->m_ringVideoConfig.enabled && videoEpoch==owner->m_videoEpoch)
+                if (!videoInstance && owner->m_ringVideoConfig.enabled && videoEpoch==owner->m_videoEpoch)
                     owner->submitRingVideoFrame(round, image1, image2, roundComplete);
                 if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
                 owner->updateRingImagingStatus();

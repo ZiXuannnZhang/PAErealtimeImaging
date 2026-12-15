@@ -59,7 +59,8 @@ private slots:
 private:
 #ifdef RING_TIMEVAR_TEST_SEAM
     friend struct RingTimevarServiceTest;
-    bool m_testSnapshotFailure=false, m_testResetFailure=false;
+    bool m_testSnapshotFailure=false, m_testResetFailure=false, m_testPreviewTimeout=false;
+    bool m_testDropFatalDatagram=false;
     // Test-only observation of actual post-filter, pre-WL2 lines. Absent in production.
 #endif
     void processMessage(const QJsonObject &msg);

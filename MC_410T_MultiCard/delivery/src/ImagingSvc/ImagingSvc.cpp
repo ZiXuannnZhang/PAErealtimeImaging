@@ -1089,30 +1089,37 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
     }
     const bool terminal = completion.reconstructionComplete && m_ringTerminalLayout.mappingBytes;
     const uint32_t snapshotSeq = ++m_ringSnapshotSeq;
+    bool published = true;
     if (!terminal) {
-        const auto outputLock = m_ringOutputMutex.lock(20);
-        if (!sourceRoundComplete && outputLock == ring_input::Result::Timeout) {
+        const auto outputLock =
+#ifdef RING_TIMEVAR_TEST_SEAM
+            m_testPreviewTimeout ? ring_input::Result::Timeout :
+#endif
+            m_ringOutputMutex.lock(20);
+        const bool disposable = !sourceRoundComplete || (fbp && !completion.reconstructionComplete);
+        if (disposable && outputLock == ring_input::Result::Timeout) {
             roundDiagnostic["submit_index"] = QString::number(submitIndex);
             sendRingObservation("preview_lock_timeout", m_ringObs.snapshot(), roundDiagnostic);
-            return; // Accumulation is committed; discard only this disposable preview.
-        }
-        if (outputLock != ring_input::Result::Ok && outputLock != ring_input::Result::Abandoned) {
-            if (sourceRoundComplete) { m_ringRound.close(); resetRingRecon(); }
+            // An incomplete source-final is still only a preview. Drop it,
+            // but run the mismatch reporting, close and pair reset below.
+            published=false;
+        } else if (outputLock != ring_input::Result::Ok && outputLock != ring_input::Result::Abandoned) {
+            if (sourceRoundComplete) { m_ringRound.close(); if (!resetRingRecon()) return; }
             sendError(QStringLiteral("环形输出锁失败 session=%1 round=%2 submit=%3")
                           .arg(round.measurementSession).arg(round.roundGeneration).arg(submitIndex), 2019,fbp);
             return;
+        } else {
+            auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
+            h->frame_ready = 0;
+            float *fb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(h + 1) + ringFramesOffset(blockSize, alines));
+            std::memcpy(fb, m_ringDisplay0.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
+            std::memcpy(fb + m_ringFrameSize, m_ringDisplay1.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
+            h->frame_seq = snapshotSeq;
+            h->frame_ready = 1;
+            m_ringOutputMutex.unlock();
         }
-        auto *h = static_cast<RingImagingShmHeader *>(m_ringSharedMemory.data());
-        h->frame_ready = 0;
-        float *fb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(h + 1) + ringFramesOffset(blockSize, alines));
-        std::memcpy(fb, m_ringDisplay0.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
-        std::memcpy(fb + m_ringFrameSize, m_ringDisplay1.data(), static_cast<size_t>(m_ringFrameSize) * sizeof(float));
-        h->frame_seq = snapshotSeq;
-        h->frame_ready = 1;
-        m_ringOutputMutex.unlock();
     }
 
-    bool published = true;
     if (terminal) {
         const auto locked = m_ringTerminalMutex.lock(250);
         published = false;
@@ -1598,6 +1605,9 @@ void ImagingSvc::sendError(const QString &errMsg,int code,bool invalidatesFbp)
     const bool fatal=invalidatesFbp || (m_ringMode && !m_running && !m_startToken.isEmpty());
     QJsonObject msg{{"cmd","error"},{"msg",errMsg},{"code",code},{"fatal",fatal},
                     {"token",m_startToken},{"mapping_epoch",m_mappingEpoch}};
+#ifdef RING_TIMEVAR_TEST_SEAM
+    if (m_testDropFatalDatagram && fatal) { retireFbp(); return; }
+#endif
     trySendProgress(QJsonDocument(msg).toJson(QJsonDocument::Compact));
     if (fatal) retireFbp(); // finished() is authoritative even if the message was dropped
 }

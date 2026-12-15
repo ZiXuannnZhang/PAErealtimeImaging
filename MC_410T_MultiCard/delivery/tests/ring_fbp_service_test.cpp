@@ -1,4 +1,5 @@
 #include "ImagingSvc.h"
+#include "ImagingSvcExit.h"
 #include "ImagingSharedMemory.h"
 #include "RingFbpArtifact.h"
 #include <QCoreApplication>
@@ -11,6 +12,14 @@
 static void need(bool b,const char*s){if(!b)throw std::runtime_error(s);}
 static void close(const std::vector<float>&a,const std::vector<float>&b){double d=0,s=0;for(size_t i=0;i<a.size();++i){need(std::isfinite(a[i]),"nonfinite image");d+=pow(double(a[i])-b[i],2);s+=double(b[i])*b[i];}need(s>0&&sqrt(d/s)<1e-5,"service vs all-at-once FBP mismatch");}
 struct RingTimevarServiceTest {
+static int faultChild(QCoreApplication& app) {
+    ImagingSvc svc;
+    if (!svc.initialize()) return 2;
+    svc.m_testSnapshotFailure=true;
+    svc.m_testDropFatalDatagram=true;
+    installImagingSvcFatalExit(svc,app);
+    return app.exec();
+}
 static void checkDasSectors(){
     constexpr int depth=512,nx=40,frame=nx*nx,perCh=4;
     constexpr double pi=3.14159265358979323846, first=180.;
@@ -195,6 +204,21 @@ static void run(bool twoOnly=false){
                                       radii[c].toDouble(),std::min(start,end),width),ring_fbp_error());
             }std::vector<float> image(frame);ring_fbp_snapshot(ref,image.data());close(w?svc.m_ringDisplay1:svc.m_ringDisplay0,image);ring_fbp_destroy(ref);
         }
+        if (twoOnly && ccw && !splice && !layered && !timevar) {
+            const auto before=h->frame_seq;
+            svc.m_testPreviewTimeout=true;
+            publish(4,0,1,true,ccw); // one of three blocks, prematurely source-final
+            svc.processRingPulse(1,4,{0,5,5});
+            need(!retired && svc.m_running && !svc.m_ringBlockIndex &&
+                 svc.m_ringRound.admit({1,1})==paimage::RingReconRoundState::Admission::Stale &&
+                 h->frame_seq==before,
+                 "incomplete final preview timeout published or retired the service");
+            svc.m_testPreviewTimeout=false;
+            publish(5,0,2,false,ccw);
+            svc.processRingPulse(1,5,{0,5,5});
+            need(!retired && svc.m_running && svc.m_ringBlockIndex==1 && h->frame_seq!=before,
+                 "no fresh output after an incomplete preview timeout");
+        }
         auto* before=svc.m_fbp[0];auto invalid=ring;invalid["exactFbp"]=QJsonObject{{"enabled",true},{"angularSamples",1}};
         svc.processRingConfigure(invalid);need(svc.m_fbp[0]==before,"invalid config destroyed accepted context");
         for(auto&c:svc.m_fbpStreams)for(auto&s:c)need(s.pending.data.empty(),"cross-round median state");
@@ -224,11 +248,11 @@ static void run(bool twoOnly=false){
                 need(!svc.resetRingRecon(),"failed reset returned success");
             } else {
                 svc.m_testSnapshotFailure=true;
-                publish(4,0,1,false,ccw);
-                svc.processRingPulse(1,4,{0,5,5});
+                publish(6,0,3,false,ccw);
+                svc.processRingPulse(1,6,{0,5,5});
                 ring_input::View copied{};
                 need(ring_input::layout(shm.data(),shm.capacity(),true,copied) &&
-                     copied.meta->acknowledged_id==4,"fault must occur after the real SHM acknowledgement");
+                     copied.meta->acknowledged_id==6,"fault must occur after the real SHM acknowledgement");
             }
             need(retired==1 && svc.m_retiring && !svc.m_running && !svc.m_ringConfigReady,
                  "unrecoverable fault left a live service after ACK");
@@ -297,4 +321,6 @@ static void run(bool twoOnly=false){
     std::cout<<"timing prefix / card shift / round reset / invalid schema PASS\n";
 }
 };
-int main(int argc,char**argv){QCoreApplication app(argc,argv);try{RingTimevarServiceTest::run(app.arguments().contains("--two-channels"));return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char**argv){QCoreApplication app(argc,argv);
+if(app.arguments().contains("--fatal-after-ack")) return RingTimevarServiceTest::faultChild(app);
+try{RingTimevarServiceTest::run(app.arguments().contains("--two-channels"));return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

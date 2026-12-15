@@ -184,7 +184,14 @@ bool ImagingController::startSvc()
             this, &ImagingController::onSvcErrorOccurred);
 
     m_svcProcess->setProcessChannelMode(QProcess::ForwardedChannels);
-    m_svcProcess->start(svcPath, QStringList());
+    QStringList serviceArguments;
+#ifdef RING_INPUT_TEST_SEAM
+    if (m_testLostFatalChild) {
+        svcPath=QCoreApplication::applicationDirPath()+"/ring_fbp_service_test.exe";
+        serviceArguments << "--fatal-after-ack";
+    }
+#endif
+    m_svcProcess->start(svcPath,serviceArguments);
 
     // 等待子进程就绪后下发配置和启动命令。
     // 300ms 在系统负载高时 ZMQ PAIR 连接可能尚未建立，configure 会丢失，

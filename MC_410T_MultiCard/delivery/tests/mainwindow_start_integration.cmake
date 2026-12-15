@@ -62,8 +62,10 @@ enable_testing()
 add_test(NAME mainwindow_start_integration_test COMMAND mainwindow_start_integration_test)
 add_test(NAME mainwindow_listener_restart_png_test COMMAND mainwindow_start_integration_test --listener-restart-png)
 add_test(NAME mainwindow_operator_log_test COMMAND mainwindow_start_integration_test --operator-log)
+add_test(NAME mainwindow_video_late_terminal_test COMMAND mainwindow_start_integration_test --video-late-terminal)
 add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integration_test --preview-pressure)
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
 set_tests_properties(mainwindow_start_integration_test mainwindow_listener_restart_png_test
-    mainwindow_operator_log_test mainwindow_preview_pressure_test mainwindow_png_shutdown_test PROPERTIES
+    mainwindow_operator_log_test mainwindow_preview_pressure_test mainwindow_png_shutdown_test
+    mainwindow_video_late_terminal_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")

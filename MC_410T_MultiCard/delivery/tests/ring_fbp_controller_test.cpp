@@ -332,6 +332,15 @@ struct RingLayoutRegression {
         return controller.isRunning() && controller.m_ringAdmission &&
                controller.m_fbpHandshake.stage==RingFbpHandshake::Stage::Ready;
     }
+    static void setFaultChild(ImagingController& c,bool active) { c.m_testLostFatalChild=active; }
+    static bool ackedBeforeExit(ImagingController& c) {
+        ring_input::View copied{};
+        return !c.m_ringAdmission && !c.isRunning() && c.m_svcProcess &&
+            c.m_svcProcess->exitCode()==73 && c.m_svcProcess->exitStatus()==QProcess::NormalExit &&
+            ring_input::layout(c.m_ringMapping.data(),c.m_ringMapping.capacity(),true,copied) &&
+            copied.meta->epoch==c.m_ringActiveEpoch && c.m_ringSubmitIndex &&
+            copied.meta->acknowledged_id==c.m_ringSubmitIndex;
+    }
     static void failRunning(ImagingController& controller) {
         auto event=activeAck(controller);
         event["cmd"]="error"; event["code"]=2017;
@@ -671,7 +680,7 @@ int main(int argc,char**argv){
     const bool exerciseRecovery=app.arguments().contains(QStringLiteral("--lifecycle-recovery"));
     // Cancel during prepare, drop a real START ACK, reject a matched runtime
     // fatal without another input, then reconstruct on a fresh real process.
-    const int finalPhase=exerciseRecovery ? 3 : 1;
+    const int finalPhase=exerciseRecovery ? 4 : 1;
     int ready=0,frames=0,phase=0,result=1,expectedFailures=0;
     bool prepared=false,failed=false;
     QJsonObject previous,current;
@@ -684,6 +693,12 @@ int main(int argc,char**argv){
         if(exerciseRecovery && phase==2 && expectedFailures==1 && ready==1 &&
            why=="injected current fatal" && RingLayoutRegression::lostAck(controller)) {
             ++expectedFailures; return;
+        }
+        if(exerciseRecovery && phase==3 && expectedFailures==2 && ready==2 && !frames &&
+           why.contains(QStringLiteral("意外退出")) && RingLayoutRegression::ackedBeforeExit(controller)) {
+            ++expectedFailures;
+            std::cout<<"PASS real child exited 73 after SHM ACK without fatal datagram or next block\n";
+            return;
         }
         fail(why);
     });
@@ -702,7 +717,8 @@ int main(int argc,char**argv){
         if(exerciseRecovery && phase==2) {
             RingLayoutRegression::failRunning(controller); return;
         }
-        if(phase!=finalPhase || expectedFailures!=(exerciseRecovery?2:0)) {
+        if(exerciseRecovery && phase==3) { submit(); return; }
+        if(phase!=finalPhase || expectedFailures!=(exerciseRecovery?3:0)) {
             fail("missing failure evidence"); return;
         }
         submit();
@@ -717,6 +733,7 @@ int main(int argc,char**argv){
         if(phase>=finalPhase || expectedFailures!=phase){fail("unexpected stop");return;}
         ++phase; prepared=false;
         previous=current;
+        RingLayoutRegression::setFaultChild(controller,exerciseRecovery && phase==3);
         if(!controller.startSvc()){fail("restart failed");return;}
         current=RingLayoutRegression::activeAck(controller);
         if(!RingLayoutRegression::preparing(controller,previous,exerciseRecovery&&phase==1))
@@ -727,7 +744,7 @@ int main(int argc,char**argv){
     QTimer::singleShot(50,&controller,&ImagingController::stopSvc);
     QTimer::singleShot(50000,&app,[&]{fail("controller integration timed out");});
     app.exec();
-    if(!failed&&result==0&&ready==(exerciseRecovery?2:1)&&frames==3)
+    if(!failed&&result==0&&ready==(exerciseRecovery?3:1)&&frames==3)
         std::cout<<"PASS FBP prepare/START, stale ACK isolation, failures="<<expectedFailures
                  <<", restart, 3 real service snapshots and final\n";
     else result=1;

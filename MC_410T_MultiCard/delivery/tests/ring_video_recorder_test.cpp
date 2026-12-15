@@ -57,6 +57,11 @@ public:
         };
     }
 
+    std::size_t count() {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_results.size();
+    }
+
     Result wait(std::size_t index = 0)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -420,7 +425,7 @@ void verifyEndConditions(Decoder& decoder,const QTemporaryDir& work)
         RingVideoRecorder recorder(receipts.callback());
         recorder.setConfig({true,640,24});
         recorder.injectFailure(phase,0,phase==5 ? 3400 : 0);
-        recorder.submitFrame({9,0},work.filePath(QString("fail-%1").arg(phase)),{},a,b,true);
+        recorder.submitFrame({9,0},work.filePath(QString("fail-%1").arg(phase)),{},a,b,phase!=4);
         if (phase==5) require(!recorder.shutdown(3000),"blocked WriteSample false shutdown confirmation");
         auto r=receipts.wait();
         if (phase<=4) require(!r.saved() && !r.publishedPair(),"failed pair marked saved");
@@ -432,7 +437,23 @@ void verifyEndConditions(Decoder& decoder,const QTemporaryDir& work)
         if (phase==3) require(r.tracks[0].finalized && QFile::exists(r.tracks[0].retainedTemp),
                               "MoveFile-only failure lost finalized temp");
         if (phase==2) require(!r.tracks[0].finalized,"Finalize failure marked finalized");
+        if (phase==4) {
+            require(r.unconfirmed && r.reason=="worker_exception_unconfirmed",
+                    "uncaught recording exception needs its own receipt");
+            recorder.injectFailure(0);
+            const auto folder=work.filePath("worker-recovered");
+            require(!recorder.submitFrame({9,0},folder,{},a,b,true),"failed round reopened");
+            require(recorder.submitFrame({9,1},folder,{},a,b,true),"same recorder refused next round");
+            const auto recovered=receipts.wait(1);
+            require(recovered.saved() && recovered.round==Round{9,1} && recovered.instance>r.instance,
+                    "next recording failed after worker exception");
+            const auto pair=checkPair(decoder,recovered);
+            require(pair[0].lastLuma<100 && pair[1].lastLuma>140,"recovered terminal tracks swapped");
+            recorder.setConfig({false,640,24}); recorder.setConfig({true,640,24});
+            require(!recorder.submitFrame({9,0},folder,{},a,a,true),"disable erased a failed tombstone");
+        }
         require(recorder.shutdown(3000),"failure cleanup");
+        require(receipts.count()==std::size_t(phase==4 ? 2 : 1),"duplicate or missing result");
     }
     std::cout<<"PASS gate/idle/terminal loss, old source, mid-start, disable, write/finalize/move, worker failure and shutdown grace\n";
 }

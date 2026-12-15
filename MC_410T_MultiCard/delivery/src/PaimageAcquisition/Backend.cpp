@@ -40,10 +40,17 @@ bool Backend::listen(std::string& error){
     listening_=true;control_.setListening(true);return true;
 }
 void Backend::requestStop(){
-    receiver_.prepareStop();receiver_.requestStop();output_.requestStop();
+    // Fence the producer now. Its final active/startup assembly observations
+    // still belong to this capture; keep the raw audit and worker alive.
+    receiver_.prepareStop();
+    receiver_.requestStop();
 }
 void Backend::stop(){
-    requestStop();receiver_.stop();if(listening_)receiver_.observeShutdown();output_.stop();socket_.close();
+    requestStop();
+    receiver_.stop();
+    if (listening_) receiver_.observeShutdown();
+    output_.stop(); // only now enqueue the final capture fence and drain
+    socket_.close();
     control_.setListening(false);listening_=false;
 }
 bool Backend::configure(int ns,int a,int b){return control_.configure(configCommand(ns,a,b),SocketReceiver::now());}
