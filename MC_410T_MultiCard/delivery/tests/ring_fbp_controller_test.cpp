@@ -303,6 +303,8 @@ struct RingLayoutRegression {
                 {"mapping_epoch",QString::number(id.mapping)}};
     }
     static bool preparing(ImagingController& controller,const QJsonObject& oldAck,bool drop) {
+        if (!controller.m_svcProcess || !controller.m_svcProcess->waitForStarted(3000)) return false;
+        controller.m_testDroppedStartAck=false;
         controller.m_testDropStartAck=drop;
         controller.processMessage(oldAck);
         auto wrong=activeAck(controller);
@@ -311,11 +313,14 @@ struct RingLayoutRegression {
         controller.processMessage(wrong);
         controller.processMessage(activeAck(controller)); // START before configure
         return !controller.isRunning() && !controller.m_ringAdmission &&
-               controller.preparingFbp() &&
+               controller.preparingFbp() && !controller.m_testDroppedStartAck &&
+               controller.m_testDropStartAck==drop &&
                controller.m_fbpHandshake.stage==RingFbpHandshake::Stage::Preparing;
     }
-    static bool lostAck(const ImagingController& controller) {
-        return controller.m_testDroppedStartAck && !controller.isRunning() && !controller.m_ringAdmission;
+    static bool disarmed(const ImagingController& controller,bool lostStartAck) {
+        return !controller.m_testDropStartAck && controller.m_testDroppedStartAck==lostStartAck &&
+               !controller.isRunning() && !controller.m_ringAdmission && !controller.preparingFbp() &&
+               controller.m_fbpHandshake.stage==RingFbpHandshake::Stage::Off;
     }
     static bool challengeRunning(ImagingController& controller,QJsonObject previous) {
         controller.processMessage(activeAck(controller)); // duplicate
@@ -687,11 +692,12 @@ int main(int argc,char**argv){
     auto fail=[&](const QString& e){std::cerr<<e.toStdString()<<'\n';failed=true;QTimer::singleShot(0,&controller,&ImagingController::stopSvc);QTimer::singleShot(2000,&app,&QCoreApplication::quit);};
     QObject::connect(&controller,&ImagingController::svcError,&app,[&](const QString& why){
         if(exerciseRecovery && phase==1 && expectedFailures==0 && !ready &&
-           why.contains(QStringLiteral("启动未获服务确认")) && RingLayoutRegression::lostAck(controller)) {
+           why.contains(QStringLiteral("启动未获服务确认")) && RingLayoutRegression::disarmed(controller,true)) {
+            std::cout<<"PASS real START acknowledgement dropped; timeout fenced input without ready\n";
             ++expectedFailures; return;
         }
         if(exerciseRecovery && phase==2 && expectedFailures==1 && ready==1 &&
-           why=="injected current fatal" && RingLayoutRegression::lostAck(controller)) {
+           why=="injected current fatal" && RingLayoutRegression::disarmed(controller,false)) {
             ++expectedFailures; return;
         }
         if(exerciseRecovery && phase==3 && expectedFailures==2 && ready==2 && !frames &&
@@ -712,7 +718,8 @@ int main(int argc,char**argv){
         ++ready;
         if(!prepared || phase!=ready+(exerciseRecovery?1:0) ||
            !RingLayoutRegression::challengeRunning(controller,previous)) {
-            fail("premature or duplicate FBP readiness"); return;
+            fail(QStringLiteral("premature or duplicate FBP readiness: phase=%1 ready=%2 prepared=%3 failures=%4")
+                 .arg(phase).arg(ready).arg(prepared).arg(expectedFailures)); return;
         }
         if(exerciseRecovery && phase==2) {
             RingLayoutRegression::failRunning(controller); return;

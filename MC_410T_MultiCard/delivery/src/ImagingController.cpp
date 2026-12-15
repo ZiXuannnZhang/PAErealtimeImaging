@@ -1258,7 +1258,10 @@ void ImagingController::processMessage(const QJsonObject &msg)
             return;
         }
 #ifdef RING_INPUT_TEST_SEAM
-        if (m_testDropStartAck && m_fbpHandshake.matches(token,mapping)) {
+        // A synthetic START sent before configure is itself stale and must
+        // not consume the one-shot loss of the child's genuine START ACK.
+        if (m_testDropStartAck && m_fbpHandshake.stage==RingFbpHandshake::Stage::Starting &&
+            m_fbpHandshake.matches(token,mapping)) {
             m_testDropStartAck=false;
             m_testDroppedStartAck=true;
             return;
