@@ -132,6 +132,7 @@ private:
     friend class MainWindowStartIntegrationTest;
     int m_testAssemblerConfigs = 0;
     int m_testFeedStarts = 0;
+    std::atomic_bool m_testPauseInputTail{false}, m_testInputTailPaused{false};
     bool m_testHoldRingTerminal = false;
     std::function<void()> m_testReleaseRingTerminal;
 #endif

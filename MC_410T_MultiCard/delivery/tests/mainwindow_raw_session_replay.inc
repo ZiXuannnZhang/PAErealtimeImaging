@@ -24,7 +24,7 @@
         const int logical = verifyImage ? 80 : switchImage ? 16 : 8;
         const int alines = logical * count;
         const int imageLogical = shorterImage ? logical-4 : logical;
-        const double timeoutSec = hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" ? 0 :
+        const double timeoutSec = hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" || imageEnd=="overrun-race" ? 0 :
             verifyImage ? 0.8 : switchImage ? 7.0 : 0.4;
         constexpr int samples = 1000, duration = 4*samples, payload = 1440, delay = 1000;
         check(controls >= 0 && controls <= 3 && (!missing || two), "valid raw replay flags");
@@ -257,14 +257,25 @@
             w.m_chkRealtimeImaging->setChecked(true);
             waitFor([&]{return w.m_imagingServiceReady.load();},"real FBP service Ready");
             if (hold) w.m_testHoldRingTerminal=true;
+            const bool overrunRace=imageEnd=="overrun-race";
+            if (overrunRace) w.m_testPauseInputTail.store(true);
+            const auto releasePause=std::shared_ptr<void>(nullptr,[&w](void*){w.m_testPauseInputTail.store(false);});
             next=120;
             prefix(next);
             const int scans=imageEnd=="long" ? 390 : imageEnd=="stop" || imageEnd=="wait" ||
-                      imageEnd=="over" ? 84 : 80;
+                      imageEnd=="over" || overrunRace ? 84 : 80;
             for (int j=0;j<scans;++j) {
                 if (imageEnd=="gap" && j==76) w.m_imagingBypass->setServiceReady(false);
                 emitTrigger(next++,true);
                 if (imageEnd=="long" || j<target) pump(17);
+            }
+            if (overrunRace) {
+                waitFor([&]{return w.m_testInputTailPaused.load() &&
+                    net.physicalRoundSnapshot().currentLogicalDistinctCount==84;},
+                    "receiver passed L+1 while imaging has not consumed the last block");
+                check(w.m_imagingBypass->snapshot().blocksSubmitted==19,
+                      "exactly first 19 of 20 blocks have reached the service");
+                w.m_testPauseInputTail.store(false);
             }
             const auto finished=[&] {
                 const QDir files(QDir(firstRoundDir).filePath("recon_png"));
@@ -275,7 +286,7 @@
                 waitFor([&]{return net.physicalRoundSnapshot().timeoutBoundaryResets==1;},
                         "old physical Timeout follows last trigger");
             }
-            if (imageEnd=="exact" || imageEnd=="long") {
+            if (imageEnd=="exact" || imageEnd=="long" || overrunRace) {
                 waitFor([&]{return finished()==2;},"PNG arrives without L+1, Count, Timeout or STOP");
                 waitFor([&]{QDirIterator it(firstRoundDir,{"*.mp4"},QDir::Files,QDirIterator::Subdirectories);
                     int n=0; while(it.hasNext()){it.next();if(it.fileInfo().size()>0)++n;} return n==2;},
@@ -304,7 +315,7 @@
                                         "true Timeout fallback PNGs finish asynchronous writes");
             pump(250);
             if (imageEnd=="video-off") check(png.entryList({"*.mp4"},QDir::Files).empty(),"video-off still permits PNG");
-            if (imageEnd=="gap" || imageEnd=="exact" || imageEnd=="long") waitFor([&] {
+            if (imageEnd=="gap" || imageEnd=="exact" || imageEnd=="long" || overrunRace) waitFor([&] {
                 if (!recorder->flush()) return false;
                 QFile events(QDir(recorder->runDirectory()).filePath("events.jsonl"));
                 if (!events.open(QIODevice::ReadOnly)) return false;

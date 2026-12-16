@@ -776,6 +776,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_imagingBypass->setConsumer([this](const TriggerGroupConstPtr& frame,
                                         const std::array<bool, 8>&) {
         if (!frame || !m_ringAssembler || !m_ringAssemblerConfigured) return false;
+#ifdef MAINWINDOW_START_TEST_SEAM
+        if (frame->logicalTriggerIndex>=76 && m_testPauseInputTail.load()) {
+            m_testInputTailPaused.store(true);
+            while (m_testPauseInputTail.load()) QThread::msleep(2);
+        }
+#endif
         std::lock_guard<std::mutex> assemblerLock(m_ringAssemblerMutex);
         if (!m_ringAssemblerConfigured) return false;
         if (frame->frontendFilterRevision != 0) {
@@ -2286,9 +2292,10 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             }, Qt::QueuedConnection);
         });
     m_netController->setFrontendImagingGateClosedSink(
-        [this, edges=videoEdges, source = QPointer<NetworkController>(m_netController)](paimage::RoundIdentity round,
+        [this, source = QPointer<NetworkController>(m_netController)](paimage::RoundIdentity round,
                                                                    std::uint64_t threshold) {
-            if (threshold && round.valid()) edges->notify(round,QStringLiteral("imaging_input_limit"));
+            // L+1 can reach the source before an in-flight last block is
+            // submitted below. Close only the preview gate, not video time.
             {
                 std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
                 if (!threshold || round.measurementSession != m_ringAdmissionSession ||

@@ -990,6 +990,10 @@ int main(int argc, char** argv)
         auto tail=std::const_pointer_cast<CardFrame>(makeFrame(6001,0,11,1900000000LL,2));tail->firstIngressId=11;tail->closed=2050000000LL;
         output.card(tail);
         output.sync(tail->trigger,{tail},false);
+        auto anotherCard=std::const_pointer_cast<CardFrame>(makeFrame(6001,1,11,2051000000LL,5));
+        anotherCard->firstIngressId=23; // arrived after cutoff, not eligible for the original file
+        output.card(anotherCard);
+        output.sync(anotherCard->trigger,{tail,anotherCard},false);
         const auto empty=output.normalizerSnapshot();
         check(empty.roundGeneration==1 && empty.currentPhysicalDistinctCount==0 &&
               empty.currentStartupFilteredCount==0 && empty.logicalDistinctAccepted==1 &&
@@ -1011,8 +1015,35 @@ int main(int argc, char** argv)
                   "T1 exact old A/B sample bits include uncached slow tail");
         }
         check(hasSize(dataFile(root.path(),1,"tail"),32),"T1 other card sealed independently");
+        check(hasSize(dataFile(QDir(root.path()).filePath("_late/session-6001-round-0"),1,"tail"),32),
+              "T1 same trigger on another post-cutoff card remains isolated to the old round");
         check(hasSize(dataFile(QDir(root.path()).filePath("_late/session-6001-round-0"),0,"tail"),32),"T1 non-token isolated");
         check(!QFile::exists(QDir(root.path()).filePath("Card1_ChA_tail_001.dat")),"T1 no split official file");
+    }
+    // T1-K: an ingress token also owns an old identity when that card never
+    // delivered an old logical column; writer eligibility stays separate.
+    {
+        QTemporaryDir root;
+        FileSaver s0(0),s1(1);AcqConfig config;config.acqTimeNs=64;
+        DataProcessor p0(0,nullptr,nullptr,config),p1(1,nullptr,nullptr,config);
+        HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,3,true);
+        out.beginSession(6009);out.start();
+        const auto gen=out.startSaving(root.path(),100,"old-K");
+        check(until([&]{return out.savingApplied(gen);}),"old-K configured");
+        out.card(makeFrame(6009,0,10,1000000000,1)); // only K, no saved columns
+        out.assemblyStarted(0,6009,12,1900000000);
+        check(!out.stageRoundPolicy({8,0,true,0,15,8,1}),"old-K active");
+        check(out.pollPhysicalRoundTimeout(2000000000),"true Timeout in K phase");
+        auto old=std::const_pointer_cast<CardFrame>(makeFrame(6009,0,20,1900000000,2));
+        old->firstIngressId=12;old->closed=2050000000;
+        out.card(old);out.sync(old->trigger,{old},false);
+        check(out.normalizerSnapshot().currentPhysicalDistinctCount==0 &&
+              out.normalizerSnapshot().policy.revision==15,"old K-phase token does not use new K=0");
+        const auto stop=out.stopSaving();
+        check(until([&]{return out.savingApplied(stop);}),"old-K writer drained");
+        out.stop();
+        check(s0.acceptedCount()==0 && s1.acceptedCount()==0,
+              "identity protection does not widen writer admission");
     }
     // T2: boundary triggered by a new frame still preserves an earlier
     // assembly for one card while the triggering frame reaches the new dir.

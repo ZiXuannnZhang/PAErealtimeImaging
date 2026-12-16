@@ -92,7 +92,7 @@ foreach(_hot count reverse control empty idle unbounded)
     set_tests_properties(mainwindow_round_adopt_${_hot} PROPERTIES
         RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
 endforeach()
-foreach(_end count stop wait exact long over under short gap late-stop late-timeout late-video change video-off)
+foreach(_end count stop wait exact long over under short gap late-stop late-timeout late-video change video-off overrun-race)
     add_test(NAME mainwindow_image_end_${_end} COMMAND mainwindow_start_integration_test
         --raw-session-replay --image-end ${_end})
     set_tests_properties(mainwindow_image_end_${_end} PROPERTIES

@@ -274,8 +274,9 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
         t.round=old;t.policy=event.policy;t.deadline=cutoff+kSaveTailGraceNs;
         t.generation=saveSessionResolver_ ? saveSessionResolver_(old.measurementSession,old.roundGeneration) : 0;
         const bool healthy = !sourceSaveRequest_ || !sourceSaveRequest_->cards[c].fault.load();
-        t.waiting=healthy && a.round==old && cardSaveRounds_[c]==old && a.ingress && a.first>0 && a.first<=cutoff;
-        if(t.waiting)t.active=a;
+        const bool knownOld=a.round==old && a.ingress && a.first>0 && a.first<=cutoff;
+        if (knownOld) t.active=a; // identity even during K or with no writer
+        t.waiting=t.writerArmed=knownOld && healthy && cardSaveRounds_[c]==old;
         if (!t.waiting) sealCard(int(c),old,&event.policy);
         else roundFor(int(c),old,&event.policy);
     }
@@ -470,16 +471,13 @@ void HostOutput::card(Frame f){
             // The already-bound ingress token identifies an old assembly even
             // if no card completed that trigger before Timeout. It must not
             // enter the new distinct path from either card() or sync().
-            const auto cached=normalizer_->cachedClassification(f->measurementSession,f->trigger);
-            if (cached && cached->roundGeneration==priorTail.round.roundGeneration) classification=*cached;
-            else {
-                classification.measurementSession=priorTail.round.measurementSession;
-                classification.roundGeneration=priorTail.round.roundGeneration;
-                classification.triggerSeq=f->trigger;
-                classification.policy=priorTail.policy;
-                // A token determines save attribution, not a logical index.
-                // Timeout's frontend barrier still rejects this old frame.
-            }
+            classification.measurementSession=priorTail.round.measurementSession;
+            classification.roundGeneration=priorTail.round.roundGeneration;
+            classification.triggerSeq=f->trigger;
+            classification.policy=priorTail.policy;
+            // A token identifies the old assembly, not a new logical column.
+            // Remember its bounded identity for another card with the same seq.
+            classification=normalizer_->bindKnownOldTail(classification);
         } else {
             classification=normalizer_->classify(f->measurementSession,f->trigger,
                                                 normalizationTime(f), ringImagingTriggerLimit_);
@@ -540,6 +538,14 @@ void HostOutput::card(Frame f){
     // draining. Keep the normalized index and avoid Timeout's late/tail tags.
     const bool recoveringCount = waitingForFailedCount(card, {session, classification.roundGeneration});
     if(token && !recoveringCount){
+        if (!tail.writerArmed && classification.logicalTriggerIndex<0) {
+            // Known old for normalization, but no original writer-tail
+            // admission and no established logical column (e.g. K-only).
+            if (sourceSaveRequest_) reportSaveTail(tail.round,f->trigger,card,SaveTailOutcome::UnverifiedRound);
+            auto& active=activeAssemblies_[card];
+            if (active.session==session && active.ingress==link && active.first==f->first) active={};
+            return;
+        }
         const bool accept=tail.waiting && f->closed>0 && f->closed<=tail.deadline;
         converter_.tagSaveOverride(f,session,tail.round.roundGeneration,tail.generation,!accept);
         if (tail.waiting) {

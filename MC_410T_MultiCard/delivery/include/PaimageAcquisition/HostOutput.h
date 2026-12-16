@@ -227,7 +227,7 @@ private:
     std::vector<ActiveAssembly> activeAssemblies_;
     struct Tail {
         ActiveAssembly active; RoundIdentity round; PhysicalRoundPolicy policy;
-        std::uint64_t generation=0; Time deadline=0; bool waiting=false;
+        std::uint64_t generation=0; Time deadline=0; bool waiting=false, writerArmed=false;
         bool matches(const Frame& f) const {
             return round.valid() && active.session==f->measurementSession && active.ingress &&
                    active.ingress==f->firstIngressId && active.first==f->first;
