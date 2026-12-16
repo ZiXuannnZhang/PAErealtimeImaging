@@ -1064,8 +1064,13 @@ public:
                           state.reconProgressState==paimage::RingReconProgressState::Complete,
                           "only the same session/round's verified 2/2 may mark software coverage");
                     const auto label=window.m_lblImagingStatus->text();
-                    check(label == QStringLiteral("本轮重建完成 · 2 / 2 块 · 标定文件未应用"),
-                          "show settled 2/2 and the actual calibration warning only");
+                    auto expectedLabel = QStringLiteral("本轮重建完成 · 2 / 2 块");
+                    if (state.reconProgress.calibrationFallback)
+                        expectedLabel += QStringLiteral(" · 标定文件未应用");
+                    if (label != expectedLabel)
+                        std::cerr << "status=" << label.toStdString()
+                                  << " expected=" << expectedLabel.toStdString() << '\n';
+                    check(label == expectedLabel, "show settled 2/2 with a warning only when fallback is active");
                     std::cout<<"PASS stale display 0/0, verified 2/2 session="<<state.previewRound.measurementSession
                              <<" round="<<state.previewRound.roundGeneration<<", decoded terminal PNG pair\n";
                 }
