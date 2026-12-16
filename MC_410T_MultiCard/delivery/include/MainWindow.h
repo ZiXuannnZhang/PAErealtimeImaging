@@ -356,7 +356,6 @@ private:
         paimage::TimeoutPresentation::Target target;
         qint64 expiryNs;
         quint64 revision = 0, submitIndex = 0;
-        paimage::TimeoutPresentation::Job timeoutPreview;
         bool terminalFailed = false;
     };
     // Session tokens are process-wide monotonic across listener lifetimes.
@@ -367,6 +366,7 @@ private:
     int m_expectedImageBlocks = 0;
     void bindTerminalPngLocked(paimage::RoundIdentity, paimage::TimeoutPresentation::Target);
     std::map<paimage::RoundIdentity, PendingTerminalPng> m_terminalPngTargets;
+    paimage::TimeoutPresentation::DeferredPreview m_timeoutPngFallback; // assembler mutex
     bool rejectTerminalPng(paimage::RoundIdentity, quint64 submitIndex, const QString& reason);
     void settlePendingTerminalPngs(const QString& cancellation = {});
     enum class RingPngKind { Terminal, Timeout };
@@ -416,7 +416,7 @@ private:
     void prepareRingMeasurement(quint64 session);
     std::atomic<bool> m_measurementRingImagingAvailable{true};
     AcquisitionRoundPlan m_acquisitionRoundPlan;
-    std::uint64_t m_ringImagingTriggerLimit = 0;
+    std::atomic_uint64_t m_ringImagingTriggerLimit{0};
     frontend_filter::Config m_ringImageFrontend;              // GUI thread
     quint64 m_imageRevisionSerial = 0, m_preparedImageRevision = 0; // GUI thread
     quint64 m_ringInputRevision = 0, m_assemblerMeasurementSession = 0; // assembler lock
@@ -439,7 +439,8 @@ private:
     void feedImagingPulse();           // 单次成像馈送
     void startRingFeedWorker();        // 环形模式：独立工作线程消费触发队列→组包器
     void stopRingFeedWorker();
-    ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener = false);
+    ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener = false,
+                                     NetworkController* source = nullptr);
     bool matchesRingAdmission(const TriggerGroup& frame) const; // m_ringAssemblerMutex held
     bool prepareRingImaging(QString& error);
     void freezeMeasurementConfig(bool frozen);

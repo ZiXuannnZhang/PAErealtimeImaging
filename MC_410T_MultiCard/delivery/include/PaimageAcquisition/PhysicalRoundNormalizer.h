@@ -139,6 +139,8 @@ public:
                                      Observer observer = {},
                                      std::size_t recentDecisionCacheCapacity = 8192);
 
+    std::optional<PhysicalRoundClassification> cachedClassification(std::uint64_t measurementSession,
+                                                                     std::uint16_t triggerSeq) const;
     void beginSession(std::uint64_t measurementSession);
     void endSession();
     // Whole policy transaction. An empty round can use it immediately; a
@@ -190,6 +192,8 @@ private:
         PhysicalRoundClassification classification;
     };
 
+    std::optional<PhysicalRoundClassification> cachedClassificationLocked(std::uint64_t measurementSession,
+                                                                           std::uint16_t triggerSeq) const;
     void resetCurrentRoundLocked();
     void latchCompletedRoundLocked();
     void adoptPendingPolicyLocked();

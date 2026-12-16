@@ -984,13 +984,32 @@ int main(int argc, char** argv)
         check(until([&]{return s0.acceptedCount()==1 && s1.acceptedCount()==1;}),"T1 initial files open");
         output.assemblyStarted(0,6001,11,1900000000LL);
         check(output.pollPhysicalRoundTimeout(2000000000LL),"T1 boundary");
+        check(output.stageRoundPolicy({8,3,false,0,124,8,1}),"T1 latest Apply accepted while new round empty");
         auto wrong=std::const_pointer_cast<CardFrame>(makeFrame(6001,0,10,2010000000LL,3));wrong->firstIngressId=22;
         output.card(wrong);
         auto tail=std::const_pointer_cast<CardFrame>(makeFrame(6001,0,11,1900000000LL,2));tail->firstIngressId=11;tail->closed=2050000000LL;
         output.card(tail);
+        output.sync(tail->trigger,{tail},false);
+        const auto empty=output.normalizerSnapshot();
+        check(empty.roundGeneration==1 && empty.currentPhysicalDistinctCount==0 &&
+              empty.currentStartupFilteredCount==0 && empty.logicalDistinctAccepted==1 &&
+              !empty.hasLastDistinctTrigger && empty.policy.revision==124,
+              "T1 known pre-cutoff uncached tail cannot start the new round in card or sync");
+        const auto firstNew=makeFrame(6001,0,20,2060000000LL,4);
+        output.card(firstNew);output.sync(firstNew->trigger,{firstNew},false);
+        const auto active=output.normalizerSnapshot();
+        check(active.roundGeneration==1 && active.currentStartupFilteredCount==1 &&
+              active.currentLogicalDistinctCount==0,"T1 first real new trigger consumes exactly one new K");
         check(until([&]{return s0.acceptedCount()>=3;}),"T1 exact tail written");
         const auto stopped=output.stopSaving();check(until([&]{return output.savingApplied(stopped);}),"T1 stopped");output.stop();
-        check(hasSize(dataFile(root.path(),0,"tail"),64),"T1 old file contains both frames");
+        for (const QString& lane : {QStringLiteral("A"),QStringLiteral("B")}) {
+            QFile file(QDir(root.path()).filePath("Card1_Ch"+lane+"_tail_000.dat"));
+            check(file.open(QIODevice::ReadOnly),"T1 old official lane");
+            const QByteArray bytes=file.readAll();
+            check(bytes.size()==64 && bytes.left(32)==QByteArray::fromHex(QByteArray("003c").repeated(16)) &&
+                  bytes.mid(32)==QByteArray::fromHex(QByteArray("0040").repeated(16)),
+                  "T1 exact old A/B sample bits include uncached slow tail");
+        }
         check(hasSize(dataFile(root.path(),1,"tail"),32),"T1 other card sealed independently");
         check(hasSize(dataFile(QDir(root.path()).filePath("_late/session-6001-round-0"),0,"tail"),32),"T1 non-token isolated");
         check(!QFile::exists(QDir(root.path()).filePath("Card1_ChA_tail_001.dat")),"T1 no split official file");

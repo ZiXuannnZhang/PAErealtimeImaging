@@ -29,6 +29,7 @@ public:
     void tagSaveOverride(Frame,std::uint64_t session,std::uint64_t round,std::uint64_t generation,bool late);
     void tagSaveSession(Frame, std::uint64_t, const std::shared_ptr<const std::string>& captureId = {});
     void tagNormalization(Frame,const PhysicalRoundClassification&);
+    std::optional<PhysicalRoundClassification> normalization(Frame);
     std::uint64_t conversions()const{return conversions_.load();}
 private:
     struct ControlAnchor {

@@ -147,6 +147,27 @@ void PhysicalRoundNormalizer::trimCacheLocked() {
         recentDecisions_.pop_front();
 }
 
+std::optional<PhysicalRoundClassification> PhysicalRoundNormalizer::cachedClassificationLocked(
+    std::uint64_t session, std::uint16_t triggerSeq) const {
+    // Traverse backwards with the forward iterator (MinGW 13.1 deque).
+    for (auto it = recentDecisions_.end(); it != recentDecisions_.begin();) {
+        --it;
+        if (it->measurementSession == session && it->triggerSeq == triggerSeq) {
+            auto cached = it->classification;
+            cached.newDistinct = false;
+            cached.roundComplete = false;
+            return cached;
+        }
+    }
+    return {};
+}
+
+std::optional<PhysicalRoundClassification> PhysicalRoundNormalizer::cachedClassification(
+    std::uint64_t session, std::uint16_t triggerSeq) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cachedClassificationLocked(session, triggerSeq);
+}
+
 PhysicalRoundClassification PhysicalRoundNormalizer::classify(
     std::uint64_t measurementSession, std::uint16_t triggerSeq,
     std::int64_t observedMonotonicNs, std::uint64_t imagingTriggerLimit) {
@@ -161,30 +182,10 @@ PhysicalRoundClassification PhysicalRoundNormalizer::classify(
         if (measurementSession_ != measurementSession)
             resetSessionLocked(measurementSession);
 
-        // Search newest first. The wire identity is limited to the measurement
-        // session and uint16 trigger sequence, so the bounded cache retains
-        // prior decisions for late cards after a count/timeout boundary. The
-        // stored generation remains available for diagnostics; identities
-        // outside the bounded cache are treated as new observations.
-        // Traverse newest first with the deque iterator directly. MinGW 13.1
-        // reverse_iterator traversal intermittently left its cursor outside
-        // the current deque node in the 4000-trigger contract regression.
-        for (auto it = recentDecisions_.end(); it != recentDecisions_.begin();) {
-            --it;
-            if (it->measurementSession == measurementSession_ &&
-                it->triggerSeq == triggerSeq) {
-                auto cached = it->classification;
-                cached.newDistinct = false;
-                // roundComplete is a one-shot boundary signal. Late cards
-                // must reuse the logical decision/index without repeating the
-                // Ring/reconstruction reset for the same physical identity.
-                // isFinalLogicalTrigger is a stable per-trigger data property:
-                // it stays true on cached hits so the Ring final marker
-                // survives a disabled card being classified first.
-                cached.roundComplete = false;
-                return cached;
-            }
-        }
+        // Search newest first. Late cards retain their old classification without
+        // re-emitting the one-shot boundary event or consuming any new K/n.
+        if (auto cached = cachedClassificationLocked(measurementSession, triggerSeq))
+            return *cached;
 
         // Only a new physical identity can close an idle gap. A late card
         // hits the cache above and must not refresh this anchor or create a

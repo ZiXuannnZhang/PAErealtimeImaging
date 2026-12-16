@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <utility>
 
 namespace paimage {
 // The source boundary takes the displayed frame and its render settings
@@ -41,6 +42,25 @@ public:
         Target target;
         Capture capture;
         explicit operator bool() const { return bool(capture); }
+    };
+    // One independent bounded float-pair fallback, never one per pending
+    // terminal. Newer eligible rounds supersede older fallback previews.
+    class DeferredPreview {
+    public:
+        static constexpr std::size_t kMaxBytes = 128u * 1024u * 1024u;
+        using Entry = std::pair<RoundIdentity,Job>;
+        Entry retain(RoundIdentity round, Job job) {
+            if (!job) return {};
+            if (!job.capture.frameBytes || job.capture.frameBytes > kMaxBytes ||
+                (slot_.second && round < slot_.first)) return {round,std::move(job)};
+            return std::exchange(slot_,Entry{round,std::move(job)});
+        }
+        Job take(RoundIdentity round) {
+            if (!slot_.second || slot_.first != round) return {};
+            return std::exchange(slot_,Entry{}).second;
+        }
+    private:
+        Entry slot_;
     };
     void configure(bool enabled, const QString& directory, const QString& suffix) {
         std::lock_guard<std::mutex> lock(mutex_);

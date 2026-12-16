@@ -530,6 +530,24 @@ public:
             return window.m_timeoutPresentation.close(9, round+1, target, []{});
         };
         const paimage::TimeoutPresentation::Target budgetTarget{output.path(), "budget", 91};
+        {
+            paimage::TimeoutPresentation::DeferredPreview slot;
+            std::weak_ptr<int> last;
+            for (quint64 round=1;round<=8;++round) {
+                const auto token=std::make_shared<int>(int(round));
+                auto kicked=slot.retain({8,round},{budgetTarget,{100u*1024*1024,"_fallback",
+                    [token](const std::atomic_bool*) { return ring_png::Pair{}; },3600}});
+                if (round>1) check(kicked.first==(paimage::RoundIdentity{8,round-1}),"only the newest fallback is retained");
+                kicked={};
+                check(last.expired(),"older float payload owner released at next pending round");
+                last=token;
+            }
+            auto tooLarge=slot.retain({8,9},{budgetTarget,{129u*1024*1024,"_over_budget",
+                [](const std::atomic_bool*) { return ring_png::Pair{}; },4200}});
+            check(tooLarge.first==(paimage::RoundIdentity{8,9}) && !slot.take({8,9}) &&
+                  bool(slot.take({8,8})),"oversize fallback rejected without replacing the valid single slot");
+            check(last.expired(),"successful settlement returns and releases the reserved preview");
+        }
         for (const int grid : {3600, 3770, 3771, 4000}) {
             const auto bytes = std::size_t(grid) * grid * 2 * sizeof(float);
             std::atomic_bool rendered{false};

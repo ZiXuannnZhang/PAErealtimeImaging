@@ -271,7 +271,7 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
         if (waitingForFailedCount(c, old)) continue;
         if(tails_[c].waiting)sealCard(int(c),tails_[c].round);
         auto& t=tails_[c];t={};const auto& a=activeAssemblies_[c];
-        t.round=old;t.deadline=cutoff+kSaveTailGraceNs;
+        t.round=old;t.policy=event.policy;t.deadline=cutoff+kSaveTailGraceNs;
         t.generation=saveSessionResolver_ ? saveSessionResolver_(old.measurementSession,old.roundGeneration) : 0;
         const bool healthy = !sourceSaveRequest_ || !sourceSaveRequest_->cards[c].fault.load();
         t.waiting=healthy && a.round==old && cardSaveRounds_[c]==old && a.ingress && a.first>0 && a.first<=cutoff;
@@ -465,8 +465,25 @@ void HostOutput::card(Frame f){
     if(normalizer_){
         preBoundarySnapshot_=normalizer_->snapshot();
         boundaryObservedNs_ = f->closed > 0 ? f->closed : normalizationTime(f);
-        classification=normalizer_->classify(f->measurementSession,f->trigger,
-                                              normalizationTime(f), ringImagingTriggerLimit_);
+        const auto& priorTail=tails_.at(f->card);
+        if (priorTail.matches(f) && !waitingForFailedCount(f->card,priorTail.round)) {
+            // The already-bound ingress token identifies an old assembly even
+            // if no card completed that trigger before Timeout. It must not
+            // enter the new distinct path from either card() or sync().
+            const auto cached=normalizer_->cachedClassification(f->measurementSession,f->trigger);
+            if (cached && cached->roundGeneration==priorTail.round.roundGeneration) classification=*cached;
+            else {
+                classification.measurementSession=priorTail.round.measurementSession;
+                classification.roundGeneration=priorTail.round.roundGeneration;
+                classification.triggerSeq=f->trigger;
+                classification.policy=priorTail.policy;
+                // A token determines save attribution, not a logical index.
+                // Timeout's frontend barrier still rejects this old frame.
+            }
+        } else {
+            classification=normalizer_->classify(f->measurementSession,f->trigger,
+                                                normalizationTime(f), ringImagingTriggerLimit_);
+        }
         converter_.tagNormalization(f,classification);
         if (imageEdgeSink_ && classification.newDistinct &&
             classification.decision == PhysicalTriggerDecision::LogicalScan &&
@@ -482,8 +499,7 @@ void HostOutput::card(Frame f){
             }
         }
         const auto& t=tails_.at(f->card);
-        const bool token=t.round.valid() && t.active.session==f->measurementSession && t.active.ingress &&
-                         t.active.ingress==f->firstIngressId && t.active.first==f->first;
+        const bool token=t.matches(f);
         const bool oldControl=classification.roundGeneration==t.round.roundGeneration &&
                               classification.decision==PhysicalTriggerDecision::OperationalStartupControl;
         if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl && (!token || oldControl)){
@@ -510,7 +526,7 @@ void HostOutput::card(Frame f){
         sourceSaveRequest_ && f->measurementSession == captureSession_ ? captureId_ : nullptr);
     const auto begin=SocketReceiver::now();const auto session=f->measurementSession,link=f->firstIngressId;const int card=f->card;
     auto& tail=tails_.at(card);
-    const bool token=tail.round.valid() && tail.active.session==session && tail.active.ingress && tail.active.ingress==link && tail.active.first==f->first;
+    const bool token=tail.matches(f);
     // A cache hit bypasses the normalizer's idle test.  Do not let a frame
     // first seen after the effective cutoff reopen the old official file in
     // the interval before the next idle poll.  This is save-only: frontend
@@ -576,10 +592,16 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
     if(normalizer_){
         for(const auto& f:frames){
             if(!f)continue;
-            preBoundarySnapshot_=normalizer_->snapshot();
-            const auto classification=normalizer_->classify(f->measurementSession,f->trigger,
-                                                              normalizationTime(f), ringImagingTriggerLimit_);
-            converter_.tagNormalization(f,classification);
+            auto existing=converter_.normalization(f);
+            if (!existing) {
+                // Production always delivers card() first for the same
+                // Frame. Keep standalone sync fixture callers supported.
+                preBoundarySnapshot_=normalizer_->snapshot();
+                existing=normalizer_->classify(f->measurementSession,f->trigger,
+                                              normalizationTime(f), ringImagingTriggerLimit_);
+                converter_.tagNormalization(f,*existing);
+            }
+            const auto& classification=*existing;
             if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl)filter=true;
             if(classification.measurementSession==timeoutSession_ &&
                classification.roundGeneration<timeoutGeneration_)filter=true;

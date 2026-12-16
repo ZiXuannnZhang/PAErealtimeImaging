@@ -225,7 +225,14 @@ private:
         RoundIdentity round;
     };
     std::vector<ActiveAssembly> activeAssemblies_;
-    struct Tail {ActiveAssembly active;RoundIdentity round;std::uint64_t generation=0;Time deadline=0;bool waiting=false;};
+    struct Tail {
+        ActiveAssembly active; RoundIdentity round; PhysicalRoundPolicy policy;
+        std::uint64_t generation=0; Time deadline=0; bool waiting=false;
+        bool matches(const Frame& f) const {
+            return round.valid() && active.session==f->measurementSession && active.ingress &&
+                   active.ingress==f->firstIngressId && active.first==f->first;
+        }
+    };
     std::vector<Tail> tails_;
     std::vector<RoundIdentity> cardSaveRounds_;
     PhysicalRoundNormalizer::Snapshot preBoundarySnapshot_;

@@ -304,6 +304,29 @@
                                         "true Timeout fallback PNGs finish asynchronous writes");
             pump(250);
             if (imageEnd=="video-off") check(png.entryList({"*.mp4"},QDir::Files).empty(),"video-off still permits PNG");
+            if (imageEnd=="gap" || imageEnd=="exact" || imageEnd=="long") waitFor([&] {
+                if (!recorder->flush()) return false;
+                QFile events(QDir(recorder->runDirectory()).filePath("events.jsonl"));
+                if (!events.open(QIODevice::ReadOnly)) return false;
+                bool admitted=false, rawEdge=false;
+                while (!events.atEnd()) {
+                    const auto e=QJsonDocument::fromJson(events.readLine()).object();
+                    const auto msg=e.value("message").toString();
+                    const auto f=e.value("fields").toObject();
+                    if (f.value("roundGeneration").toString()!="0") continue;
+                    if (msg=="ring_input_edge" && f.value("rawImageTargetSeen").toBool()) rawEdge=true;
+                    if (msg=="ring_image_input_admitted_end") admitted=true;
+                    if (msg=="ring_video_saved" || msg=="ring_video_partial") {
+                        check(rawEdge,"both end paths observe the raw target");
+                        const auto reason=f.value("cutoffReason").toString();
+                        check(imageEnd=="gap" ? !admitted && !f.value("terminal").toBool() && reason=="timeout_boundary" :
+                              admitted && f.value("terminal").toBool() && reason=="imaging_range_end",
+                              "normal video cutoff relies on admitted end; missing block uses physical Timeout");
+                        return true;
+                    }
+                }
+                return false;
+            },"recorder cutoff receipt persisted");
             const auto pairs=png.entryList({"*.png"},QDir::Files);
             check(pairs.size()==(imageEnd=="under" ? 0 : 2) &&
                   (full ? finished()==2 : finished()==0),

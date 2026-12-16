@@ -130,6 +130,12 @@ void FrameConverter::tagNormalization(Frame frame,const PhysicalRoundClassificat
         entry->normalization=classification;
     }
 }
+std::optional<PhysicalRoundClassification> FrameConverter::normalization(Frame frame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it=entries_.find(frame.get());
+    if(it==entries_.end() || it->second->source.lock()!=frame) return {};
+    return it->second->normalization;
+}
 TriggerGroupPtr FrameConverter::convert(Frame frame){
     return convert(frame,nullptr);
 }
