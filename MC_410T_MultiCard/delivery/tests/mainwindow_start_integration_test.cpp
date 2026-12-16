@@ -1638,10 +1638,24 @@ public:
         const auto elapsed=cadence.elapsed();
         waitFor([&]{return w.m_imagingBypass->snapshot().attempts>=std::uint64_t(logical);},"K1 input count");
         w.onUpdateStatistics();
-        waitFor([&]{return w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
-            w.m_roundUi.snapshot().reconProgress.received==logical/10 &&
-            (logical<2000 || w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete);},
-            "display and FBP progress");
+        try {
+            waitFor([&]{return w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
+                w.m_roundUi.snapshot().reconProgress.received==logical/10 &&
+                (logical<2000 || w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete);},
+                "display and FBP progress");
+        } catch (...) {
+            const auto feed=w.m_imagingBypass->snapshot();
+            const auto progress=w.m_roundUi.snapshot().reconProgress;
+            std::cerr<<"field fixture first="<<first<<" corrected_mask="<<mismatch
+                     <<" attempts="<<feed.attempts<<" accepted="<<feed.accepted
+                     <<" disabled="<<feed.droppedDisabled<<" busy="<<feed.droppedQueueBusy
+                     <<" full="<<feed.droppedQueueFull<<" not_ready="<<feed.droppedServiceNotReady
+                     <<" formed="<<feed.blocksFormed<<" submitted="<<feed.blocksSubmitted
+                     <<" received="<<progress.received<<" rebuilt="<<progress.accumulated
+                     <<" label="<<w.m_lblImagingStatus->text().toStdString()<<'\n'
+                     <<widget<QTextEdit>(w,"txtLog")->toPlainText().right(3500).toStdString()<<'\n';
+            throw;
+        }
         const auto state=w.m_roundUi.snapshot();
         const auto s=w.m_imagingBypass->snapshot();
         check(s.accepted==std::uint64_t(logical) && s.blocksSubmitted==std::uint64_t(logical/10) &&

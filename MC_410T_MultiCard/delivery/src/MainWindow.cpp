@@ -2965,6 +2965,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
          {"ringMode", m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1},
          {"serviceRunning", m_imagingController->isRunning()}});
     if (checked) {
+        const bool acquisitionInputsEditable = ui->edtDataTime->isEnabled();
         // 启动成像：线性扫描启动线性重建，环形扫描先下发环形参数再启动环形重建
         m_chkRealtimeImaging->setEnabled(false);
         // 实时成像期间锁定成像参数与采集控制，避免运行中修改参数引发重启竞态/尺寸不匹配
@@ -2979,7 +2980,10 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                     m_chkRealtimeImaging->setChecked(false);
                     m_chkRealtimeImaging->setEnabled(true);
                 }
-                setImagingParamControlsEnabled(!m_imagingController->hasActiveService());
+                // Validation changed no service or raw source. Restore the
+                // acquisition controls' pre-check policy, not a new guess
+                // from a still-resident service.
+                setImagingParamControlsEnabled(acquisitionInputsEditable);
                 recordDiagnosticAction(QStringLiteral("imaging_start_rejected"),
                     {{"reason", QStringLiteral("ring_config_invalid")}, {"detail", error}});
                 if (m_measurementConfigFrozen) {
