@@ -500,6 +500,16 @@ int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     try {
+        if (argc==6 && app.arguments()[1]=="--decode") {
+            Decoder decoder;
+            RingVideoRecorder::TrackResult track;
+            track.path=app.arguments()[2];
+            track.frames=app.arguments()[3].toLongLong();
+            RingVideoConfig config{true,app.arguments()[4].toInt(),app.arguments()[5].toInt()};
+            const auto result=decoder.decode(track,config);
+            std::cout<<"PASS decoded all "<<result.frames<<" frames, H.264 NV12 CFR incl. PTS=0\n";
+            return 0;
+        }
         const QTemporaryDir work;
         require(work.isValid(), "cannot create temp directory");
         require(RingVideoRecorder::verifyCapacityReceipts(), "misattributed video queue overflow");

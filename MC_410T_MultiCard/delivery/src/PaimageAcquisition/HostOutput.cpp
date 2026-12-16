@@ -150,7 +150,7 @@ void HostOutput::finishCapture(const char* reason)
     for (auto& apply:controls) apply();
 }
 
-RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id)
+RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id,const PhysicalRoundPolicy* policy)
 {
     auto& slot=auditCards_.at(c);
     if (!slot.scope || !id.valid() || id.measurementSession!=slot.scope->session ||
@@ -161,10 +161,18 @@ RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id)
         slot.open=std::make_shared<RawSaveAudit>();
         slot.open->scope=slot.scope;
         slot.open->round=id;
-        auto& t=slot.open->totals;
-        t.variable=normalizer_->disableCountBoundary();
-        t.expected=t.variable ? 0 : normalizer_->configuredLogicalTriggersPerRound();
-        t.partial=slot.partial && slot.first==id;
+        slot.open->totals.partial=slot.partial && slot.first==id;
+        // Assembly gaps may open a provisional row before the first distinct.
+        // In that case classification/edge evidence below replaces policy.
+        const auto s=normalizer_->snapshot();
+        if (!policy && id == RoundIdentity{s.measurementSession,s.roundGeneration}) {
+            slot.open->totals.variable=s.disableCountBoundary;
+            slot.open->totals.expected=s.disableCountBoundary ? 0 : s.configuredLogicalTriggersPerRound;
+        }
+    }
+    if (policy) {
+        slot.open->totals.variable=policy->disableCount;
+        slot.open->totals.expected=policy->disableCount ? 0 : policy->logicalTriggers;
     }
     return slot.open;
 }
@@ -196,7 +204,7 @@ void HostOutput::countBoundary(const PhysicalRoundEvent& e)
     for(int c=0;c<int(auditCards_.size());++c) {
         closeCountBefore(c,old);
         auto& slot=auditCards_[c];
-        if (!roundFor(c,old)) continue;
+        if (!roundFor(c,old,&e.policy)) continue;
         // Observer runs BEFORE pushCard of the triggering frame. Only a
         // matching final admission, newer identity on THIS card, or bounded
         // watermark may arm the worker close fence.
@@ -218,12 +226,12 @@ void HostOutput::expireCounts(Time now,const std::vector<Time>* watermarks)
             sealCard(c,slot.count);
     }
 }
-void HostOutput::sealCard(int card,RoundIdentity round)
+void HostOutput::sealCard(int card,RoundIdentity round,const PhysicalRoundPolicy* policy)
 {
     auto& slot=auditCards_.at(card);
     if (!slot.scope || !round.valid() || round<slot.first ||
         (slot.sealed.valid() && round<=slot.sealed)) return;
-    auto row=roundFor(card,round);
+    auto row=roundFor(card,round,policy);
     if (!row) return;
     slot.open.reset();
     slot.sealed=round;
@@ -268,7 +276,8 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
         const bool healthy = !sourceSaveRequest_ || !sourceSaveRequest_->cards[c].fault.load();
         t.waiting=healthy && a.round==old && cardSaveRounds_[c]==old && a.ingress && a.first>0 && a.first<=cutoff;
         if(t.waiting)t.active=a;
-        if(!t.waiting)sealCard(int(c),old);
+        if (!t.waiting) sealCard(int(c),old,&event.policy);
+        else roundFor(int(c),old,&event.policy);
     }
 }
 void HostOutput::finishTailSeals(Time now,const std::vector<Time>* cardWatermarks){
@@ -385,12 +394,12 @@ void HostOutput::pushSaveFrame(const Frame& frame, const PhysicalRoundClassifica
                 ++auditCards_[frame->card].interruptions;
             return;
         }
-        enqueueSaveFrame(frame, true);
+        enqueueSaveFrame(frame, classification, true);
         return;
     }
     auto& failure = *failedBoundary_;
     if (!failure.count) {
-        const auto outcome = enqueueSaveFrame(frame, timeoutEligible);
+        const auto outcome = enqueueSaveFrame(frame, classification, timeoutEligible);
         if (timeoutEligible)
             reportSaveTail(failure.round, frame->trigger, frame->card, outcome);
         return;
@@ -407,7 +416,7 @@ void HostOutput::pushSaveFrame(const Frame& frame, const PhysicalRoundClassifica
         (final || (inFlight && !classification.newDistinct));
 
     if (!card.waiting || !belongs) {
-        enqueueSaveFrame(frame, false);
+        enqueueSaveFrame(frame, classification, false);
         if (card.waiting && inFlight)
             reportSaveTail(failure.round, frame->trigger, frame->card, SaveTailOutcome::UnverifiedRound);
         return;
@@ -416,15 +425,15 @@ void HostOutput::pushSaveFrame(const Frame& frame, const PhysicalRoundClassifica
     SaveTailOutcome outcome;
     if (frame->closed <= 0 || frame->closed > failure.deadline) {
         outcome = SaveTailOutcome::Expired;
-        enqueueSaveFrame(frame, false);
+        enqueueSaveFrame(frame, classification, false);
     } else if (failure.saveGeneration == AutoSaveRoundCoordinator::kFailedGeneration) {
         outcome = SaveTailOutcome::BindingUnavailable;
-        enqueueSaveFrame(frame, false);
+        enqueueSaveFrame(frame, classification, false);
     } else {
         // Already classified in the original logical round. Use the regular
         // writer so a split at the configured file length can still advance.
         converter_.tagSaveSession(frame, failure.saveGeneration, captureId_);
-        outcome = enqueueSaveFrame(frame, true);
+        outcome = enqueueSaveFrame(frame, classification, true);
     }
     reportSaveTail(failure.round, frame->trigger, frame->card, outcome);
     if (final || outcome == SaveTailOutcome::WriterFault) {
@@ -457,8 +466,21 @@ void HostOutput::card(Frame f){
         preBoundarySnapshot_=normalizer_->snapshot();
         boundaryObservedNs_ = f->closed > 0 ? f->closed : normalizationTime(f);
         classification=normalizer_->classify(f->measurementSession,f->trigger,
-                                              normalizationTime(f));
+                                              normalizationTime(f), ringImagingTriggerLimit_);
         converter_.tagNormalization(f,classification);
+        if (imageEdgeSink_ && classification.newDistinct &&
+            classification.decision == PhysicalTriggerDecision::LogicalScan &&
+            classification.logicalTriggerIndex >= 0 && captureSession_ == classification.measurementSession) {
+            const auto n = std::uint64_t(classification.logicalTriggerIndex) + 1;
+            if (n == 1 || n == ringImagingTriggerLimit_) {
+                // Snapshot before frontend fan-out, including n==L with no L+1.
+                // Never depend on this observer for raw admission or rollover.
+                try {
+                    imageEdgeSink_({classification.measurementSession, classification.roundGeneration},
+                                   n == 1, n == ringImagingTriggerLimit_, SocketReceiver::now());
+                } catch (...) { qWarning("Image input edge observation failed"); }
+            }
+        }
         const auto& t=tails_.at(f->card);
         const bool token=t.round.valid() && t.active.session==f->measurementSession && t.active.ingress &&
                          t.active.ingress==f->firstIngressId && t.active.first==f->first;
@@ -467,7 +489,7 @@ void HostOutput::card(Frame f){
         if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl && (!token || oldControl)){
             const RoundIdentity control{classification.measurementSession,classification.roundGeneration};
             closeCountBefore(f->card,control);
-            if (auto row=roundFor(f->card,control)) ++row->totals.controls;
+            if (auto row=roundFor(f->card,control,&classification.policy)) ++row->totals.controls;
             // SourceCore::Decision::Timeout is a single-card packet assembly
             // timeout. It must never be promoted to a physical-round idle
             // boundary; only the normalizer's monotonic idle check owns that
@@ -556,15 +578,15 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
             if(!f)continue;
             preBoundarySnapshot_=normalizer_->snapshot();
             const auto classification=normalizer_->classify(f->measurementSession,f->trigger,
-                                                              normalizationTime(f));
+                                                              normalizationTime(f), ringImagingTriggerLimit_);
             converter_.tagNormalization(f,classification);
             if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl)filter=true;
             if(classification.measurementSession==timeoutSession_ &&
                classification.roundGeneration<timeoutGeneration_)filter=true;
-            if ((ringImagingTriggerLimit_ || normalizer_->disableCountBoundary()) &&
+            if ((classification.imagingTriggerLimit || classification.policy.disableCount) &&
                 classification.decision == PhysicalTriggerDecision::LogicalScan) {
-                const auto threshold = ringImagingTriggerLimit_ ? ringImagingTriggerLimit_
-                    : normalizer_->configuredLogicalTriggersPerRound();
+                const auto threshold = classification.imagingTriggerLimit
+                    ? classification.imagingTriggerLimit : classification.policy.logicalTriggers;
                 if (classification.logicalTriggerIndex >= 0 &&
                     static_cast<std::uint64_t>(classification.logicalTriggerIndex) >= threshold) {
                     frontendOnly = true;
@@ -599,7 +621,8 @@ void HostOutput::observe(Frame f,std::uint8_t stage,std::uint8_t reason,std::uin
         r.card=f->card;r.trigger=f->trigger;r.packet=f->basePacket;r.sourceIPv4=f->sourceIPv4;}
     trace_->push(r);
 }
-HostOutput::SaveTailOutcome HostOutput::enqueueSaveFrame(const Frame& frame,bool eligible)
+HostOutput::SaveTailOutcome HostOutput::enqueueSaveFrame(const Frame& frame,
+    const PhysicalRoundClassification& classification, bool eligible)
 {
     if (!sourceSaveRequest_) return SaveTailOutcome::Rejected;
     const int c=frame->card;
@@ -621,7 +644,8 @@ HostOutput::SaveTailOutcome HostOutput::enqueueSaveFrame(const Frame& frame,bool
         } else {
             closeCountBefore(c,id);
             if (slot.count==id && frame->closed>slot.deadline) sealCard(c,id);
-            row=roundFor(c,id);
+            const RoundIdentity classified{classification.measurementSession, classification.roundGeneration};
+            row=roundFor(c,id,id==classified ? &classification.policy : nullptr);
             if (!row) {
                 row=std::make_shared<RawSaveAudit>();
                 row->scope=slot.scope;

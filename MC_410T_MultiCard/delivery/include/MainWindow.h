@@ -132,6 +132,8 @@ private:
     friend class MainWindowStartIntegrationTest;
     int m_testAssemblerConfigs = 0;
     int m_testFeedStarts = 0;
+    bool m_testHoldRingTerminal = false;
+    std::function<void()> m_testReleaseRingTerminal;
 #endif
     using AutoSaveCommit = paimage::AutoSaveRoundCoordinator::CommitResult;
 
@@ -353,7 +355,17 @@ private:
     struct PendingTerminalPng {
         paimage::TimeoutPresentation::Target target;
         qint64 expiryNs;
+        quint64 revision = 0, submitIndex = 0;
+        paimage::TimeoutPresentation::Job timeoutPreview;
+        bool terminalFailed = false;
     };
+    // Session tokens are process-wide monotonic across listener lifetimes.
+    // The high water mark also remembers a deliberate no-save decision.
+    paimage::RoundIdentity m_lastPngBinding, m_lastTerminalSubmitted, m_lastRenderReady;
+    quint64 m_lastTerminalSubmittedRevision = 0;
+    bool m_preserveTerminalInput = false; // assembler mutex, only during local Timeout reset
+    int m_expectedImageBlocks = 0;
+    void bindTerminalPngLocked(paimage::RoundIdentity, paimage::TimeoutPresentation::Target);
     std::map<paimage::RoundIdentity, PendingTerminalPng> m_terminalPngTargets;
     bool rejectTerminalPng(paimage::RoundIdentity, quint64 submitIndex, const QString& reason);
     void settlePendingTerminalPngs(const QString& cancellation = {});

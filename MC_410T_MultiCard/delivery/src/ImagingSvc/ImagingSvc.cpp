@@ -803,6 +803,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
         // Direction changes the signed step and sector assignments only.
         // Travel-time tables, exact kernel and preprocessing plans are reused.
         m_ringConfig.sectorCcw = sectorCcw;
+        m_firstFbpOutputUs = 0;
         m_ringExpectedSeq = 0; m_ringSequenceIncomplete = false;
         if (!resetRingRecon()) return;
         roundDiagnostic[QStringLiteral("sector_ccw")] = sectorCcw;
@@ -820,8 +821,8 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
     m_ringExpectedSeq = uint64_t(roundBlockIndex) + 1;
 
     const bool fbp = m_fbpSettings.enabled;
-    // Absolute cap drains FBP look-ahead only. Never forge a source end,
-    // a final PNG, a count boundary, or an auto-save rollover.
+    // Drain FBP look-ahead at the absolute image cap. The cap alone does
+    // not prove image coverage and is never a physical boundary.
     const bool inputEnd = sourceRoundComplete || (fbp && evidence.endsInput(m_ringBlocksPerFrame));
     bool hasOutput = true;
     bool newOrderFault = false;
@@ -1007,7 +1008,9 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
         m_fbpLedger.complete(m_ringChannels, m_ringConfig.alinesPerChannelPerFrame, inputVerified)
         : inputVerified;
     const auto progressUs = ring_shm_obs::steadyNowUs();
-    if (m_ringBlockIndex == 1 || m_ringBlockIndex == m_ringBlocksPerFrame ||
+    const bool firstFbpOutput = fbp && hasOutput && !m_firstFbpOutputUs;
+    if (firstFbpOutput) m_firstFbpOutputUs = progressUs;
+    if (firstFbpOutput || m_ringBlockIndex == 1 || m_ringBlockIndex == m_ringBlocksPerFrame ||
         inputEnd || newOrderFault || progressUs - m_ringProgressSentUs >= 250000) {
         m_ringProgressSentUs = progressUs;
         QJsonObject status{{"cmd", "ring_reconstruction_progress"},
@@ -1025,6 +1028,9 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
             status["pending_rows"] = m_fbpLedger.pendingRows;
             status["prefix_triggers"] = m_fbpLedger.prefixTriggers;
             status["input_end"] = inputEnd;
+            status["first_output"] = firstFbpOutput;
+            status["first_output_us"] = QString::number(m_firstFbpOutputUs);
+            status["block_done_us"] = QString::number(progressUs);
             status["order_fault"] = m_fbpLedger.orderFault;
             status["new_order_fault"] = newOrderFault;
             status["order_verified"] = m_fbpLedger.orderVerified;
@@ -1070,6 +1076,11 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
     // 中间块丢失但 source-final 仍到达时，快照 round_complete 必须为 false。
     auto completion = paimage::evaluateRingReconCompletion(
         sourceRoundComplete, m_ringBlockIndex, m_ringBlocksPerFrame);
+    if (fbp && !sourceRoundComplete && coverage && m_ringBlockIndex == m_ringBlocksPerFrame) {
+        // One complete verified imaging range, not a source end. A later
+        // true source transition still owns reset and directory rollover.
+        completion.reconstructionComplete = true;
+    }
     if (sourceRoundComplete && (m_ringSequenceIncomplete || (fbp && !coverage))) {
         completion.reconstructionComplete = false; completion.blockCountMismatch = true;
     }

@@ -63,6 +63,9 @@ public:
         m_physicalRoundBoundarySink = sink;
     }
     // Installed before the PAimage backend starts, including configuration rebuilds.
+    void setImageEdgeSink(paimage::HostOutput::ImageEdgeSink sink) {
+        m_imageEdgeSink = std::move(sink);
+    }
     void setFrontendImagingGateClosedSink(paimage::HostOutput::FrontendImagingGateClosedSink sink) {
         m_frontendImagingGateClosedSink = std::move(sink);
     }
@@ -154,7 +157,7 @@ public:
     void     requestCloseSavers();
     // 更新生产输出边界使用的逻辑轮次计数（环形模式由 Ring 配置覆盖）。
     // GUI/controller thread: stage the acquisition-owned values for a fresh
-    // raw session. The source ignores edits to this plan once START is queued.
+    // raw session. Current and pending START snapshots are never overwritten.
     void stageAcquisitionRoundPlan(const AcquisitionRoundPlan& plan);
     const std::optional<AcquisitionSourceContract>& activeAcquisitionSource() const {
         return m_activeAcquisitionSource;
@@ -333,6 +336,7 @@ private:
     QString m_paimageRunId;
     paimage::PhysicalRoundNormalizer::Observer m_physicalRoundBoundarySink;
     paimage::HostOutput::FrontendImagingGateClosedSink m_frontendImagingGateClosedSink;
+    paimage::HostOutput::ImageEdgeSink m_imageEdgeSink;
     double m_physicalRoundTimeoutSec = 0.0;
     std::uint64_t m_startupFilterTriggerCount = 1;
     bool m_disableCountBoundary = false;
@@ -453,8 +457,7 @@ private:
     bool m_measurementRunning = false;
     enum class MeasurementState { Disarmed, Preparing, Armed, Running, Stopping, Fault };
     MeasurementState m_measurementState = MeasurementState::Disarmed;
-    AcquisitionRoundPlan m_nextAcquisitionPlan;
-    std::optional<AcquisitionRoundPlan> m_pendingAcquisitionPlan;
+    AcquisitionRoundPlan m_latestAcquisitionPlan;
     std::optional<AcquisitionSourceContract> m_activeAcquisitionSource;
     QString m_measurementFaultReason;
     std::atomic<quint64> m_feedbackSequence{0};

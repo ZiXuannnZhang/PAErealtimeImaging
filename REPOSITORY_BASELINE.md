@@ -1,5 +1,7 @@
 # Repository Baseline and Branch Governance
 
+> Local candidate, 2026-12-16 (UTC+8): codex/raw-imaging-independent-20261216 continues from 45013a6ec36abc5657ab43bfc2d7790dc881b42b with be82b62c4c8e8289d39dd4c4d376070b50caddf1 as a field-behavior reference, not a source rollback. Round adoption and output settlement are validated independently of main; no push, merge or hardware acceptance. See [PROJECT_STATUS.md](PROJECT_STATUS.md) and [HANDOFF.md](HANDOFF.md).
+
 > Updated 2026-12-03 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
 
 > Local raw/imaging split, 2026-12-16 (UTC+8): `codex/raw-measurement-imaging-split-20261216` branches from `7f02b69f313db740fdd891406b1f644af2166cf7`. Only local implementation and testing are authorized; no push, merge, deployment, or canonical branch change. See [PROJECT_STATUS.md](PROJECT_STATUS.md) for independent byte/receipt evidence and unchanged hardware gate.

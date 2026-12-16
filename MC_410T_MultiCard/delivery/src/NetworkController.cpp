@@ -702,14 +702,18 @@ void NetworkController::requestCloseSavers() {
 void NetworkController::stageAcquisitionRoundPlan(const AcquisitionRoundPlan& plan) {
     if (plan.logicalTriggers <= 0 || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0.0)
         return;
-    m_nextAcquisitionPlan = plan;
-    // Never mutate the source or the copy waiting for CONFIG acknowledgement.
-    if (m_measurementRunning || m_paimageStartPending || m_pendingAcquisitionPlan ||
-        m_activeAcquisitionSource) return;
-    setLogicalTriggersPerRound(static_cast<std::uint64_t>(plan.logicalTriggers));
-    setPhysicalRoundTimeout(plan.timeoutSec);
-    setStartupFilterTriggerCount(plan.startupControls);
-    setDisableCountBoundary(plan.disableCount);
+    m_latestAcquisitionPlan = plan;
+    m_config.logicalTriggersPerRound = plan.logicalTriggers;
+    m_physicalRoundTimeoutSec = plan.timeoutSec;
+    m_startupFilterTriggerCount = plan.startupControls;
+    m_disableCountBoundary = plan.disableCount;
+    if (m_paimage) {
+        const bool available = m_paimage->output().stageRoundPolicy({
+            std::uint64_t(plan.logicalTriggers), plan.startupControls, plan.disableCount,
+            plan.timeoutSec, plan.acceptedRevision, plan.totalAlines, plan.channelCount});
+        recordDiagnosticEvent("paimage.policy",available ? "round_policy_available" : "round_policy_pending_boundary",
+            DiagnosticRecorder::Severity::Info, {{"policyRevision",QString::number(plan.acceptedRevision)}});
+    }
 }
 
 void NetworkController::setLogicalTriggersPerRound(std::uint64_t count) {
@@ -774,11 +778,7 @@ paimage::PhysicalRoundNormalizer::Snapshot NetworkController::physicalRoundSnaps
 }
 
 void NetworkController::reconfigure(const AcqConfig& config) {
-    if(m_paimage){
-        if (config.logicalTriggersPerRound > 0)
-            setLogicalTriggersPerRound(static_cast<std::uint64_t>(config.logicalTriggersPerRound));
-        return;
-    }
+    if (m_paimage) return; // PAimage CONFIG and round-policy Apply are independent.
     m_config = config;
     for (auto& p : m_processors) p->updateConfig(config);
 }

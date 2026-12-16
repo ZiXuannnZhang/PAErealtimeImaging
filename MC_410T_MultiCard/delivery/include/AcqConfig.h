@@ -119,5 +119,4 @@ struct AcqConfig {
 struct AcquisitionSourceContract {
     std::uint64_t measurementSession = 0;
     AcqConfig source;
-    AcquisitionRoundPlan rounds;
 };

@@ -685,5 +685,35 @@ int main() {
         n.setTimeoutResetSec(0);
         require(!n.timeoutBoundaryIfIdle(9900000000LL), "C4 disabled timeout no-op");
     }
-    std::cout << "PASS physical round normalizer contract (T1-T18, A1-A12, C4-C7)\n";
+    for (bool pollFirst : {false, true}) {
+        std::vector<PhysicalRoundEvent> seen;
+        PhysicalRoundNormalizer n(8,[&](const auto& e){seen.push_back(e);});
+        require(n.stageRoundPolicy({8,3,true,1.0,1,16,2}), "empty accepts policy");
+        n.beginSession(321);
+        const auto first = n.classify(321,65535,1000000000LL,17);
+        require(first.newDistinct && first.logicalTriggerIndex==-1 && first.policy.revision==1,
+                "first K control freezes round even when n=0");
+        require(!n.stageRoundPolicy({4,0,false,0.1,2,4,1}), "existing K control keeps old policy");
+        require(!n.timeoutBoundaryIfIdle(1500000000LL), "new shorter timeout cannot preempt old");
+        const auto duplicate=n.classify(321,65535,1700000000LL,99);
+        require(!duplicate.newDistinct && duplicate.policy.revision==1 &&
+                duplicate.imagingTriggerLimit==17 && duplicate.controlsRemaining==3 &&
+                n.snapshot().lastDistinctTriggerTimeNs==1000000000LL,"old duplicate retains policy and anchor");
+        if(pollFirst) {
+            require(n.timeoutBoundaryIfIdle(2000000000LL), "old timeout occurs while in K phase");
+            require(n.stageRoundPolicy({4,1,false,0.0,3,8,2}), "empty Apply supersedes queued policy");
+        }
+        const auto fresh=n.classify(321,0,2100000000LL);
+        require(fresh.roundGeneration==1 && fresh.policy.revision==(pollFirst?3:2) &&
+                fresh.logicalTriggerIndex==(pollFirst?-1:0), "new policy used in first new trigger");
+        require(seen.size()>=4 && seen.at(2).kind==PhysicalRoundEvent::Kind::TimeoutBoundary &&
+                seen.at(2).policy.revision==1 && seen.at(2).configuredTimeoutNs==1000000000LL &&
+                seen.at(2).hasNextVisibleTriggerSeq==!pollFirst &&
+                seen.at(3).kind==PhysicalRoundEvent::Kind::RoundStarted &&
+                seen.at(3).policy.revision==fresh.policy.revision, "closed event old, started event new");
+        const auto last=n.classify(321,65535,2200000000LL);
+        require(!last.newDistinct && last.roundGeneration==0 && last.policy.revision==1 &&
+                n.snapshot().lastDistinctTriggerTimeNs==2100000000LL,"post-boundary late cache keeps old phase");
+    }
+    std::cout << "PASS physical round normalizer contract (T1-T18, A1-A12, C4-C7, transactional round adoption)\n";
 }

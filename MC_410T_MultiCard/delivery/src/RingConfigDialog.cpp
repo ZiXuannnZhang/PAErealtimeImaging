@@ -322,6 +322,7 @@ void RingConfigDialog::buildUi()
     fCh->addRow("电机联动(方向/步数)", motorLinkageRow);
     fCh->addRow("首通道扇区起点(°,0=9点钟)", m_spnSectorStart);
     m_spnTimeoutReset = new QDoubleSpinBox; m_spnTimeoutReset->setRange(0, 3600);
+    m_spnTimeoutReset->setObjectName(QStringLiteral("ringTimeoutResetSec"));
     m_spnTimeoutReset->setDecimals(1); m_spnTimeoutReset->setValue(0.0);
     m_spnTimeoutReset->setSuffix(" s");
     m_spnTimeoutReset->setToolTip("0=关闭。真实采集中未采满整圈即停机时，超过该秒数无新触发"
@@ -1051,7 +1052,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     };
     emit acquisitionRoundsApplied(plan);
     const auto imageError = [&](const QString& reason) {
-        return rejectConfig(QStringLiteral("分轮设置已应用，成像设置未应用：") + reason);
+        return rejectConfig(QStringLiteral("分轮设置已接收，成像设置未应用：") + reason);
     };
     QString draftError;
     if (!m_controller) return imageError(QStringLiteral("成像服务未初始化"));

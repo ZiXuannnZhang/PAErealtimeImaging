@@ -20,6 +20,7 @@ public:
         QString path;
         QString error;
         qint64 frames = 0, duration100ns = 0;
+        qint64 firstWriteNs = 0, firstPts100ns = -1, lastPts100ns = -1;
         bool finalized = false, published = false;
         QString retainedTemp;
     };
@@ -34,6 +35,8 @@ public:
         qint64 overwrittenInputFrames = 0;
         qint64 droppedInputFrames = 0;
         qint64 wallDurationMs = 0;
+        qint64 firstInputNs = 0, lastInputNs = 0, cutoffNs = 0;
+        QString cutoffReason;
         qint64 catchUpLimits = 0;
         qint64 wallClockResets = 0;
 

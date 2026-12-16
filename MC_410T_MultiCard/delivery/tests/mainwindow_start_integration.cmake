@@ -70,7 +70,7 @@ add_test(NAME mainwindow_operator_log_test COMMAND mainwindow_start_integration_
 add_test(NAME mainwindow_video_late_terminal_test COMMAND mainwindow_start_integration_test --video-late-terminal)
 add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integration_test --preview-pressure)
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
-foreach(_stage pre listen pending running image-fail)
+foreach(_stage pre listen pending running image-fail retry rebuild)
     set(_mode "")
     if(_stage MATCHES "^(pre|listen|image-fail)$")
         set(_mode --timeout)
@@ -78,6 +78,24 @@ foreach(_stage pre listen pending running image-fail)
     add_test(NAME mainwindow_policy_${_stage} COMMAND mainwindow_start_integration_test
         --raw-session-replay --apply-at ${_stage} --two-cards --controls 1 ${_mode})
     set_tests_properties(mainwindow_policy_${_stage} PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+endforeach()
+foreach(_hot count reverse control empty idle unbounded)
+    set(_k 1)
+    if(_hot STREQUAL "reverse")
+        set(_k 0)
+    elseif(_hot STREQUAL "control")
+        set(_k 3)
+    endif()
+    add_test(NAME mainwindow_round_adopt_${_hot} COMMAND mainwindow_start_integration_test
+        --raw-session-replay --hot ${_hot} --two-cards --controls ${_k})
+    set_tests_properties(mainwindow_round_adopt_${_hot} PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+endforeach()
+foreach(_end count stop wait exact long over under short gap late-stop late-timeout late-video change video-off)
+    add_test(NAME mainwindow_image_end_${_end} COMMAND mainwindow_start_integration_test
+        --raw-session-replay --image-end ${_end})
+    set_tests_properties(mainwindow_image_end_${_end} PROPERTIES
         RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
 endforeach()
 add_test(NAME mainwindow_raw_count_replay_test COMMAND mainwindow_start_integration_test

@@ -7,7 +7,11 @@
             return index >= 0 && index + 1 < args.size() ? args.at(index+1) : fallback;
         };
         const int controls = setting("--controls", "1").toInt();
-        const bool timeoutOnly = args.contains("--timeout");
+        const auto hot=setting("--hot");
+        const auto imageEnd=setting("--image-end");
+        const bool verifyImage=!imageEnd.isEmpty();
+        const bool timeoutOnly = args.contains("--timeout") || hot=="unbounded" || hot=="idle" ||
+            (verifyImage && imageEnd!="count" && imageEnd!="under" && imageEnd!="short");
         const bool two = args.contains("--two-cards");
         const bool missing = args.contains("--missing-packet");
         const bool switchImage = args.contains("--switch-image");
@@ -15,12 +19,13 @@
         const bool rapid = args.contains("--rapid");
         const QString applyAt = setting("--apply-at");
         const bool applyNow = applyAt == "pre" || applyAt == "listen" || applyAt == "image-fail";
-        const bool applyNext = applyAt == "pending" || applyAt == "running";
+        const bool applyWaiting = applyAt == "pending" || applyAt == "running" || applyAt == "retry" || applyAt == "rebuild";
         const int count = two ? 2 : 1;
-        const int logical = switchImage ? 16 : 8;
+        const int logical = verifyImage ? 80 : switchImage ? 16 : 8;
         const int alines = logical * count;
         const int imageLogical = shorterImage ? logical-4 : logical;
-        const double timeoutSec = switchImage ? 7.0 : 0.4;
+        const double timeoutSec = hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" ? 0 :
+            verifyImage ? 0.8 : switchImage ? 7.0 : 0.4;
         constexpr int samples = 1000, duration = 4*samples, payload = 1440, delay = 1000;
         check(controls >= 0 && controls <= 3 && (!missing || two), "valid raw replay flags");
         QTemporaryDir temp;
@@ -35,11 +40,11 @@
         const auto shutdownDiagnostics=std::shared_ptr<void>(nullptr,[](void*){DiagnosticRecorder::shutdown();});
         QSettings prefs(paimageSettingsPath(), QSettings::IniFormat);
         prefs.clear();
-        RoundPolicySettings::save(prefs,{quint64(controls),applyNow ? !timeoutOnly : timeoutOnly});
+        RoundPolicySettings::save(prefs,{quint64(controls),(applyNow || applyWaiting) ? !timeoutOnly : timeoutOnly});
         prefs.beginGroup("RingConfigDialog/Defaults");
         prefs.setValue("totalAlines",alines); prefs.setValue("timeoutResetSec",timeoutSec);
         prefs.setValue("block",4); prefs.setValue("fovMm",4); prefs.setValue("gridMm",0.1);
-        prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage);
+        prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage || (verifyImage && imageEnd!="video-off"));
         prefs.setValue("ringVideoResolution",640);
         for(int c=0;c<8;++c) prefs.setValue(QString("ch%1").arg(c),c<count);
         prefs.endGroup(); prefs.sync();
@@ -50,11 +55,11 @@
         MainWindow w;
         w.m_localBindIP="127.0.0.1"; w.m_bitsPerChannel=32; w.m_sampleIntervalNs=4;
         w.m_cmbImagingMode->setCurrentIndex(1);
-        widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(duration));
+        widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(applyAt=="rebuild" ? duration-400 : duration));
         widget<QLineEdit>(w,"edtADelay")->setText(QString::number(delay));
         widget<QLineEdit>(w,"edtBDelay")->setText(QString::number(delay));
         widget<QLineEdit>(w,"edtSaveDir")->setText(root.filePath("data"));
-        widget<QLineEdit>(w,"edtTriggersPerFile")->setText("100");
+        widget<QLineEdit>(w,"edtTriggersPerFile")->setText(verifyImage ? "1000" : "100");
         widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
 #ifndef PAE_RAW_REPLAY_BASELINE
         if (switchImage) {
@@ -75,7 +80,7 @@
             QString error;
             if (applyAt=="image-fail") {
                 widget<QSpinBox>(dialog,"ringAlinesPerBlock")->setValue(3);
-                check(!dialog.applyConfig(&error) && error.contains(QStringLiteral("分轮设置已应用")),
+                check(!dialog.applyConfig(&error) && error.contains(QStringLiteral("分轮设置已接收")),
                       "rejected image cannot block valid raw policy");
                 QMetaObject::invokeMethod(&dialog,"reject",Qt::DirectConnection);
                 check(dialog.disableCountBoundary()==disable,"Cancel retains submitted raw fields");
@@ -91,18 +96,40 @@
                                      QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"raw oracle listen");
         auto& net=*w.m_netController;
+        if (applyAt=="rebuild") widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(duration));
         if (applyNow && applyAt!="pre") applyPolicy(timeoutOnly);
         int starts=0;
         widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
         waitFor([&]{return net.autoSaveEnabled() && net.isSaving();},"automatic paired writer ready");
         const auto autoRequest=net.autoSaveRequestId();
         check(autoRequest>0,"automatic request identity");
+        if (applyAt=="retry") {
+            w.onStartMeasureClicked();
+            for (int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
+            applyPolicy(timeoutOnly);
+            waitFor([&]{return !w.m_measurementConfigFrozen;},"deliberately missed CONFIG ACK fails start");
+            for (int c=0;c<count;++c) {
+                int retries=0;
+                while(cards[c]->commandAvailable()) {
+                    cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
+                    ++retries;
+                }
+                check(retries==3,"only normal CONFIG retries, no START");
+            }
+            check(!w.m_isMeasuring && net.physicalRoundSnapshot().policy.revision==
+                  w.m_acquisitionRoundPlan.acceptedRevision,
+                  "failed ACK does not discard the accepted empty-round policy");
+        }
         const auto startRaw=[&](int plannedAlines,int plannedControls,bool planTimeoutOnly,int plannedChannels) {
             const int plannedL=plannedAlines/plannedChannels;
             ++starts;
             w.onStartMeasureClicked();
+            if (starts==1 && applyAt=="rebuild") applyPolicy(timeoutOnly);
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
-            if(starts==1 && applyAt=="pending") applyPolicy(!timeoutOnly);
+            if(starts==1 && applyAt=="pending") {
+                applyPolicy(!timeoutOnly);
+                applyPolicy(timeoutOnly);
+            }
             for(int c=0;c<count;++c) cards[c]->send(8000,std::vector<unsigned char>(60));
             waitFor([&]{return w.m_isMeasuring;},"raw CONFIG then START");
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::startCommand());
@@ -111,8 +138,8 @@
                   s.startupFilterTriggerCount==quint64(plannedControls) && s.disableCountBoundary==planTimeoutOnly,
                   "frozen source plan and fresh identity");
 #ifndef PAE_RAW_REPLAY_BASELINE
-            check(net.activeAcquisitionSource() && net.activeAcquisitionSource()->rounds.totalAlines==plannedAlines &&
-                  net.activeAcquisitionSource()->rounds.channelCount==plannedChannels &&
+            check(net.activeAcquisitionSource() && s.policy.totalAlines==plannedAlines &&
+                  s.policy.channelCount==plannedChannels &&
                   net.activeAcquisitionSource()->source.samplesPerTrig()==samples &&
                   net.activeAcquisitionSource()->source.nCards==count &&
                   net.activeAcquisitionSource()->source.targetIPs.size()==std::size_t(count),
@@ -126,7 +153,12 @@
             return s.measurementSession;
         };
         struct Column { int tag; bool missing; };
-        struct Round {quint64 session, round; QString dir; int fileSequence; std::array<std::vector<Column>,2> column;};
+        struct Round {
+            quint64 session, round; QString dir; int fileSequence;
+            std::array<std::vector<Column>,2> column;
+            int expectedL=-1;
+            bool variable=false;
+        };
         std::vector<Round> expected;
         const auto enter=[&](quint64 session, int round) {
             waitFor([&]{return !net.lookupAutoSaveRoundDirectory(session,round).isEmpty();},"round bound before raw delivery");
@@ -191,10 +223,194 @@
                 {"beforeRound",QString::number(before.roundGeneration)},{"afterRound",QString::number(after.roundGeneration)},
                 {"timeoutDelta",QString::number(after.timeoutBoundaryResets-before.timeoutBoundaryResets)}};
         };
-        const auto session=startRaw(alines,controls,timeoutOnly,count);
-        if (applyAt=="running") applyPolicy(!timeoutOnly);
+        const auto session=startRaw(alines,controls,applyAt=="running" ? !timeoutOnly : timeoutOnly,count);
+        if (applyAt=="running") {
+            applyPolicy(!timeoutOnly);
+            applyPolicy(timeoutOnly);
+            check(net.physicalRoundSnapshot().disableCountBoundary==timeoutOnly &&
+                  !first.commandAvailable() && (!two || !second->commandAvailable()),
+                  "Apply before first distinct takes effect without resending CONFIG/START");
+        }
         int next=65524;
         enter(session,0);
+        quint64 newSession=0;
+        QJsonArray stops;
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if (verifyImage) {
+            expected.back().expectedL=logical;
+            expected.back().variable=timeoutOnly;
+            const auto firstRoundDir=expected.back().dir;
+            const bool hold=imageEnd=="late-timeout" || imageEnd=="late-stop" || imageEnd=="late-video" || imageEnd=="change";
+            const auto target=imageEnd=="over" || imageEnd=="under" ? 84 : imageEnd=="short" ? 76 : 80;
+            if (target != logical) {
+                // Establish independent source and imaging ranges without
+                // changing the already-accepted raw cadence.
+                w.ensureRingConfigDialog();
+                auto& d=*w.m_ringConfigDialog;
+                d.setAcquisitionParams(4,duration);
+                widget<QSpinBox>(d,"ringTotalAlines")->setValue(target);
+                const auto raw=w.m_acquisitionRoundPlan;
+                QString why;
+                check(d.applyConfig(&why),"accept different valid image range");
+                net.stageAcquisitionRoundPlan(raw);
+            }
+            w.m_chkRealtimeImaging->setChecked(true);
+            waitFor([&]{return w.m_imagingServiceReady.load();},"real FBP service Ready");
+            if (hold) w.m_testHoldRingTerminal=true;
+            next=120;
+            prefix(next);
+            const int scans=imageEnd=="long" ? 390 : imageEnd=="stop" || imageEnd=="wait" ||
+                      imageEnd=="over" ? 84 : 80;
+            for (int j=0;j<scans;++j) {
+                if (imageEnd=="gap" && j==76) w.m_imagingBypass->setServiceReady(false);
+                emitTrigger(next++,true);
+                if (imageEnd=="long" || j<target) pump(17);
+            }
+            const auto finished=[&] {
+                const QDir files(QDir(firstRoundDir).filePath("recon_png"));
+                return files.entryList({"*_session*_round0_frame*.png"},QDir::Files).size();
+            };
+            if (hold) waitFor([&]{return bool(w.m_testReleaseRingTerminal);},"GPU terminal protected before GUI delivery");
+            if (imageEnd=="wait" || imageEnd=="gap" || imageEnd=="late-timeout") {
+                waitFor([&]{return net.physicalRoundSnapshot().timeoutBoundaryResets==1;},
+                        "old physical Timeout follows last trigger");
+            }
+            if (imageEnd=="exact" || imageEnd=="long") {
+                waitFor([&]{return finished()==2;},"PNG arrives without L+1, Count, Timeout or STOP");
+                waitFor([&]{QDirIterator it(firstRoundDir,{"*.mp4"},QDir::Files,QDirIterator::Subdirectories);
+                    int n=0; while(it.hasNext()){it.next();if(it.fileInfo().size()>0)++n;} return n==2;},
+                    "two MP4 tracks close without waiting for STOP or idle limit");
+                check(net.physicalRoundSnapshot().roundGeneration==0,
+                      "ending the image range does not close the physical round");
+            }
+            stops.append(stopRaw(false));
+            if (imageEnd=="change") {
+                widget<QCheckBox>(w,"chkAutoSave")->setChecked(false);
+                widget<QLineEdit>(w,"edtFileSuffix")->setText("changed_after_end");
+                widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
+                waitFor([&]{return net.autoSaveEnabled() && net.autoSaveRequestId()!=autoRequest;},
+                        "new writer request/target published before old GPU result");
+            }
+            if (imageEnd=="late-video") pump(2300);
+            if (hold) {
+                check(finished()==0,"test really held complete notification");
+                auto release=std::exchange(w.m_testReleaseRingTerminal,{});
+                release();
+            }
+            const bool full=imageEnd!="under" && imageEnd!="gap";
+            if (full) waitFor([&]{return finished()==2;},"exactly two matching complete PNGs");
+            const QDir png(QDir(firstRoundDir).filePath("recon_png"));
+            if (imageEnd=="gap") waitFor([&]{return png.entryList({"*.png"},QDir::Files).size()==2;},
+                                        "true Timeout fallback PNGs finish asynchronous writes");
+            pump(250);
+            if (imageEnd=="video-off") check(png.entryList({"*.mp4"},QDir::Files).empty(),"video-off still permits PNG");
+            const auto pairs=png.entryList({"*.png"},QDir::Files);
+            check(pairs.size()==(imageEnd=="under" ? 0 : 2) &&
+                  (full ? finished()==2 : finished()==0),
+                  "no duplicate Timeout preview, and incomplete never marked complete");
+            for (const auto& name:pairs)
+                check(name.contains("oracle") && !QImage(png.filePath(name)).isNull(),"PNG identity and real decoding");
+        } else if (!hot.isEmpty()) {
+            const auto apply=[&](int l,int k,bool disable,double timeout) {
+                w.ensureRingConfigDialog();
+                auto& dialog=*w.m_ringConfigDialog;
+                widget<QSpinBox>(dialog,"ringTotalAlines")->setValue(l*count);
+                widget<QSpinBox>(dialog,"ringStartupControls")->setValue(k);
+                widget<QCheckBox>(dialog,"ringDisableCountBoundary")->setChecked(disable);
+                widget<QDoubleSpinBox>(dialog,"ringTimeoutResetSec")->setValue(timeout);
+                QString err;
+                check(dialog.applyConfig(&err),"hot Apply succeeds through dialog");
+                check(!first.commandAvailable() && !second->commandAvailable(),
+                      "hot Apply sends neither CONFIG/START nor STOP");
+                return w.m_acquisitionRoundPlan.acceptedRevision;
+            };
+            expected.back().expectedL=logical;
+            expected.back().variable=timeoutOnly;
+            if (hot=="unbounded" || hot=="idle") {
+                prefix(next);
+                for (int i=0;i<4;++i) emitTrigger(next++,true);
+                const auto rev=apply(4,3,false,0.10);
+                if (hot=="unbounded") {
+                    for (int i=0;i<8;++i) emitTrigger(next++,true);
+                    pump(210);
+                    auto s=net.physicalRoundSnapshot();
+                    check(s.currentLogicalDistinctCount==12 && s.roundGeneration==0 &&
+                          s.latestPolicyRevision==rev && s.policy.revision!=rev &&
+                          !s.countBoundaryResets && !s.timeoutBoundaryResets,
+                          "new Count/Timeout does not synthesize a boundary");
+                } else {
+                    const auto still=net.physicalRoundSnapshot();
+                    check(still.roundGeneration==0 && still.timeoutResetSec==0.4 &&
+                          still.latestPolicyRevision==rev && still.policy.revision!=rev,
+                          "old timer remains authoritative");
+                    waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},
+                            "production watermark creates the old Timeout");
+                    const auto rev2=apply(4,0,false,0);
+                    enter(session,1);
+                    expected.back().expectedL=4;
+                    for (int i=0;i<4;++i) emitTrigger(next++,true);
+                    const auto s=net.physicalRoundSnapshot();
+                    check(s.roundGeneration==2 && s.policy.revision==rev2 &&
+                          s.timeoutBoundaryResets==1 && s.countBoundaryResets==1,
+                          "empty window Apply replaces pending Timeout policy; new Count closes");
+                }
+            } else {
+                const bool reverse=hot=="reverse";
+                const int firstControl=controls>0 ? 1 : 0;
+                if (firstControl) emitTrigger(next++,false);
+                auto rev=quint64(0);
+                if (hot=="control") {
+                    waitFor([&]{return net.physicalRoundSnapshot().currentPhysicalDistinctCount==1;},
+                            "first old control definitely classified");
+                    rev=apply(4,0,false,0);
+                    const auto s=net.physicalRoundSnapshot();
+                    check(s.currentLogicalDistinctCount==0 && s.currentStartupFilteredCount==1 &&
+                          s.startupFilterTriggerCount==3 && s.latestPolicyRevision==rev,
+                          "first K control fixes old policy at n=0");
+                }
+                for(int i=firstControl;i<controls;++i) emitTrigger(next++,false);
+                for (int i=0;i<5;++i) emitTrigger(next++,true);
+                if (!rev) rev=apply(4,reverse?3:0,false,0);
+                auto s=net.physicalRoundSnapshot();
+                check(s.roundGeneration==0 && s.currentLogicalDistinctCount==5 &&
+                      s.configuredLogicalTriggersPerRound==8 && s.latestPolicyRevision==rev &&
+                      s.policy.revision!=rev,"same round still has old L/K");
+                for(int i=5;i<7;++i) emitTrigger(next++,true);
+                const int last=next++, oldTag=++tag;
+                for(auto& lane:expected.back().column) lane.push_back({oldTag,false});
+                packets(1,last,oldTag,false,0,1);
+                packets(0,last,oldTag,false);
+                waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},
+                        "old Count emitted with card 1 final column still incomplete");
+                if (hot=="empty") {
+                    apply(8,1,false,0);
+                    rev=apply(4,0,false,0);
+                }
+                enter(session,1);
+                expected.back().expectedL=4;
+                const int firstNew=next++, newTag=++tag;
+                if (!reverse) for(auto& lane:expected.back().column) lane.push_back({newTag,false});
+                packets(0,firstNew,newTag,false);
+                waitFor([&]{return net.physicalRoundSnapshot().currentPhysicalDistinctCount==1;},
+                        "new first distinct has adopted policy before slow old card");
+                s=net.physicalRoundSnapshot();
+                check(s.policy.revision==rev && s.configuredLogicalTriggersPerRound==4 &&
+                      s.startupFilterTriggerCount==quint64(reverse?3:0),
+                      "first classified trigger pins the new L/K");
+                const auto afterFirst=reverse ? apply(8,0,true,0) : rev;
+                packets(1,last,oldTag,false,1);
+                packets(1,firstNew,newTag,false);
+                pump(18);
+                if (reverse) for (int k=1;k<3;++k) emitTrigger(next++,false, false, false, true);
+                for(int i=reverse?0:1;i<4;++i) emitTrigger(next++,true);
+                s=net.physicalRoundSnapshot();
+                check(s.roundGeneration==2 && s.countBoundaryResets==2 &&
+                      s.policy.revision==afterFirst,"no duplicate reset; post-first Apply waits one full round");
+            }
+            stops.append(stopRaw(true));
+        } else
+#endif
+        {
         quint64 oldAccepted=0, oldRevision=0;
         int sentFirst=0;
 #ifndef PAE_RAW_REPLAY_BASELINE
@@ -251,8 +467,9 @@
             waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},"source idle boundary");
         enter(session,1);
         prefix(next);
-        for(int i=0;i<logical;++i) {
-            emitTrigger(next++,true,false,two && i==logical-1);
+        const int secondRoundCount=switchImage ? imageLogical : logical;
+        for(int i=0;i<secondRoundCount;++i) {
+            emitTrigger(next++,true,false,two && i==secondRoundCount-1);
 #ifndef PAE_RAW_REPLAY_BASELINE
             if(switchImage && !shorterImage && i==7) {
                 waitFor([&]{return w.m_roundUi.snapshot().reconProgress.received>=1 &&
@@ -351,19 +568,19 @@
                   w.m_acquisitionRoundPlan.logicalTriggers==logical/4 &&
                   w.m_acquisitionRoundPlan.startupControls==3 &&
                   w.m_acquisitionRoundPlan.disableCount!=timeoutOnly &&
-                  net.activeAcquisitionSource()->rounds.logicalTriggers==logical &&
-                  net.activeAcquisitionSource()->rounds.startupControls==quint64(controls) &&
-                  net.activeAcquisitionSource()->rounds.disableCount==timeoutOnly,
-                  "ordinary Apply changes only the next raw cadence");
+                  net.physicalRoundSnapshot().latestPolicyRevision==w.m_acquisitionRoundPlan.acceptedRevision,
+                  "ordinary Apply accepted by the source without restarting the measurement");
         }
 #endif
         if(timeoutOnly)
             waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==2;},"second source idle boundary");
         enter(session,2);
-        prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
-        QJsonArray stops; stops.append(stopRaw(!rapid && !switchImage));
-        const auto newSession=startRaw(switchImage?alines/2:alines,switchImage?3:controls,
-                                      switchImage||applyNext?!timeoutOnly:timeoutOnly,
+        if (switchImage) {for(int i=0;i<3;++i) emitTrigger(next++,false);}
+        else prefix(next);
+        for(int i=0;i<3;++i) emitTrigger(next++,true);
+        stops.append(stopRaw(!rapid && !switchImage));
+        newSession=startRaw(switchImage?alines/2:alines,switchImage?3:controls,
+                                      switchImage?!timeoutOnly:timeoutOnly,
                                       switchImage?2*count:count);
         check(newSession>session,"same listener takes latest accepted cadence on restart");
         enter(newSession,0);
@@ -373,9 +590,10 @@
         next=100;
         if (switchImage) {for(int i=0;i<3;++i) emitTrigger(next++,false);}
         else prefix(next);
-        const int finalScans=(switchImage || applyNext) && !timeoutOnly ? 12 : 3;
+        const int finalScans=switchImage && !timeoutOnly ? 12 : 3;
         for(int i=0;i<finalScans;++i) emitTrigger(next++,true);
         stops.append(stopRaw(!switchImage));
+        }
         w.onStartListenClicked();
         waitFor([&]{return !w.m_isListening && !w.m_netController;},"listener closed and writer drained");
         if(switchImage && !shorterImage) {
@@ -469,6 +687,10 @@
                       !receipt.value("ioFault").toBool(true) &&
                       receipt.value("sourceIncomplete").toString().toInt()==incomplete,
                       "matching source receipt reports paired writes and input loss separately");
+                if (round.expectedL>=0)
+                    check(receipt.value("expected").toString().toInt()==(round.variable?0:round.expectedL) &&
+                          receipt.value("variable").isBool() && receipt.value("variable").toBool()==round.variable,
+                          "raw audit agrees with its owning round policy even on slow card");
                 if(writerRequest.isEmpty()) writerRequest=receipt.value("requestId").toString();
                 check(!writerRequest.isEmpty() && receipt.value("requestId").toString()==writerRequest &&
                       !receipt.value("captureId").toString().isEmpty(),"round source capture/writer request");

@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,15 @@ enum class PhysicalTriggerDecision : std::uint8_t {
 enum class PhysicalRoundState : std::uint8_t {
     AwaitingControl = 0,
     CollectingScan = 1
+};
+
+// Raw round policy is not a card/channel mask or an imaging revision.
+struct PhysicalRoundPolicy {
+    std::uint64_t logicalTriggers = 0, startupControls = 1;
+    bool disableCount = false;
+    double timeoutSec = 0.0;
+    std::uint64_t revision = 0;
+    int totalAlines = 0, channelCount = 0;
 };
 
 struct PhysicalRoundClassification {
@@ -45,6 +55,8 @@ struct PhysicalRoundClassification {
     // trigger; on a logical trigger it is zero. Cached cards keep both.
     std::uint64_t startupControls = 0;
     std::uint64_t controlsRemaining = 0;
+    PhysicalRoundPolicy policy; // retained on bounded cache hits
+    std::uint64_t imagingTriggerLimit = 0; // as classified, not part of raw policy
 };
 
 struct PhysicalRoundEvent {
@@ -83,6 +95,7 @@ struct PhysicalRoundEvent {
     PhysicalRoundState state = PhysicalRoundState::AwaitingControl;
     // Stable machine-readable basis required by the operational contract.
     std::string basis = "first-visible-operational";
+    PhysicalRoundPolicy policy; // closing policy on Count/Timeout
 };
 
 class PhysicalRoundNormalizer final {
@@ -112,6 +125,8 @@ public:
         std::size_t recentDecisionCacheCapacity = 0;
         PhysicalRoundState state = PhysicalRoundState::AwaitingControl;
         bool firstVisibleFilterMode = true;
+        PhysicalRoundPolicy policy;
+        std::uint64_t latestPolicyRevision = 0;
     };
 
     using Observer = std::function<void(const PhysicalRoundEvent&)>;
@@ -125,13 +140,19 @@ public:
                                      std::size_t recentDecisionCacheCapacity = 8192);
 
     void beginSession(std::uint64_t measurementSession);
+    void endSession();
+    // Whole policy transaction. An empty round can use it immediately; a
+    // started round (including a first K control) keeps its own snapshot.
+    // Returns true when installed as the policy of an empty round.
+    bool stageRoundPolicy(const PhysicalRoundPolicy&);
 
     // Classify one distinct physical identity. Repeated cards for the same
     // session/trigger return the cached decision and never advance logical
     // counters; the cached generation is retained for diagnostics.
     PhysicalRoundClassification classify(std::uint64_t measurementSession,
                                          std::uint16_t triggerSeq,
-                                         std::int64_t observedMonotonicNs = 0);
+                                         std::int64_t observedMonotonicNs = 0,
+                                         std::uint64_t imagingTriggerLimit = 0);
 
     // Clear an active physical round once, including a partial startup-filter
     // round; an already-idle boundary is left untouched.
@@ -171,6 +192,7 @@ private:
 
     void resetCurrentRoundLocked();
     void latchCompletedRoundLocked();
+    void adoptPendingPolicyLocked();
     PhysicalRoundEvent eventLocked(PhysicalRoundEvent::Kind kind,
                                    std::uint16_t triggerSeq,
                                    const char* basis = "first-visible-operational",
@@ -187,20 +209,19 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t measurementSession_ = 0;
     std::uint64_t roundGeneration_ = 0;
-    std::uint64_t configuredLogicalTriggersPerRound_ = 0;
+    PhysicalRoundPolicy policy_;
+    struct PendingPolicy { PhysicalRoundPolicy value; std::int64_t timeoutNs = 0; };
+    std::optional<PendingPolicy> pendingPolicy_;
     std::uint64_t physicalDistinctObserved_ = 0;
     std::uint64_t operationalControlFiltered_ = 0;
     std::uint64_t logicalDistinctAccepted_ = 0;
     std::uint64_t countBoundaryResets_ = 0;
     std::uint64_t timeoutBoundaryResets_ = 0;
     std::uint64_t currentLogicalDistinctCount_ = 0;
-    std::uint64_t startupFilterTriggerCount_ = 1;
-    bool disableCountBoundary_ = false;
     std::uint64_t currentPhysicalDistinctCount_ = 0;
     std::uint64_t currentStartupFilteredCount_ = 0;
     std::uint64_t lastCompletedPhysicalDistinctCount_ = 0;
     std::uint64_t lastCompletedStartupFilteredCount_ = 0;
-    double timeoutResetSec_ = 0.0;
     std::int64_t timeoutResetNs_ = 0;
     std::int64_t lastDistinctTriggerTimeNs_ = 0;
     std::uint16_t lastDistinctTriggerSeq_ = 0;

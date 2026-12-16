@@ -1,5 +1,11 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 当前候选验收（45013a6 → 分轮采用与保存修复）
+
+- 使用配套主程序与 ImagingSvc。在同一次测量下分别验证：首触发前应用、轮内应用后到下一真实边界、以及禁 Count 且超时为 0 时不凭应用动作切目录。卡侧 CONFIG 不因应用而重发。
+- 核对双卡慢尾、采集目录与每卡 A/B receipt，再核对双波长终图和 MP4。ring_input_edge、ring_fbp_progress、ring_first_render_ready 和 ring_video_* 分别定位输入、FBP、渲染与首写/cutoff；录像开始不取原始触发时间补帧。
+- 软件测试入口包括 mainwindow_round_adopt_*、mainwindow_image_end_* 及 physical_round_normalizer_test。串行运行共享端口的用例。硬件同机测试与本地构建验证分别记录。
+
 ## 采集与成像独立操作
 
 - 检查采集参数后直接开测，不需要先启用实时成像或确认旧／新预设。

@@ -79,6 +79,9 @@ bool NetworkController::createPaimageBackend(QString& error){
              {"currentLogicalDistinctCount",QString::number(event.currentLogicalDistinctCount)},
              {"startupFilterTriggerCount",QString::number(event.startupFilterTriggerCount)},
              {"disableCountBoundary",event.disableCountBoundary},
+             {"policyRevision",QString::number(event.policy.revision)},
+             {"plannedAlines",event.policy.totalAlines},
+             {"plannedChannels",event.policy.channelCount},
              {"currentPhysicalDistinctCount",QString::number(event.currentPhysicalDistinctCount)},
              {"currentStartupFilteredCount",QString::number(event.currentStartupFilteredCount)},
              {"lastCompletedPhysicalDistinctCount",QString::number(event.lastCompletedPhysicalDistinctCount)},
@@ -187,6 +190,18 @@ bool NetworkController::createPaimageBackend(QString& error){
             }
         }
         m_paimage=std::make_unique<paimage::Backend>(settings,processors,savers,m_paimageTrace.get(),m_paimageTiming.get(),m_paimageLoopLog.get());
+        // Backend/CONFIG replacement restores the last accepted policy to an
+        // empty source. It does not freeze that policy at CONFIG send time.
+        auto plan = m_latestAcquisitionPlan;
+        if (!plan.acceptedRevision) {
+            if (plan.logicalTriggers != m_config.logicalTriggersPerRound)
+                plan.totalAlines = plan.channelCount = 0;
+            plan.logicalTriggers = m_config.logicalTriggersPerRound;
+            plan.timeoutSec = m_physicalRoundTimeoutSec;
+            plan.startupControls = m_startupFilterTriggerCount;
+            plan.disableCount = m_disableCountBoundary;
+        }
+        stageAcquisitionRoundPlan(plan);
         // Normalized LogicalScan save stamps are resolved by physical round
         // identity.  This is installed before listen/start so round zero is
         // bound synchronously by HostOutput::beginSession, before the first
@@ -224,6 +239,9 @@ bool NetworkController::createPaimageBackend(QString& error){
                  {"roundGeneration", QString::number(round.roundGeneration)}, {"trigger", trigger},
                  {"card", card}, {"admitted", admitted}, {"outcome", QString::fromLatin1(reason)}});
         });
+        // Reinstall on every backend generation, including a sample-depth change.
+        m_paimage->output().setRingImagingTriggerLimit(m_ringImagingTriggerLimit);
+        m_paimage->output().setImageEdgeSink(m_imageEdgeSink);
         m_paimage->output().setSaveSessionResolver(
             [this](std::uint64_t measurementSession, std::uint64_t roundGeneration) {
                 return resolveAutoSaveRound(measurementSession, roundGeneration);
@@ -329,7 +347,6 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
     m_cardsReady.assign(config.nCards,false);m_cardDiagnostics.assign(config.nCards,CardDiagnosticState{});
     m_lastPktsReceived.assign(config.nCards,0);m_lastPktsDropped.assign(config.nCards,0);m_lastTrigsComplete.assign(config.nCards,0);
     m_measurementSessionToken=0;m_measurementRunning=false;m_paimageStartPending=false;
-    m_pendingAcquisitionPlan.reset();
     m_activeAcquisitionSource.reset();
     m_measurementState=MeasurementState::Disarmed;m_configPhase=ConfigPhase::Idle;
     m_processors.clear();m_savers.clear();m_displayBuffers.clear();m_frontendStages.clear();
@@ -375,7 +392,6 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
         m_processors.clear();m_savers.clear();m_displayBuffers.clear();
         emit errorOccurred("PAimage-derived 监听失败："+error);if(onFailed)onFailed();return false;
     }
-    m_paimage->output().setRingImagingTriggerLimit(m_ringImagingTriggerLimit);
     m_running=true;m_lastStatsMs=QDateTime::currentMSecsSinceEpoch();m_lastRuntimeSnapshotMs=0;m_lastIngressSnapshotMs=0;
     m_paimageTimer=new QTimer(this);connect(m_paimageTimer,&QTimer::timeout,this,&NetworkController::pollPaimage);m_paimageTimer->start(20);
     m_paimageLoopMonitorTimer=new QTimer(this);connect(m_paimageLoopMonitorTimer,&QTimer::timeout,this,&NetworkController::pollPaimageLoopMonitor);m_paimageLoopMonitorTimer->start(100);
@@ -555,7 +571,6 @@ void NetworkController::finishPaimageStop() {
     m_displayBuffers.clear();
     m_publisher.reset();
     m_measurementRunning = false;
-    m_pendingAcquisitionPlan.reset();
     m_activeAcquisitionSource.reset();
     m_paimageSavingRequested = false;
     m_paimageConfigDrain = false;
@@ -778,7 +793,6 @@ void NetworkController::pollPaimage(){
         else{m_configPhase=ConfigPhase::Failed;for(int c=0;c<m_config.nCards;++c)if(!m_paimage->acknowledgements()[c])emit configAckFailed(c);
             if (m_paimageStartPending) {
                 m_paimageStartPending = false;
-                m_pendingAcquisitionPlan.reset();
                 emit measurementStartFailed(std::exchange(m_pendingMeasurementSessionId, {}), "PAimage CONFIG failed");
             }
         }
@@ -790,54 +804,30 @@ void NetworkController::pollPaimage(){
 }
 bool NetworkController::startPaimageMeasurement(){
     if (!m_running || !m_paimage || m_measurementRunning || m_paimageStartPending) return false;
-    if (!m_pendingAcquisitionPlan) {
-        auto plan = m_nextAcquisitionPlan;
-        // Legacy callers set the numeric knobs directly. A submitted plan,
-        // in contrast, must survive a pending or running older measurement.
-        if (!plan.acceptedRevision) {
-            if (plan.logicalTriggers != m_config.logicalTriggersPerRound) {
-                plan.totalAlines = plan.channelCount = 0;
-                plan.logicalTriggers = m_config.logicalTriggersPerRound;
-            }
-            plan.startupControls = m_startupFilterTriggerCount;
-            plan.disableCount = m_disableCountBoundary;
-            plan.timeoutSec = m_physicalRoundTimeoutSec;
-        }
-        m_pendingAcquisitionPlan = plan;
-    }
     if (m_paimageConfigDrain || m_paimage->configuring()) {
         m_paimageStartPending = true;
         if (m_pendingMeasurementSessionId.isEmpty())
             m_pendingMeasurementSessionId = newMeasurementSessionId();
         return true;
     }
-    const auto plan = *std::exchange(m_pendingAcquisitionPlan, std::nullopt);
     if (m_configPhase != ConfigPhase::Confirmed || !m_paimage->configured()) {
         m_pendingMeasurementSessionId.clear();
         return false;
     }
     const auto id = m_pendingMeasurementSessionId.isEmpty()
         ? newMeasurementSessionId() : std::exchange(m_pendingMeasurementSessionId, {});
-    m_config.logicalTriggersPerRound = plan.logicalTriggers;
-    m_startupFilterTriggerCount = plan.startupControls;
-    m_disableCountBoundary = plan.disableCount;
-    m_physicalRoundTimeoutSec = plan.timeoutSec;
-    auto source = m_config;
-    m_activeAcquisitionSource = AcquisitionSourceContract{m_measurementSessionToken, std::move(source), plan};
+    m_activeAcquisitionSource = AcquisitionSourceContract{m_measurementSessionToken, m_config};
     auto& output = m_paimage->output();
-    output.setConfiguredLogicalTriggersPerRound(plan.logicalTriggers);
-    output.setPhysicalRoundTimeout(plan.timeoutSec);
-    output.setStartupFilterTriggerCount(plan.startupControls);
-    output.setDisableCountBoundary(plan.disableCount);
+    const auto plan = output.normalizerSnapshot().policy;
     emit measurementPreparing(m_measurementSessionToken);
     const bool ok = m_paimage->startMeasurement(m_measurementSessionToken);
     recordDiagnosticEvent("paimage.measure",ok?"measurement_started":"measurement_start_failed",DiagnosticRecorder::Severity::Info,
         {{"measurementSessionId",id},{"traceSession",QString::number(m_measurementSessionToken)},
          {"captureId",output.captureId()},{"configId",m_currentConfigId},{"backendId","paimage-derived"},
-         {"policyRevision",QString::number(plan.acceptedRevision)},
-         {"plannedAlines",plan.hasGeometry()?plan.totalAlines:0},
-         {"plannedChannels",plan.hasGeometry()?plan.channelCount:0},
-         {"configuredLogicalTriggersPerRound",plan.logicalTriggers},
+         {"availablePolicyRevision",QString::number(plan.revision)},
+         {"plannedAlines",plan.totalAlines},
+         {"plannedChannels",plan.channelCount},
+         {"configuredLogicalTriggersPerRound",qint64(plan.logicalTriggers)},
          {"startupFilterTriggerCount",QString::number(plan.startupControls)},
          {"disableCountBoundary",plan.disableCount},{"timeoutSec",plan.timeoutSec},
          {"samples",m_config.samplesPerTrig()},{"bits",m_config.bitsPerChannel}});

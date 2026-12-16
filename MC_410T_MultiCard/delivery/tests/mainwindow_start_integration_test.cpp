@@ -1410,7 +1410,7 @@ public:
             const auto snap=w.m_netController->physicalRoundSnapshot();
             check(snap.configuredLogicalTriggersPerRound==quint64(variant==1||variant==3 ? 8 : 37) &&
                 snap.startupFilterTriggerCount==3 && snap.disableCountBoundary &&
-                w.m_netController->activeAcquisitionSource()->rounds.timeoutSec==0.8 &&
+                snap.timeoutResetSec==0.8 &&
                 !w.m_imagingController->hasActiveService(),
                 "raw mode does not configure or start imaging");
             w.onStartMeasureClicked();

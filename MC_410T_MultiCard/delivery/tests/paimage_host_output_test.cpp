@@ -6,6 +6,7 @@
 #include "FramePublisher.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <QtCore/qfloat16.h>
 #include <QDir>
 #include <cstring>
 #include <iostream>
@@ -247,28 +248,30 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         // frontend barrier instead (see frontend_preprocessor_test T9).
         require(until([&]{return ringCount.load()==2;}),
                 "timeout T1 partial round dispatched before the boundary");
+        require(!output.stageRoundPolicy({4,0,false,0,12,8,2}),"an old live round stages a whole policy");
         deliver(200,20000);deliver(201,20500);deliver(202,20800);deliver(203,20900);
-        require(until([&]{return saver.acceptedCount()==5&&ringCount.load()==5;}),
+        require(until([&]{return saver.acceptedCount()==6&&ringCount.load()==6;}),
                 "timeout T1/T7 save and Ring delivery");
         const auto stopped=output.stopSaving();require(until([&]{return output.savingApplied(stopped);}));
         output.stop();stopFrontends(frontends);
         {
             std::lock_guard<std::mutex> lock(ringMutex);
-            require((ringTriggers==std::vector<std::uint16_t>{101,102,201,202,203})&&
-                        (ringIndices==std::vector<std::int64_t>{0,1,0,1,2})&&
-                        (ringBoundaries==std::vector<bool>{false,false,false,false,true}),
+            require((ringTriggers==std::vector<std::uint16_t>{101,102,200,201,202,203})&&
+                        (ringIndices==std::vector<std::int64_t>{0,1,0,1,2,3})&&
+                        (ringBoundaries==std::vector<bool>{false,false,false,false,false,true}),
                     "timeout T1/T7 shared logical output");
         }
-        require(roundEvents.size()==4&&
+        require(roundEvents.size()==3&&
                     roundEvents[0].kind==PhysicalRoundEvent::Kind::ControlFiltered&&
                     roundEvents[1].kind==PhysicalRoundEvent::Kind::TimeoutBoundary&&
                     roundEvents[1].basis=="physical-idle-timeout"&&
                     roundEvents[1].idleDurationNs==18200&&
                     roundEvents[1].lastDistinctTriggerSeq==102&&
                     roundEvents[1].nextVisibleTriggerSeq==200&&
-                    roundEvents[2].kind==PhysicalRoundEvent::Kind::ControlFiltered&&
-                    roundEvents[3].kind==PhysicalRoundEvent::Kind::CountBoundary,
-                "timeout T1 event ordering and diagnostics");
+                    roundEvents[1].policy.logicalTriggers==3 && roundEvents[1].policy.revision==0 &&
+                    roundEvents[2].kind==PhysicalRoundEvent::Kind::CountBoundary &&
+                    roundEvents[2].policy.logicalTriggers==4 && roundEvents[2].policy.revision==12,
+                "classify entry: Timeout closes with old policy; current trigger contributes to next Count");
         // Physical-round business boundary (remediation 20260915): the timeout
         // partial round must be sealed into its own file and the next round's
         // logical scans must go to a new file sequence — one file never spans
@@ -280,12 +283,17 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);
         require(rollInfo.oldRoundGeneration==0 && rollInfo.newRoundGeneration==1 &&
                     rollInfo.oldFileTriggerCount==2 && rollInfo.manualMode,
                 "timeout T7 rollover metadata (old=gen0/2 triggers sealed)");
-        QFile savedA(root.filePath("Card1_ChA_timeout_000.dat"));
-        require(savedA.open(QIODevice::ReadOnly)&&savedA.size()==2*16*2,
-                "timeout T7 partial round sealed at 2");
-        QFile savedB(root.filePath("Card1_ChA_timeout_001.dat"));
-        require(savedB.open(QIODevice::ReadOnly)&&savedB.size()==3*16*2,
-                "timeout T7 next round written to a new file");
+        for (int r=0;r<2;++r) for(int lane=0;lane<2;++lane) {
+            QFile file(root.filePath(QString("Card1_Ch%1_timeout_00%2.dat").arg(lane?"B":"A").arg(r)));
+            require(file.open(QIODevice::ReadOnly),"separate old/next manual files per lane");
+            const auto data=file.readAll();
+            const std::vector<int> ids=r==0 ? std::vector<int>{101,102} : std::vector<int>{200,201,202,203};
+            require(data.size()==qsizetype(ids.size()*16*2),"exact audited column count");
+            for (std::size_t i=0;i<ids.size();++i) for (int s=0;s<16;++s) {
+                const qfloat16 h(float(lane ? -ids[i] : ids[i]));
+                require(!std::memcmp(&h,data.constData()+(i*16+s)*2,2),"manual per-sample A/B identity after classify Timeout");
+            }
+        }
     }
 
     // T13 / timeout T3: SourceCore's 100ms assembly timeout closes only a

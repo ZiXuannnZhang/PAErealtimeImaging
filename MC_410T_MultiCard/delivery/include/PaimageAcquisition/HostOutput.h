@@ -26,6 +26,10 @@ public:
     // measurementSession == 0 means "measurement stopped / disarmed".
     using FrontendImagingGateClosedSink = std::function<void(
         RoundIdentity round, std::uint64_t configuredLogicalTriggersPerRound)>;
+    // First distinct effective input and exact imaging target are observations,
+    // not normalizer events. Called at most twice per source round.
+    using ImageEdgeSink = std::function<void(RoundIdentity, bool first, bool last, Time)>;
+    void setImageEdgeSink(ImageEdgeSink sink) { imageEdgeSink_ = std::move(sink); }
     using FrontendSessionSink = std::function<void(std::uint64_t measurementSession)>;
     using FrontendBarrierSink =
         std::function<void(std::uint64_t measurementSession,
@@ -75,6 +79,7 @@ public:
         }
         finishCapture(reason);
         captureSession_=0;
+        if (normalizer_) normalizer_->endSession();
         lastFrontendGateClosedRound_ = {};
         if(frontendSessionSink_)frontendSessionSink_(0);
     }
@@ -112,6 +117,11 @@ public:
     void sync(std::uint16_t,const std::vector<Frame>&,bool startup);
     bool pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<Time>* cardWatermarks = nullptr,
                                   Time now = 0);
+    // Same source lock as classification, timeout and session fences.
+    bool stageRoundPolicy(const PhysicalRoundPolicy& policy) {
+        std::lock_guard<std::mutex> lock(normalizationMutex_);
+        return normalizer_ && normalizer_->stageRoundPolicy(policy);
+    }
     void setConfiguredLogicalTriggersPerRound(std::uint64_t count){
         if(normalizer_)normalizer_->setConfiguredLogicalTriggersPerRound(count);
     }
@@ -152,7 +162,7 @@ public:
 private:
     void beginTailSeals(const PhysicalRoundEvent&);
     void finishTailSeals(Time,const std::vector<Time>*);
-    void sealCard(int,RoundIdentity);
+    void sealCard(int,RoundIdentity,const PhysicalRoundPolicy* = nullptr);
     void cancelTailState(bool seal);
     void failSaveBoundary(const PhysicalRoundEvent&, std::uint64_t oldSaveGeneration);
     void expireFailedBoundary(Time, const std::vector<Time>*, bool sessionEnded = false);
@@ -189,13 +199,13 @@ private:
     std::vector<AuditCard> auditCards_;
     void beginCapture(const PhysicalRoundNormalizer::Snapshot&);
     void finishCapture(const char*);
-    RawAuditPtr roundFor(int, RoundIdentity);
+    RawAuditPtr roundFor(int, RoundIdentity, const PhysicalRoundPolicy* = nullptr);
     void countBoundary(const PhysicalRoundEvent&);
     void closeCountBefore(int, RoundIdentity);
     void expireCounts(Time,const std::vector<Time>*);
     void queueSeal(int,RoundIdentity,RawAuditPtr);
     std::uint64_t configureSaving(std::shared_ptr<SaveRequest>, std::function<void()> apply);
-    SaveTailOutcome enqueueSaveFrame(const Frame&, bool eligible);
+    SaveTailOutcome enqueueSaveFrame(const Frame&, const PhysicalRoundClassification&, bool eligible);
     void updateSaveHealth(int card, bool notify = true);
     void applySaveRequest(const std::shared_ptr<SaveRequest>&, const std::function<void(FileSaver&)>&);
     void settleSaveRequest(bool reconfigure);
@@ -241,6 +251,7 @@ private:
     SaveTailSink saveTailSink_;
     MeasurementSessionBinder measurementSessionBinder_;
     FrontendImagingGateClosedSink frontendImagingGateClosedSink_;
+    ImageEdgeSink imageEdgeSink_;
     RoundIdentity lastFrontendGateClosedRound_;
     FrontendSessionSink frontendSessionSink_;
     FrontendBarrierSink frontendBarrierSink_;

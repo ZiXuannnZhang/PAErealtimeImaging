@@ -418,7 +418,7 @@ MainWindow::MainWindow(QWidget *parent)
         const bool fallback = detail.value("calibration").toObject().value("fallback").toBool();
         const bool inputEnd = detail.value("input_end").toBool();
         // Archive a delayed result with its own identity, never in the new round's UI.
-        if (received && (received == 1 || sourceEnded || inputEnd ||
+        if (received && (received == 1 || sourceEnded || inputEnd || detail.value("first_output").toBool() ||
                          detail.value("new_order_fault").toBool() || received == expected))
             recordDiagnosticAction(QStringLiteral("ring_fbp_progress"), detail);
         if (m_roundUi.noteReconProgress({session, generation},
@@ -445,12 +445,25 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
 
+#ifdef MAINWINDOW_START_TEST_SEAM
+        if (roundComplete && std::exchange(m_testHoldRingTerminal,false)) {
+            m_testReleaseRingTerminal=[=] {
+                emit controller->ringSnapshotReady(seq,submitIndex,hasSubmitIndex,measurementSession,
+                                                   roundGeneration,true,bufferIndex);
+            };
+            return;
+        }
+#endif
         auto terminal = roundComplete ? controller->terminalSnapshotBuffer(bufferIndex) : nullptr;
         paimage::TimeoutPresentation::Target target;
         if (terminal) {
             const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
-            auto node = m_terminalPngTargets.extract(round);
-            if (!node.empty()) target = std::move(node.mapped().target);
+            auto it = m_terminalPngTargets.find(round);
+            if (it != m_terminalPngTargets.end() && !it->second.terminalFailed &&
+                (!it->second.submitIndex || it->second.submitIndex == submitIndex)) {
+                target = std::move(it->second.target);
+                m_terminalPngTargets.erase(it);
+            }
             m_ringPresentation.completeSnapshot(round);
         }
 
@@ -526,9 +539,17 @@ MainWindow::MainWindow(QWidget *parent)
             auto image1 = ImagingDisplayWindow::renderFrame(frame->data(), nx, r1.lower, r1.upper, mask);
             auto image2 = ImagingDisplayWindow::renderFrame(frame->data() + count, nx, r2.lower, r2.upper, mask);
             if (image1.isNull() || image2.isNull()) return;
+            const auto renderNs = paimage::SocketReceiver::now();
             QMetaObject::invokeMethod(qApp, [=]() mutable {
                 (void)lease; // Hold admission through queued GUI publication, including a stale drop.
                 if (!owner) return;
+                if (owner->m_lastRenderReady < round) {
+                    owner->m_lastRenderReady = round;
+                    owner->recordDiagnosticAction(QStringLiteral("ring_first_render_ready"), {
+                        {"measurementSession",QString::number(round.measurementSession)},
+                        {"roundGeneration",QString::number(round.roundGeneration)},
+                        {"submitIndex",QString::number(submitIndex)},{"monotonicNs",QString::number(renderNs)}});
+                }
                 // A terminal already owned by a recorder may arrive after its
                 // raw or imaging input fence. It cannot open another inbox,
                 // repaint the preview, or extend the closing deadline.
@@ -674,8 +695,16 @@ MainWindow::MainWindow(QWidget *parent)
                         m_ringAssembler->activeSectorCcw(), m_ringAssembler->blockEvidence());
                 // A nonzero submit_index identifies a block admitted to the
                 // bounded local queue, even before its IPC notification.
-                if (submitIndex != 0)
+                if (submitIndex != 0) {
                     m_roundUi.recordSubmitIndex(submitIndex);
+                    if (sourceRoundComplete || m_ringAssembler->blockEvidence().endsInput(m_expectedImageBlocks)) {
+                        m_lastTerminalSubmitted = round;
+                        m_lastTerminalSubmittedRevision = m_ringInputRevision;
+                        auto it = m_terminalPngTargets.find(round);
+                        if (it != m_terminalPngTargets.end() && it->second.revision == m_ringInputRevision)
+                            it->second.submitIndex = submitIndex;
+                    }
+                }
                 if (m_imagingBypass) m_imagingBypass->observeBlockResult(submitted);
             } catch (...) {
                 if (m_imagingBypass) m_imagingBypass->observeBlockException();
@@ -685,6 +714,9 @@ MainWindow::MainWindow(QWidget *parent)
     // boundaries. This callback clears queued pre-boundary frames and resets
     // Ring/reconstruction exactly once for each session/generation.
     m_ringAssembler->setTimeoutCallback([this]() {
+        // A queued end block must reach the service; the next identity resets
+        // reconstruction there before any new block can be accumulated.
+        if (m_preserveTerminalInput) return;
         bool sent = false;
         if (m_imagingController && m_imagingServiceReady.load(std::memory_order_acquire))
             sent = m_imagingController->sendRingReset();
@@ -2225,6 +2257,33 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     // that ImagingSvc consumed all blocks or that a final image was delivered.
     m_videoEdges=std::make_shared<RingVideoRecorder::SourceEdges>();
     if (m_ringVideoRecorder) m_videoEdges->attach(m_ringVideoRecorder->boundarySink());
+    m_netController->setImageEdgeSink(
+        [this, source=m_netController, edges=m_videoEdges](paimage::RoundIdentity round,
+                                                          bool first, bool last, qint64 atNs) {
+            if (last) {
+                edges->notify(round, QStringLiteral("imaging_range_end"));
+                // Resolve at source time, before worker fanout and outside the
+                // assembler lock. A later Count/Timeout may name a new request.
+                const auto intent = source->rawSaveIntent();
+                auto directory = intent.automatic
+                    ? source->lookupAutoSaveRoundDirectory(round.measurementSession,round.roundGeneration)
+                    : intent.directory;
+                if (intent.automatic && source->autoSaveRequestId()!=intent.autoSaveRequestId)
+                    directory.clear();
+                paimage::TimeoutPresentation::Target target;
+                if (intent.requestId && !directory.isEmpty())
+                    target = {QDir(directory).filePath("recon_png"),intent.suffix,intent.requestId,intent.listenId};
+                const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+                bindTerminalPngLocked(round, std::move(target));
+            }
+            QMetaObject::invokeMethod(this, [this, round, first, last, atNs] {
+                recordDiagnosticAction(QStringLiteral("ring_input_edge"), {
+                    {"measurementSession",QString::number(round.measurementSession)},
+                    {"roundGeneration",QString::number(round.roundGeneration)},
+                    {"firstEffective",first},{"lastImageInput",last},
+                    {"monotonicNs",QString::number(atNs)}});
+            }, Qt::QueuedConnection);
+        });
     m_netController->setFrontendImagingGateClosedSink(
         [this, edges=m_videoEdges, source = QPointer<NetworkController>(m_netController)](paimage::RoundIdentity round,
                                                                    std::uint64_t threshold) {
@@ -2282,22 +2341,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                             autoCommit, transition)) {
                         registration = m_ringPresentation.registerTransition(transition);
                     }
-                    if (target && event.roundGeneration > 0 && m_imagingServiceReady.load() &&
-                        m_measurementRingImagingAvailable.load()) {
-                        const paimage::RoundIdentity old{event.measurementSession, event.roundGeneration - 1};
-                        if (!m_ringAdmissionSession || (m_ringReadyFromRound.valid() && m_ringReadyFromRound <= old)) {
-                            constexpr qint64 kTerminalWaitNs = 30'000'000'000LL;
-                            m_terminalPngTargets.try_emplace(old, PendingTerminalPng{
-                                target, paimage::SocketReceiver::now() + kTerminalWaitNs});
-                            if (m_terminalPngTargets.size() > paimage::RingRoundPresentationState::kMaxRememberedTransitions) {
-                                auto dropped = m_terminalPngTargets.extract(m_terminalPngTargets.begin());
-                                QMetaObject::invokeMethod(this, [this, round = dropped.key(),
-                                    intent = dropped.mapped().target] {
-                                    reportRingPng(round, intent, 0, QStringLiteral("intent_capacity"));
-                                }, Qt::QueuedConnection);
-                            }
-                        }
-                    }
+                    if (event.roundGeneration > 0)
+                        bindTerminalPngLocked({event.measurementSession,event.roundGeneration-1}, target);
                     pendingTransitions = m_ringPresentation.pendingCount();
                 }
                 const QString registrationName =
@@ -2361,23 +2406,41 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                     return;
                 m_lastRingTimeoutBoundarySession = event.measurementSession;
                 m_lastRingTimeoutBoundaryGeneration = event.roundGeneration;
+                const paimage::RoundIdentity old{event.measurementSession,event.roundGeneration-1};
+                auto pending = m_terminalPngTargets.find(old);
+                // A completed/failed/no-save image range cannot reacquire a
+                // target from a different request at the later idle boundary.
+                auto timeoutTarget = pending != m_terminalPngTargets.end() ? pending->second.target :
+                    (m_lastPngBinding < old ? pngTargetForRound(intent, hasAutoCommit ? &autoCommit : nullptr)
+                                             : paimage::TimeoutPresentation::Target{});
                 pngJob = m_timeoutPresentation.close(event.measurementSession, event.roundGeneration,
-                    pngTargetForRound(intent, hasAutoCommit ? &autoCommit : nullptr), [this, &resetFailed] {
+                    timeoutTarget, [this, old, &resetFailed] {
                         m_roundUi.onTimeoutBoundary();
                         if (m_imagingBypass)
                             m_imagingBypass->clear(ImagingSubmitResult::StaleSession);
                         if (!m_ringAssembler || !m_ringAssemblerConfigured) return;
                         m_ringResetCommandSent.store(false, std::memory_order_release);
+                        m_preserveTerminalInput = m_lastTerminalSubmitted == old &&
+                            m_lastTerminalSubmittedRevision == m_ringInputRevision;
                         m_ringAssembler->resetAfterPhysicalTimeout();
-                        // True means the local reset barrier was installed;
-                        // the owner sends it before any new-epoch block.
-                        const bool sent = m_ringResetCommandSent.exchange(false, std::memory_order_acq_rel);
+                        const bool retained = std::exchange(m_preserveTerminalInput, false);
+                        const bool sent = m_ringResetCommandSent.exchange(false, std::memory_order_acq_rel) || retained;
                         const auto cutoff = sent && m_imagingController
                             ? m_imagingController->ringLastSubmitIndex() : 0;
                         paimage::TimeoutPresentation::applyResetResult(
                             sent, cutoff, m_roundUi, m_ringSnapshotAdmissionBlocked);
                         resetFailed = !sent;
                     });
+                if (pending != m_terminalPngTargets.end()) {
+                    if (pending->second.submitIndex && !pending->second.terminalFailed) {
+                        // Keep the old pixels only as a bounded fallback. They
+                        // must never beat the protected complete payload.
+                        pending->second.timeoutPreview = std::exchange(pngJob,{});
+                    } else {
+                        // No complete block entered the service before reset.
+                        m_terminalPngTargets.erase(pending);
+                    }
+                }
             }
             // The captured payload owns old pixels/ranges and directory.
             // Render/write after reset without reading live UI/CUDA state.
@@ -5625,6 +5688,7 @@ void MainWindow::configureRingAssembler()
       m_timeoutPresentation.reset();
       m_lastRingTimeoutBoundarySession = 0;
       m_lastRingTimeoutBoundaryGeneration = 0;
+      m_expectedImageBlocks = logicalTriggersPerRound / cfg.alinesPerChannelPerBlock;
       m_ringAssembler->configure(enabled, cfg.alinesPerChannelPerBlock,
                                  cfg.sampDepth, cfg.sectorStartDeg, sectorWidth,
                                  step, cfg.alinesPerChannelPerFrame,
@@ -5902,27 +5966,63 @@ void MainWindow::reportRingPng(const paimage::RoundIdentity& round,
     }
 }
 
+void MainWindow::bindTerminalPngLocked(paimage::RoundIdentity round, paimage::TimeoutPresentation::Target target)
+{
+    if (!round.valid() || !(m_lastPngBinding < round) || !m_imagingServiceReady.load() ||
+        !m_measurementRingImagingAvailable.load() ||
+        (m_ringAdmissionSession && (round.measurementSession != m_ringAdmissionSession ||
+           !m_ringReadyFromRound.valid() || round < m_ringReadyFromRound))) return;
+    m_lastPngBinding = round;
+    constexpr qint64 kTerminalWaitNs = 30'000'000'000LL;
+    const auto revision = m_ringInputRevision;
+    QMetaObject::invokeMethod(this,[this,round,target,revision] {
+        recordDiagnosticAction(QStringLiteral("ring_image_intent"), {
+            {"measurementSession",QString::number(round.measurementSession)},
+            {"roundGeneration",QString::number(round.roundGeneration)},
+            {"revision",QString::number(revision)},{"requestId",QString::number(target.requestId)},
+            {"listenId",target.listenId},{"directory",target.directory},
+            {"result",target ? "bound" : "not_saving"}});
+    }, Qt::QueuedConnection);
+    if (!target) return;
+    m_terminalPngTargets.try_emplace(round, PendingTerminalPng{
+        std::move(target), paimage::SocketReceiver::now()+kTerminalWaitNs, revision});
+    if (m_terminalPngTargets.size() > paimage::RingRoundPresentationState::kMaxRememberedTransitions) {
+        auto dropped=m_terminalPngTargets.extract(m_terminalPngTargets.begin());
+        QMetaObject::invokeMethod(this,[this,id=dropped.key(),intent=dropped.mapped().target] {
+            reportRingPng(id,intent,0,QStringLiteral("intent_capacity"));
+        }, Qt::QueuedConnection);
+    }
+}
+
 bool MainWindow::rejectTerminalPng(paimage::RoundIdentity round, quint64 submitIndex, const QString& reason)
 {
-    decltype(m_terminalPngTargets)::node_type node;
+    paimage::TimeoutPresentation::Target target;
+    paimage::TimeoutPresentation::Job preview;
     {
         const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
-        node = m_terminalPngTargets.extract(round);
+        auto it = m_terminalPngTargets.find(round);
+        if (it == m_terminalPngTargets.end() ||
+            (submitIndex && it->second.submitIndex && it->second.submitIndex != submitIndex)) return false;
+        if (it->second.terminalFailed) return true;
+        target = it->second.target;
+        preview = std::move(it->second.timeoutPreview);
+        if (preview) m_terminalPngTargets.erase(it);
+        else it->second.terminalFailed = true; // A later true Timeout may use this same intent once.
     }
-    if (node.empty()) return false;
-    reportRingPng(round, node.mapped().target, submitIndex, reason);
+    reportRingPng(round, target, submitIndex, reason);
+    if (preview && !m_closing) queueTimeoutPng(round, std::move(preview));
     return true;
 }
 
 void MainWindow::settlePendingTerminalPngs(const QString& cancellation)
 {
-    std::vector<std::pair<paimage::RoundIdentity, paimage::TimeoutPresentation::Target>> settled;
+    std::vector<std::pair<paimage::RoundIdentity, PendingTerminalPng>> settled;
     const auto now = paimage::SocketReceiver::now();
     {
         const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         for (auto it = m_terminalPngTargets.begin(); it != m_terminalPngTargets.end();) {
             if (!cancellation.isEmpty() || now >= it->second.expiryNs) {
-                settled.emplace_back(it->first, std::move(it->second.target));
+                settled.emplace_back(it->first, std::move(it->second));
                 it = m_terminalPngTargets.erase(it);
             } else {
                 ++it;
@@ -5930,7 +6030,12 @@ void MainWindow::settlePendingTerminalPngs(const QString& cancellation)
         }
     }
     const auto reason = cancellation.isEmpty() ? QStringLiteral("terminal_timeout") : cancellation;
-    for (const auto& terminal : settled) reportRingPng(terminal.first, terminal.second, 0, reason);
+    for (auto& terminal : settled) {
+        if (!terminal.second.terminalFailed)
+            reportRingPng(terminal.first, terminal.second.target, terminal.second.submitIndex, reason);
+        if (terminal.second.timeoutPreview && !m_closing)
+            queueTimeoutPng(terminal.first, std::move(terminal.second.timeoutPreview));
+    }
 }
 
 void MainWindow::queueTerminalPng(const paimage::RoundIdentity& round,
@@ -6127,7 +6232,7 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
                     const auto& b = result.tracks[1];
                     const bool saved = result.saved();
                     const bool pair = result.publishedPair();
-                    const auto outcome=saved ? QStringLiteral("完整录像（仅预览范围）") :
+                    const auto outcome=saved ? QStringLiteral("录像保存完成") :
                         pair ? QStringLiteral("部分录像，双轨已封装") : QStringLiteral("双轨未全部成功");
                     logMessage(QStringLiteral("视频 #%1 · 会话 %2 轮 %3：%4；%5；输入 %6 ms，双轨 %7 / %8 ms，终帧 %9")
                         .arg(result.instance).arg(result.round.measurementSession).arg(result.round.roundGeneration)
@@ -6152,6 +6257,13 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
                              {"result",saved ? "saved" : pair ? "partial" : "failed"},
                              {"instance",QString::number(result.instance)},{"terminal",result.terminal},
                              {"partialStart",result.partialStart},{"timelineComplete",result.timelineComplete},{"unconfirmed",result.unconfirmed},
+                             {"firstInputNs",QString::number(result.firstInputNs)},
+                             {"lastInputNs",QString::number(result.lastInputNs)},
+                             {"cutoffNs",QString::number(result.cutoffNs)},{"cutoffReason",result.cutoffReason},
+                             {"firstWrite532Ns",QString::number(a.firstWriteNs)},
+                             {"firstWrite1064Ns",QString::number(b.firstWriteNs)},
+                             {"firstPts532_100ns",a.firstPts100ns},{"firstPts1064_100ns",b.firstPts100ns},
+                             {"lastPts532_100ns",a.lastPts100ns},{"lastPts1064_100ns",b.lastPts100ns},
                              {"duration532_100ns",a.duration100ns},{"duration1064_100ns",b.duration100ns},
                              {"finalized532",a.finalized},{"finalized1064",b.finalized},
                              {"published532",a.published},{"published1064",b.published},

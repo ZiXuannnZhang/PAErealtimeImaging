@@ -25,6 +25,9 @@ using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using Round = paimage::RoundIdentity;
+qint64 steadyNs(Clock::time_point at) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+}
 
 struct VideoFailure {
     QString message;
@@ -251,6 +254,11 @@ struct Track {
         if (failPhase==1) throw VideoFailure{QStringLiteral("injected_WriteSample")};
 #endif
         checkHr(writer->WriteSample(stream, sample.Get()), "WriteSample");
+        if (!result.frames) {
+            result.firstWriteNs = steadyNs(Clock::now());
+            result.firstPts100ns = pts;
+        }
+        result.lastPts100ns = pts;
         result.duration100ns=pts+duration;
         ++result.frames;
     }
@@ -431,6 +439,10 @@ public:
         result.reason = end.reason;
         result.instance=inbox.info.instance;
         result.terminal=bool(inbox.terminal);
+        result.firstInputNs=steadyNs(inbox.info.start);
+        result.lastInputNs=steadyNs(inbox.life.last);
+        result.cutoffNs=steadyNs((std::min)(inbox.life.boundary,end.when));
+        result.cutoffReason=inbox.closingReason.isEmpty()?end.reason:inbox.closingReason;
         result.partialStart=inbox.info.partial;
         result.inputFrames = inbox.inputFrames;
         result.overwrittenInputFrames = inbox.overwritten;
@@ -702,6 +714,8 @@ struct RingVideoRecorder::State {
                 batch.info=front->info;
                 batch.latest=std::exchange(front->latest,std::nullopt);
                 if (front->end) {
+                    batch.life=front->life;
+                    batch.closingReason=front->closingReason;
                     batch.terminal=std::exchange(front->terminal,std::nullopt);
                     batch.end=front->end;
                     batch.inputFrames=front->inputFrames;
