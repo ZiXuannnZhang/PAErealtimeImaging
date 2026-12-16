@@ -1220,7 +1220,6 @@ public:
             // Empty, valid and then deleted calibration on real START entries.
             for (int pass = 0; pass < 3; ++pass) {
                 const auto requestedPath = pass ? calibrationFile : QString();
-                stage(requestedPath);
                 if (pass == 2) {
                     check(QFile::remove(calibrationFile) && controller.m_fbpSettings.angleOffset[0] == 1.5,
                           "resident service keeps the loaded snapshot until applying again");
@@ -1234,6 +1233,7 @@ public:
                 }
                 window.m_chkRealtimeImaging->setChecked(false);
                 waitFor([&] { return !controller.hasActiveService(); },"releasing prior imaging request");
+                stage(requestedPath);
                 const int starts = controller.m_testSvcStarts;
                 const auto oldRounds = completed.size();
                 auto pngDirectory = start(durationNs);
@@ -1410,9 +1410,44 @@ public:
             widget<QLineEdit>(w,"edtBDelay")->setText("1000");
             w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
             check(w.m_isListening && w.m_cmbImagingMode->currentIndex()==1,"saved Ring display mode");
+            auto confirmNext=[&]() {
+                w.ensureRingConfigDialog();
+                auto& dlg=*w.m_ringConfigDialog;
+                widget<QSpinBox>(dlg,"ringTotalAlines")->setValue(16);
+                for(int c=0;c<8;++c)
+                    widget<QCheckBox>(dlg,qPrintable(QString("ringChannel%1").arg(c)))->setChecked(c<2);
+                QTimer::singleShot(0,&dlg,[] {
+                    for(auto* top : QApplication::topLevelWidgets())
+                        if(auto* modal=qobject_cast<QMessageBox*>(top);modal &&
+                           modal->windowTitle()==QStringLiteral("确认下次采集预设"))
+                            modal->button(QMessageBox::Yes)->click();
+                });
+                widget<QPushButton>(dlg,"ringConfirmAcquisitionPlan")->click();
+            };
+            QTemporaryDir raw;
+            if (variant==6) {
+                widget<QLineEdit>(w,"edtSaveDir")->setText(raw.path());
+                w.onToggleSaveClicked();
+                check(w.m_netController->isSaving(),"legacy manual writer armed");
+            }
             auto start=[&](int logical,int k) {
                 w.onStartMeasureClicked();
                 card.expectCommand(paimage::configCommand(4000,1000,1000));
+                if (variant==6) {
+                    // Hold the real loopback CONFIG ACK, explicitly select a
+                    // different next recipe, and try the auto-save slot.
+                    auto* autosave=widget<QCheckBox>(w,"chkAutoSave");
+                    const auto request=w.m_netController->rawSaveIntent().requestId;
+                    confirmNext();
+                    check(w.m_measurementConfigFrozen && !w.m_netController->activeAcquisitionSource() &&
+                          w.requestedAcquisitionPlan().logicalTriggers==8 && !autosave->isEnabled(),
+                          "next confirmed recipe cannot authorize autosave while old CONFIG is pending");
+                    autosave->setChecked(true);
+                    check(!autosave->isChecked() && w.m_netController->isSaving() &&
+                          !w.m_netController->autoSaveEnabled() &&
+                          w.m_netController->rawSaveIntent().requestId==request,
+                          "direct auto-save toggle cannot stop the existing manual writer during pending CONFIG");
+                }
                 card.send(8000,std::vector<unsigned char>(60));
                 waitFor([&]{return w.m_isMeasuring;},"authorized raw source starts");
                 card.expectCommand(paimage::startCommand());
@@ -1447,18 +1482,7 @@ public:
                           persisted.value("DisplayParams/ImagingViewMode").toInt()==0,
                           "view mode cannot authorize an unknown source, now or after restart");
                     w.m_cmbImagingMode->setCurrentIndex(1);
-                    w.ensureRingConfigDialog();
-                    auto& dlg=*w.m_ringConfigDialog;
-                    widget<QSpinBox>(dlg,"ringTotalAlines")->setValue(16);
-                    for(int c=0;c<8;++c)
-                        widget<QCheckBox>(dlg,qPrintable(QString("ringChannel%1").arg(c)))->setChecked(c<2);
-                    QTimer::singleShot(0,&dlg,[] {
-                        for(auto* top : QApplication::topLevelWidgets())
-                            if(auto* modal=qobject_cast<QMessageBox*>(top);modal &&
-                               modal->windowTitle()==QStringLiteral("确认下次采集预设"))
-                                modal->button(QMessageBox::Yes)->click();
-                    });
-                    widget<QPushButton>(dlg,"ringConfirmAcquisitionPlan")->click();
+                    confirmNext();
                     start(8,3);
                     check(!persisted.contains(group+RoundPolicySettings::keyRawPlanConfirmation()),
                           "applying a session preset does not silently persist or migrate it");

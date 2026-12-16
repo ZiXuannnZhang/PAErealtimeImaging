@@ -431,6 +431,7 @@ private:
     ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener = false);
     bool matchesRingAdmission(const TriggerGroup& frame) const; // m_ringAssemblerMutex held
     AcquisitionRoundPlan requestedAcquisitionPlan() const;
+    bool canStartRoundAutoSave() const;
     void refreshAcquisitionPresetControls();
     bool prepareRingImaging(QString& error);
     void freezeMeasurementConfig(bool frozen);

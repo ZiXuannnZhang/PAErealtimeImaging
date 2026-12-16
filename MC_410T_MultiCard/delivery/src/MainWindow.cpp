@@ -2503,7 +2503,6 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         ui->btnStartMeasure->setProperty("state", QVariant());
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
         ui->btnStartMeasure->style()->polish(ui->btnStartMeasure);
-        refreshAcquisitionPresetControls();
         logMessage(QString("STOP 已发送，本机已停止接收：%1（非硬件停机或原始写盘确认）").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
@@ -2891,12 +2890,10 @@ void MainWindow::initAutoSaveSavers()
 void MainWindow::onAutoSaveToggled(bool checked)
 {
     if (checked) {
-        const auto* source = m_netController && m_netController->activeAcquisitionSource()
-            ? &*m_netController->activeAcquisitionSource() : nullptr;
-        if (!(source ? source->rounds.hasGeometry() : m_confirmedAcquisitionPlan.hasGeometry())) {
+        if (!canStartRoundAutoSave()) {
             const QSignalBlocker blocker(ui->chkAutoSave);
             ui->chkAutoSave->setChecked(false);
-            logMessage(QStringLiteral("未启用分圈自动保存：请确认采集预设，或使用手动保存"));
+            logMessage(QStringLiteral("未启用分圈自动保存：本次采集预设尚未生效，或不支持分圈保存"));
             return;
         }
         const QString in = ui->edtSaveDir->text().trimmed();
@@ -3066,12 +3063,18 @@ AcquisitionRoundPlan MainWindow::requestedAcquisitionPlan() const
     return m_confirmedAcquisitionPlan;
 }
 
+bool MainWindow::canStartRoundAutoSave() const
+{
+    if (m_netController && m_netController->activeAcquisitionSource())
+        return m_netController->activeAcquisitionSource()->rounds.hasGeometry();
+    // CONFIG ACK is pending. A newly requested next-session recipe cannot
+    // authorize closing the manual writer or arming this session's autosave.
+    return !m_measurementConfigFrozen && m_confirmedAcquisitionPlan.hasGeometry();
+}
+
 void MainWindow::refreshAcquisitionPresetControls()
 {
-    const auto* source = m_netController && m_netController->activeAcquisitionSource()
-        ? &*m_netController->activeAcquisitionSource() : nullptr;
-    const bool hasRoundPlan = source ? source->rounds.hasGeometry() : m_confirmedAcquisitionPlan.hasGeometry();
-    ui->chkAutoSave->setEnabled(m_autoSaveEnabled || hasRoundPlan);
+    ui->chkAutoSave->setEnabled(m_autoSaveEnabled || canStartRoundAutoSave());
     const auto& next=m_confirmedAcquisitionPlan;
     ui->btnStartMeasure->setToolTip(!m_ringAcquisitionPresetIssue.isEmpty() ? m_ringAcquisitionPresetIssue
         : QStringLiteral("下次采集：%1，每圈 %2 次有效触发，首段过滤 %3")
@@ -3136,6 +3139,7 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
     const bool serviceActive = (m_imagingController && m_imagingController->hasActiveService()) ||
         (m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked());
     setImagingParamControlsEnabled(!serviceActive);
+    refreshAcquisitionPresetControls();
     if (!frozen && !m_closing) updateRingImagingStatus();
 }
 
