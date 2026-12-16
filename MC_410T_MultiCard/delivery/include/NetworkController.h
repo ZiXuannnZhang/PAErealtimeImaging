@@ -168,6 +168,7 @@ public:
     // settings and are forwarded to the shared HostOutput normalizer.
     void setStartupFilterTriggerCount(std::uint64_t count);
     void setDisableCountBoundary(bool disable);
+    void setRingImagingTriggerLimit(std::uint64_t limit);
     // Frontend Preprocessing 配置（高/低通零相位滤波）。与重建配置的下发相互
     // 独立：只经 MainWindow -> NetworkController 这条接线，不写入
     // RingReconCudaConfig / ImagingSvc / ring_recon 的任何配置或 JSON 协议。
@@ -335,6 +336,7 @@ private:
     double m_physicalRoundTimeoutSec = 0.0;
     std::uint64_t m_startupFilterTriggerCount = 1;
     bool m_disableCountBoundary = false;
+    std::uint64_t m_ringImagingTriggerLimit = 0;
     void recordPaimageSnapshot();
 
     // UDP 控制命令底层实现

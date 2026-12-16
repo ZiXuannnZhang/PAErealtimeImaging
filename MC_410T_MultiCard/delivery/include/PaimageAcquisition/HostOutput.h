@@ -123,6 +123,10 @@ public:
     void setStartupFilterTriggerCount(std::uint64_t count){
         if(normalizer_)normalizer_->setStartupFilterTriggerCount(count);
     }
+    void setRingImagingTriggerLimit(std::uint64_t limit){
+        std::lock_guard<std::mutex> lock(normalizationMutex_);
+        ringImagingTriggerLimit_ = limit;
+    }
     void setDisableCountBoundary(bool disable){
         if(normalizer_)normalizer_->setDisableCountBoundary(disable);
     }
@@ -203,6 +207,7 @@ private:
     // Serialize boundary notification/binding/reset with source enqueue, not
     // merely the normalizer counters. Observers must never wait on the UI.
     std::mutex normalizationMutex_;
+    std::uint64_t ringImagingTriggerLimit_ = 0; // frontend only; never changes raw boundaries
     std::uint64_t timeoutSession_ = 0, timeoutGeneration_ = 0;
     struct ActiveAssembly {
         std::uint64_t session=0, ingress=0;

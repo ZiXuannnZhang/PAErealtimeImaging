@@ -229,11 +229,6 @@ void RingConfigDialog::buildUi()
         m_chkCh[c]->setChecked(true);
         chRow->addWidget(m_chkCh[c]);
     }
-    m_channelNotice = new QLabel;
-    m_channelNotice->setObjectName(QStringLiteral("ringActiveChannels"));
-    m_channelNotice->setWordWrap(true);
-    m_channelNotice->hide();
-    fCh->addRow(m_channelNotice);
     fCh->addRow("启用通道", chRow);
     // 每通道重建参数：重建半径 + 波长1/波长2 延时截断（同一行排列）。
     // 半径随配准模式/通道勾选联动；双波长延时始终可编辑（与通道是否勾选无关）。
@@ -357,11 +352,6 @@ void RingConfigDialog::buildUi()
         "勾选：达到配置逻辑触发数不产生固定计数边界，物理轮次继续，直到超时重置。\n"
         "超时仍是轮次边界；与“启动过滤触发数”完全独立。");
     fRound->addRow("", m_chkDisableCountBoundary);
-    auto *rawPlan = new QPushButton(QStringLiteral("应用为下次采集预设"));
-    rawPlan->setObjectName(QStringLiteral("ringConfirmAcquisitionPlan"));
-    rawPlan->setToolTip(QStringLiteral("确认总 A-line、通道数、控制过滤及分圈策略。普通「应用」只应用成像设置。"));
-    connect(rawPlan, &QPushButton::clicked, this, &RingConfigDialog::confirmAcquisitionPlan);
-    fRound->addRow("", rawPlan);
     scanLayout->addWidget(grpRound);
     scanLayout->addStretch();
     auto *scanScroll = new QScrollArea;
@@ -722,37 +712,6 @@ void RingConfigDialog::restoreDefaults()
     syncFrontendFilterControls();
 }
 
-AcquisitionRoundPlan RingConfigDialog::draftAcquisitionPlan() const
-{
-    const auto mask = draftChannelMask();
-    int count = 0;
-    for (int i = 0; i < 8; ++i) if (mask & (1u << i)) ++count;
-    return AcquisitionRoundPlan::ring(m_spnTotalAlines->value(), count, startupFilterTriggerCount(),
-                                      disableCountBoundary(), m_spnTimeoutReset->value());
-}
-
-static QString acquisitionPlanSummary(const AcquisitionRoundPlan& plan)
-{
-    return QStringLiteral("总 A-line %1，%2 通道，每圈预设 %3 次有效触发。\n"
-                          "启动过滤 %4，计数分圈%5，超时 %6 秒。")
-        .arg(plan.totalAlines).arg(plan.channelCount).arg(plan.logicalTriggers).arg(plan.startupControls)
-        .arg(plan.disableCount ? QStringLiteral("关闭") : QStringLiteral("开启")).arg(plan.timeoutSec,0,'f',1);
-}
-
-void RingConfigDialog::confirmAcquisitionPlan()
-{
-    if (!m_configTabs->isEnabled()) return;
-    const auto plan = draftAcquisitionPlan();
-    if (!plan.hasGeometry()) {
-        QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
-        return;
-    }
-    if (QMessageBox::question(this, QStringLiteral("确认下次采集预设"),
-        acquisitionPlanSummary(plan) + QStringLiteral("\n\n请确认设备触发方案已对齐。仅下次开始测量时生效，不改变本次采集。"),
-        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
-        emit acquisitionPlanRequested(plan);
-}
-
 void RingConfigDialog::saveDefaults()
 {
     if (!m_btnSaveDefault->isEnabled()) return;
@@ -760,18 +719,6 @@ void RingConfigDialog::saveDefaults()
     if (!validateDraft(&draftError)) {
         QMessageBox::warning(this,"参数错误",draftError); return;
     }
-    const auto plan = draftAcquisitionPlan();
-    if (!plan.hasGeometry()) {
-        QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
-        return;
-    }
-    auto status = RoundPolicySettings::RingPresetStatus::Absent;
-    const auto prior = RoundPolicySettings::loadRingPlan(status);
-    if ((status != RoundPolicySettings::RingPresetStatus::Confirmed || !prior.accepts(plan)) &&
-        QMessageBox::question(this, QStringLiteral("确认采集默认预设"),
-            acquisitionPlanSummary(plan) + QStringLiteral("\n\n同时写入下次启动程序使用的原始采集预设？本进程的采集预设保持不变。"),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
-        return;
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
     s.beginGroup("RingConfigDialog/Defaults");
     s.setValue("block", m_spnBlock->value());
@@ -820,7 +767,6 @@ void RingConfigDialog::saveDefaults()
     s.setValue(kKeyFeLpEnable, feFilter.lpEnable);
     s.setValue(kKeyFeLpCutoff, feFilter.lpCutoffMhz);
     s.setValue(kKeyFeLpOrder, feFilter.lpOrder);
-    s.setValue(RoundPolicySettings::keyRawPlanConfirmation(), RoundPolicySettings::rawPlanReceipt(plan));
     s.endGroup();
     // 物理轮次启动策略与其他默认参数同一次“设为默认”落盘（同一 Defaults group，
     // 独立 key；helper 内部自行 sync）
@@ -919,19 +865,6 @@ quint32 RingConfigDialog::draftChannelMask() const
     for (int i = 0; i < 8; ++i)
         if (m_chkCh[i]->isChecked()) mask |= 1u << i;
     return mask;
-}
-
-void RingConfigDialog::setMeasurementConfigFrozen(bool frozen)
-{
-    m_measurementConfigFrozen = frozen;
-    if (frozen) {
-        const auto active = m_controller && m_controller->isRingMode()
-            ? ChannelNaming::selectionMask(m_controller->ringConfig().enabledChannels) : 0u;
-        m_channelNotice->setText(QStringLiteral(
-            "当前成像配置：%1。原始分圈需单独确认下次采集预设。成像设置重新勾选后从下一轮扫描使用。")
-            .arg(active ? ChannelNaming::maskNames(active) : QStringLiteral("无可用通道")));
-    }
-    m_channelNotice->setVisible(frozen);
 }
 
 void RingConfigDialog::captureAcceptedWidgets()
@@ -1104,12 +1037,13 @@ bool RingConfigDialog::applyConfig(QString *error)
     auto requested = captureDraft();
     // An unchecked UI is editable even with a closing/retained service.
     // An Apply then changes only the accepted request, not live resources.
-    const bool defer = m_measurementConfigFrozen || m_controller->hasActiveService() ||
+    const bool defer = m_controller->hasActiveService() ||
                        m_controller->isStopping();
     if (!defer && !activateMeasurementConfig(requested, &draftError))
         return rejectConfig(draftError);
 
     m_requestedMeasurementConfig = requested;
+    if (!defer) m_preparedImagingConfig = requested;
     m_hasExplicitImagingApply = true;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     m_measurementConfigPending = defer;
@@ -1133,8 +1067,8 @@ bool RingConfigDialog::activateMeasurementConfig(const MeasurementConfig &reques
     return true;
 }
 
-bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, int addressableSlots,
-                                     frontend_filter::Config& frontend, AcquisitionRoundPlan& plan, QString *error)
+bool RingConfigDialog::prepareImaging(int addressableSlots,
+                                     frontend_filter::Config& frontend, QString *error)
 {
     if (error) error->clear();
     if (!m_controller || m_controller->isStopping()) {
@@ -1155,15 +1089,6 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
     if (m_motorStartLinked)
         requested.ring.sectorStartDeg = ring_sector::kNineOClockDeg;
 
-    const auto geometry = AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
-        requested.ring.enabledChannelCount, requested.startupFilterCount,
-        requested.disableCountBoundary, requested.ring.timeoutResetSec);
-    if (source && (!source->rounds.accepts(geometry) ||
-                   requested.ring.sampDepth != source->source.samplesPerTrig() ||
-                   requested.ring.daqHz != 1e9 / source->source.sampleIntervalNs)) {
-        if (error) *error = QStringLiteral("成像配置与本次测量的分圈或采样不一致");
-        return false;
-    }
     if (!validateMeasurementConfig(requested, error)) return false;
     const auto mask = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     if (addressableSlots > 0) {
@@ -1174,7 +1099,7 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
         }
     }
     const auto& active = m_controller->ringConfig();
-    const bool sameInstance = m_controller->isRunning() && m_controller->isRingMode() &&
+    const bool sameInstance = m_controller->isRingMode() &&
         m_preparedImagingConfig && *m_preparedImagingConfig == requested &&
         ChannelNaming::selectionMask(active.enabledChannels) == mask &&
         active.sampDepth == requested.ring.sampDepth && active.daqHz == requested.ring.daqHz;
@@ -1182,7 +1107,6 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
     m_preparedImagingConfig = requested;
     m_measurementConfigPending = false;
     frontend = requested.frontend;
-    plan = geometry;
     applyDisplayMask();
     return true;
 }

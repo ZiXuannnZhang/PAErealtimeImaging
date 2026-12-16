@@ -44,14 +44,13 @@ public:
     bool applyConfig(QString *error = nullptr); // 自动联动传入 error 时不弹出模态窗口
     bool applyMotorScanDirection(bool ccw, QString *error);
     int requestedMotorSectorCcw() const { return m_motorSectorCcw; }
-    void setMeasurementConfigFrozen(bool frozen);
     quint32 draftChannelMask() const;
     quint32 acceptedChannelMask() const { return m_acceptedChannels; }
     bool hasPendingMeasurementConfig() const { return m_measurementConfigPending; }
     // Only the imaging request uses this entry. A frozen source contract is
     // read-only; mismatches reject imaging without touching acquisition.
-    bool prepareImaging(const AcquisitionSourceContract* source, int addressableSlots,
-                        frontend_filter::Config& frontend, AcquisitionRoundPlan& plan, QString *error);
+    bool prepareImaging(int addressableSlots,
+                        frontend_filter::Config& frontend, QString *error);
 
     // 物理轮次启动策略控件当前值（Session B；持久化见 RoundPolicySettings）
     quint64 startupFilterTriggerCount() const;
@@ -75,7 +74,6 @@ public:
 
 signals:
     void motorScanParamsFileSelected(const QString &path);
-    void acquisitionPlanRequested(const AcquisitionRoundPlan& plan);
     // applyConfig 成功后发出显示掩膜参数（工作一）。仅显示层：不写
     // RingReconCudaConfig / 不进 ring JSON / ImagingSvc；MainWindow 持有最新值
     // 并转发给 ImagingDisplayWindow::setDisplayMask（窗口未创建则缓存）。
@@ -169,21 +167,17 @@ private:
         frontend_filter::Config frontend;
         bool operator==(const MeasurementConfig& other) const;
     };
-    AcquisitionRoundPlan draftAcquisitionPlan() const;
-    void confirmAcquisitionPlan();
     MeasurementConfig captureDraft() const;
     bool validateMeasurementConfig(const MeasurementConfig& config, QString *error) const;
     bool activateMeasurementConfig(const MeasurementConfig &config, QString *error);
     void applyDisplayMask();
     std::optional<MeasurementConfig> m_requestedMeasurementConfig;
     std::optional<MeasurementConfig> m_preparedImagingConfig;
-    bool m_measurementConfigFrozen = false;
     bool m_measurementConfigPending = false;
     bool m_hasExplicitImagingApply = false;
     bool m_displayMaskAccepted = false;
     double m_displayMaskRadiusAccepted = 6.57;
     quint32 m_acceptedChannels = 0;
-    QLabel *m_channelNotice = nullptr;
 public slots:
     void reject() override;
 private:

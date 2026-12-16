@@ -11,10 +11,12 @@
         const bool two = args.contains("--two-cards");
         const bool missing = args.contains("--missing-packet");
         const bool switchImage = args.contains("--switch-image");
+        const bool shorterImage = args.contains("--short-image");
         const bool rapid = args.contains("--rapid");
         const int count = two ? 2 : 1;
         const int logical = switchImage ? 16 : 8;
         const int alines = logical * count;
+        const int imageLogical = shorterImage ? logical-4 : logical;
         const double timeoutSec = switchImage ? 7.0 : 0.4;
         constexpr int samples = 1000, duration = 4*samples, payload = 1440, delay = 1000;
         check(controls >= 0 && controls <= 3 && (!missing || two), "valid raw replay flags");
@@ -37,10 +39,6 @@
         prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage);
         prefs.setValue("ringVideoResolution",640);
         for(int c=0;c<8;++c) prefs.setValue(QString("ch%1").arg(c),c<count);
-#ifndef PAE_RAW_REPLAY_BASELINE
-        prefs.setValue(RoundPolicySettings::keyRawPlanConfirmation(),
-            RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(alines,count,controls,timeoutOnly,timeoutSec)));
-#endif
         prefs.endGroup(); prefs.sync();
         LoopbackCard first("127.0.0.2");
         std::unique_ptr<LoopbackCard> second;
@@ -57,9 +55,12 @@
         widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
 #ifndef PAE_RAW_REPLAY_BASELINE
         if (switchImage) {
-            const auto before=w.requestedAcquisitionPlan();
+            const auto before=w.m_acquisitionRoundPlan;
             w.m_cmbImagingMode->setCurrentIndex(0);
-            check(before.accepts(w.requestedAcquisitionPlan()),
+            check(before.logicalTriggers==w.m_acquisitionRoundPlan.logicalTriggers &&
+                  before.startupControls==w.m_acquisitionRoundPlan.startupControls &&
+                  before.disableCount==w.m_acquisitionRoundPlan.disableCount &&
+                  before.timeoutSec==w.m_acquisitionRoundPlan.timeoutSec,
                   "imaging mode does not change next source cadence");
             w.m_cmbImagingMode->setCurrentIndex(1);
         }
@@ -190,19 +191,14 @@
             w.ensureRingConfigDialog();
             auto& dialog=*w.m_ringConfigDialog;
             auto* total=widget<QSpinBox>(dialog,"ringTotalAlines");
-            total->setValue(alines/2);
-            QString err;
-            check(dialog.applyConfig(&err) && dialog.hasPendingMeasurementConfig(),"incompatible L staged, not applied");
-            w.m_chkRealtimeImaging->setChecked(true);
-            check(!w.m_chkRealtimeImaging->isChecked() && w.m_isMeasuring &&
-                  net.physicalRoundSnapshot().configuredLogicalTriggersPerRound==quint64(logical),
-                  "changed L must reject only imaging, not reset current raw");
-            total->setValue(alines);
+            // Change both total A-lines and selected channel count without touching measurement.
+            const int imageChannels=2*count;
+            total->setValue(imageLogical*imageChannels);
             for(int c=0;c<8;++c)
-                widget<QCheckBox>(dialog,qPrintable(QString("ringChannel%1").arg(c)))
-                    ->setChecked(two ? c==2 || c==3 : c==1);
+                widget<QCheckBox>(dialog,qPrintable(QString("ringChannel%1").arg(c)))->setChecked(c<imageChannels);
+            QString err;
             widget<QDoubleSpinBox>(dialog,"ringFrontendLpCutoffMHz")->setValue(42);
-            check(dialog.applyConfig(&err),"accepted same-C selection");
+            check(dialog.applyConfig(&err),"applied changed A/C during the same measurement");
             w.m_chkRealtimeImaging->setChecked(true);
             waitFor([&]{return w.m_imagingServiceReady.load();},"real replacement imaging service ready");
             const auto now=net.physicalRoundSnapshot();
@@ -210,7 +206,10 @@
             check(now.measurementSession==before.measurementSession && now.roundGeneration==before.roundGeneration &&
                   now.currentLogicalDistinctCount==before.currentLogicalDistinctCount &&
                   !w.m_ringReadyFromRound.valid() && net.isSaving() &&
-                  w.m_preparedImageRevision>oldRevision && net.frontendFilterConfig().lpCutoffMhz==42,
+                  w.m_preparedImageRevision>oldRevision && net.frontendFilterConfig().lpCutoffMhz==42 &&
+                   w.m_imagingController->ringConfig().enabledChannelCount==imageChannels &&
+                   w.m_imagingController->ringConfig().alinesPerFrame==imageLogical*imageChannels &&
+                   !first.commandAvailable() && (!two || !second->commandAvailable()),
                   "new filter revision is armed without admitting the old-round suffix");
         }
 #endif
@@ -228,7 +227,7 @@
         for(int i=0;i<logical;++i) {
             emitTrigger(next++,true,false,two && i==logical-1);
 #ifndef PAE_RAW_REPLAY_BASELINE
-            if(switchImage && i==7) {
+            if(switchImage && !shorterImage && i==7) {
                 waitFor([&]{return w.m_roundUi.snapshot().reconProgress.received>=1 &&
                     w.m_imagingBypass->snapshot().blocksSubmitted>=4 &&
                     w.m_ringVideoRecorder && w.m_ringVideoRecorder->openInstance({session,1});},
@@ -284,16 +283,16 @@
             waitFor([&]{
                 const auto state=w.m_roundUi.snapshot();
                 return state.previewRound==paimage::RoundIdentity{session,1} &&
-                    state.reconProgress.accumulated==logical/4 &&
+                    state.reconProgress.accumulated==imageLogical/4 &&
                     state.reconProgressState==paimage::RingReconProgressState::Complete &&
                     w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
                     widget<QLabel>(*w.m_imagingDisplayWindow,"ringImagingStatus")->text()==
-                        QStringLiteral("本轮重建完成 · 4 / 4 块");},
+                        QStringLiteral("本轮重建完成 · %1 / %1 块").arg(imageLogical/4);},
                     "real next-round GPU receipt and popup complete after STOP failure");
-            check(w.m_imagingBypass->snapshot().accepted==oldAccepted+quint64(logical),
+            check(w.m_imagingBypass->snapshot().accepted==oldAccepted+quint64(imageLogical*count),
                   "matched exact selected slot admits only the new round");
             const auto eventFile=QDir(recorder->runDirectory()).filePath("events.jsonl");
-            waitFor([&] {
+            if (!shorterImage) waitFor([&] {
                 if (!recorder->flush()) return false;
                 QFile file(eventFile);
                 if (!file.open(QIODevice::ReadOnly)) return false;
@@ -322,9 +321,9 @@
             widget<QCheckBox>(dialog,"ringDisableCountBoundary")->setChecked(!timeoutOnly);
             QString error;
             check(dialog.applyConfig(&error) &&
-                  w.requestedAcquisitionPlan().logicalTriggers==logical &&
-                  w.requestedAcquisitionPlan().startupControls==quint64(controls) &&
-                  w.requestedAcquisitionPlan().disableCount==timeoutOnly,
+                  w.m_acquisitionRoundPlan.logicalTriggers==logical &&
+                  w.m_acquisitionRoundPlan.startupControls==quint64(controls) &&
+                  w.m_acquisitionRoundPlan.disableCount==timeoutOnly,
                   "pure image Apply cannot change the next source cadence");
         }
 #endif
@@ -342,41 +341,11 @@
         next=100;
         prefix(next);
         emitTrigger(next++,true);
-#ifndef PAE_RAW_REPLAY_BASELINE
-        if (switchImage) {
-            auto& dialog=*w.m_ringConfigDialog;
-            QTimer::singleShot(0,&dialog,[&dialog] {
-                for(auto* top : QApplication::topLevelWidgets())
-                    if(auto* modal=qobject_cast<QMessageBox*>(top);modal &&
-                       modal->windowTitle()==QStringLiteral("确认下次采集预设"))
-                        modal->button(QMessageBox::Yes)->click();
-            });
-            widget<QPushButton>(dialog,"ringConfirmAcquisitionPlan")->click();
-            check(w.requestedAcquisitionPlan().logicalTriggers==logical/2 &&
-                  w.requestedAcquisitionPlan().startupControls==3 &&
-                  w.requestedAcquisitionPlan().disableCount!=timeoutOnly &&
-                  net.physicalRoundSnapshot().measurementSession==newSession &&
-                  net.physicalRoundSnapshot().configuredLogicalTriggersPerRound==quint64(logical) &&
-                  net.physicalRoundSnapshot().startupFilterTriggerCount==quint64(controls) &&
-                  net.physicalRoundSnapshot().disableCountBoundary==timeoutOnly,
-                  "explicit confirmation changes next only, not the active source");
-        }
-#endif
         for(int i=0;i<2;++i) emitTrigger(next++,true);
         stops.append(stopRaw(!switchImage));
-#ifndef PAE_RAW_REPLAY_BASELINE
-        if (switchImage) {
-            const auto revised=startRaw(alines/2,3,!timeoutOnly);
-            check(revised>newSession,"confirmed source plan activates in a later distinct session");
-            enter(revised,0); next=200;
-            for(int i=0;i<3;++i) emitTrigger(next++,false);
-            for(int i=0;i<3;++i) emitTrigger(next++,true);
-            stops.append(stopRaw(false));
-        }
-#endif
         w.onStartListenClicked();
         waitFor([&]{return !w.m_isListening && !w.m_netController;},"listener closed and writer drained");
-        if(switchImage) {
+        if(switchImage && !shorterImage) {
             auto videos=[&]{QDirIterator it(root.path(), {"*.mp4"}, QDir::Files,QDirIterator::Subdirectories);
                 int n=0; while(it.hasNext()){it.next(); if(it.fileInfo().size()>0) ++n;} return n;};
             waitFor([&]{return videos()==4;},"old partial and replacement round each own a video pair");
@@ -415,10 +384,14 @@
                 const auto fields=row.value("fields").toObject();
                 if(row.value("message").toString()=="ring_fbp_progress" &&
                    fields.value("round_generation").toString()=="1" && fields.value("coverage_verified").toBool() &&
-                   fields.value("accumulated").toInt()==4) {
+                   fields.value("accumulated").toInt()==imageLogical/4) {
                     const auto lines=fields.value("rows_by_channel").toArray();
-                    completedOnNewMask=lines.size()==2 && lines[0].toArray().at(0).toInt()==2 &&
-                        lines[1].toArray().at(0).toInt()==3;
+                    completedOnNewMask=lines.size()==2*count;
+                    for (int ch=0; completedOnNewMask && ch<lines.size(); ++ch) {
+                        const auto lane=lines[ch].toArray();
+                        completedOnNewMask=lane.size()==3 && lane[0].toInt()==ch &&
+                            lane[1].toInt()==imageLogical/2 && lane[2].toInt()==imageLogical/2;
+                    }
                 }
                 if (row.value("message").toString()=="measurement_stop_failed" &&
                     fields.value("traceSession").toString()==QString::number(session)) {
@@ -434,8 +407,9 @@
                     if(round=="1") newVideo=fields.value("terminal").toBool(false);
                 }
             }
-            check(completedOnNewMask && oldVideo && newVideo,"GPU settlement matches new slots; old video cannot inherit terminal");
-            if (two) check(mixedStop,"persist exact per-card STOP results without claiming device confirmation");
+            check(completedOnNewMask,"GPU settlement verifies the new channels and all expected rows");
+            if (!shorterImage) check(oldVideo && newVideo,"old video cannot inherit terminal");
+            if (two && !shorterImage) check(mixedStop,"persist exact per-card STOP results without claiming device confirmation");
         }
         QString writerRequest;
         std::array<int,2> totals{};

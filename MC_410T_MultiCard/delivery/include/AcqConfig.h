@@ -57,12 +57,6 @@ struct AcquisitionRoundPlan {
         return channelCount > 0 && channelCount <= 8 && logicalTriggers > 0 &&
                logicalTriggers == ringLogicalTriggersPerRound(totalAlines, channelCount);
     }
-    bool accepts(const AcquisitionRoundPlan& image) const noexcept {
-        return hasGeometry() && image.hasGeometry() && totalAlines == image.totalAlines &&
-            channelCount == image.channelCount && logicalTriggers == image.logicalTriggers &&
-            startupControls == image.startupControls && disableCount == image.disableCount &&
-            timeoutSec == image.timeoutSec;
-    }
 };
 
 struct AcqConfig {

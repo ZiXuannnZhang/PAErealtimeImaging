@@ -403,9 +403,8 @@ private:
     quint64 m_firstRingMeasurementSession = 0;
     void prepareRingMeasurement(quint64 session);
     std::atomic<bool> m_measurementRingImagingAvailable{true};
-    AcquisitionRoundPlan m_confirmedAcquisitionPlan;          // GUI thread, independent of imaging mode
-    QString m_ringAcquisitionPresetIssue;                    // Nonempty until an unambiguous Ring preset is confirmed
-    AcquisitionRoundPlan m_ringImagePlan;                     // GUI thread, prepared revision
+    AcquisitionRoundPlan m_acquisitionRoundPlan;
+    std::uint64_t m_ringImagingTriggerLimit = 0;
     frontend_filter::Config m_ringImageFrontend;              // GUI thread
     quint64 m_imageRevisionSerial = 0, m_preparedImageRevision = 0; // GUI thread
     quint64 m_ringInputRevision = 0, m_assemblerMeasurementSession = 0; // assembler lock
@@ -430,9 +429,6 @@ private:
     void stopRingFeedWorker();
     ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener = false);
     bool matchesRingAdmission(const TriggerGroup& frame) const; // m_ringAssemblerMutex held
-    AcquisitionRoundPlan requestedAcquisitionPlan() const;
-    bool canStartRoundAutoSave() const;
-    void refreshAcquisitionPresetControls();
     bool prepareRingImaging(QString& error);
     void freezeMeasurementConfig(bool frozen);
     bool m_measurementConfigFrozen = false;

@@ -375,6 +375,7 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
         m_processors.clear();m_savers.clear();m_displayBuffers.clear();
         emit errorOccurred("PAimage-derived 监听失败："+error);if(onFailed)onFailed();return false;
     }
+    m_paimage->output().setRingImagingTriggerLimit(m_ringImagingTriggerLimit);
     m_running=true;m_lastStatsMs=QDateTime::currentMSecsSinceEpoch();m_lastRuntimeSnapshotMs=0;m_lastIngressSnapshotMs=0;
     m_paimageTimer=new QTimer(this);connect(m_paimageTimer,&QTimer::timeout,this,&NetworkController::pollPaimage);m_paimageTimer->start(20);
     m_paimageLoopMonitorTimer=new QTimer(this);connect(m_paimageLoopMonitorTimer,&QTimer::timeout,this,&NetworkController::pollPaimageLoopMonitor);m_paimageLoopMonitorTimer->start(100);

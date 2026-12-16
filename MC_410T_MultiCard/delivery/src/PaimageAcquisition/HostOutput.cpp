@@ -561,9 +561,10 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
             if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl)filter=true;
             if(classification.measurementSession==timeoutSession_ &&
                classification.roundGeneration<timeoutGeneration_)filter=true;
-            if (normalizer_->disableCountBoundary() &&
+            if ((ringImagingTriggerLimit_ || normalizer_->disableCountBoundary()) &&
                 classification.decision == PhysicalTriggerDecision::LogicalScan) {
-                const auto threshold = normalizer_->configuredLogicalTriggersPerRound();
+                const auto threshold = ringImagingTriggerLimit_ ? ringImagingTriggerLimit_
+                    : normalizer_->configuredLogicalTriggersPerRound();
                 if (classification.logicalTriggerIndex >= 0 &&
                     static_cast<std::uint64_t>(classification.logicalTriggerIndex) >= threshold) {
                     frontendOnly = true;

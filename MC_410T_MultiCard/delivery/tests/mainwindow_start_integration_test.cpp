@@ -760,8 +760,7 @@ public:
                 settings.setValue("RingConfigDialog/Defaults/fovMm", 4.0);
                 settings.setValue("RingConfigDialog/Defaults/gridMm", 0.1);
                 RoundPolicySettings::save(settings, {0,false});
-                settings.setValue("RingConfigDialog/Defaults/rawPlanConfirmation",
-                    RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(8,1,0,false,0)));
+
                 for (int ch = 0; ch < 8; ++ch)
                     settings.setValue(QString("RingConfigDialog/Defaults/ch%1").arg(ch), ch == 0);
             }
@@ -880,8 +879,7 @@ public:
             settings.setValue("RingConfigDialog/Defaults/fovMm", 4.0);
             settings.setValue("RingConfigDialog/Defaults/gridMm", 0.1);
             RoundPolicySettings::save(settings, {0, false});
-            settings.setValue("RingConfigDialog/Defaults/rawPlanConfirmation",
-                RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(8,1,0,false,0)));
+
             for (int ch = 0; ch < 8; ++ch)
                 settings.setValue(QString("RingConfigDialog/Defaults/ch%1").arg(ch), ch == 0);
         }
@@ -1128,11 +1126,9 @@ public:
                 [&](const QString& message) { configurationErrors.push_back(message); });
             const auto stage = [&](const QString& requestedPath) {
                 dialog.setAcquisitionParams(4, durationNs);
-                dialog.setMeasurementConfigFrozen(true);
                 calibrationInput->setText(requestedPath);
                 QString error;
                 check(dialog.applyConfig(&error), "stage the requested FBP settings");
-                dialog.setMeasurementConfigFrozen(false);
             };
             const auto start = [&](int acquisitionNs) {
                 widget<QLineEdit>(window, "edtDataTime")->setText(QString::number(acquisitionNs));
@@ -1354,10 +1350,11 @@ public:
             // the retained FBP window is too short for either wavelength.
             constexpr int shortAcquisition = 1600;
             const auto rawOnly = start(shortAcquisition);
+            const auto fallbackBeforeCheck = fallback.size();
             window.m_chkRealtimeImaging->setChecked(true);
             check(rawOnly == QDir(save.filePath("manual/recon_png")) && !window.m_autoSaveEnabled,
                   "the final capture uses the selected manual save directory");
-            check(!window.m_measurementRingImagingAvailable.load() && fallback.size() == 1 &&
+            check(!window.m_measurementRingImagingAvailable.load() && fallback.size() == fallbackBeforeCheck &&
                   window.m_lblImagingStatus->text().contains("FBP effective samples"),
                   "invalid base is reported and does not claim fallback success");
             deliver(shortAcquisition, 1, 4);
@@ -1376,126 +1373,47 @@ public:
         std::cout << "PASS listener restart, exact FBP with optional calibration and raw/PNG delivery during GUI pause\n";
     }
 
-    static void rawPresetGuard() {
-        using Status=RoundPolicySettings::RingPresetStatus;
+    static void startWithoutAcquisitionConfirmation() {
         const auto group=RoundPolicySettings::groupName()+"/";
-        const auto shape=AcquisitionRoundPlan::ring(16,2,3,true,0.4);
         LoopbackCard card;
-        for (int variant : {0,1,2,3,4,5,6}) {
-            QSettings persisted(paimageSettingsPath(),QSettings::IniFormat);
-            persisted.clear();
-            persisted.setValue("AcquisitionParams/LogicalTriggersPerRound",37);
-            persisted.setValue("DisplayParams/ImagingMode",variant==6 ? 0 : 1);
-            if (variant==6) persisted.setValue("DisplayParams/ImagingViewMode",1);
-            RoundPolicySettings::save(persisted,{3,true});
-            if (variant && variant!=6) {
-                persisted.setValue(group+"totalAlines",16);
-                persisted.setValue(group+"timeoutResetSec",0.4);
-                for(int c=0;c<(variant==1 ? 2 : 8);++c)
-                    persisted.setValue(group+QString("ch%1").arg(c),c<2);
-                if(variant==2) persisted.setValue(group+"ch7",QStringLiteral("maybe"));
-                if(variant>=4)
-                    persisted.setValue(group+RoundPolicySettings::keyRawPlanConfirmation(),
-                                       RoundPolicySettings::rawPlanReceipt(shape));
-                if(variant==5) persisted.setValue(group+RoundPolicySettings::keyStartupFilterTriggerCount(),1);
+        for (int variant : {0,1,2,3}) {
+            QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
+            prefs.clear();
+            prefs.setValue("AcquisitionParams/LogicalTriggersPerRound",37);
+            prefs.setValue("DisplayParams/ImagingViewMode",variant==3 ? 0 : 1);
+            RoundPolicySettings::save(prefs,{3,true});
+            if (variant==1 || variant==3) {
+                prefs.setValue(group+"totalAlines",16);
+                for (int c=0;c<8;++c) prefs.setValue(group+QString("ch%1").arg(c),c<2);
             }
-            persisted.sync();
-            const Status expected[]{Status::Absent,Status::Invalid,Status::Invalid,Status::Unconfirmed,
-                                    Status::Confirmed,Status::Unconfirmed,Status::Absent};
-            Status result{};
-            const auto read=RoundPolicySettings::loadRingPlan(persisted,result);
-            check(result==expected[variant] && (variant<3 || variant==6 || read.hasGeometry()),
-                  "old, incomplete, malformed and stale Ring profiles have distinct provenance");
+            // Existing installation metadata has no effect; it is not migrated.
+            if (variant==2) prefs.setValue(group+"rawPlanConfirmation","obsolete");
+            prefs.sync();
             MainWindow w;
-            w.m_localBindIP="127.0.0.1"; w.m_sampleIntervalNs=4; w.m_bitsPerChannel=32;
+            w.m_localBindIP="127.0.0.1";
             widget<QLineEdit>(w,"edtDataTime")->setText("4000");
             widget<QLineEdit>(w,"edtADelay")->setText("1000");
             widget<QLineEdit>(w,"edtBDelay")->setText("1000");
             w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
-            check(w.m_isListening && w.m_cmbImagingMode->currentIndex()==1,"saved Ring display mode");
-            auto confirmNext=[&]() {
-                w.ensureRingConfigDialog();
-                auto& dlg=*w.m_ringConfigDialog;
-                widget<QSpinBox>(dlg,"ringTotalAlines")->setValue(16);
-                for(int c=0;c<8;++c)
-                    widget<QCheckBox>(dlg,qPrintable(QString("ringChannel%1").arg(c)))->setChecked(c<2);
-                QTimer::singleShot(0,&dlg,[] {
-                    for(auto* top : QApplication::topLevelWidgets())
-                        if(auto* modal=qobject_cast<QMessageBox*>(top);modal &&
-                           modal->windowTitle()==QStringLiteral("确认下次采集预设"))
-                            modal->button(QMessageBox::Yes)->click();
-                });
-                widget<QPushButton>(dlg,"ringConfirmAcquisitionPlan")->click();
-            };
-            QTemporaryDir raw;
-            if (variant==6) {
-                widget<QLineEdit>(w,"edtSaveDir")->setText(raw.path());
-                w.onToggleSaveClicked();
-                check(w.m_netController->isSaving(),"legacy manual writer armed");
-            }
-            auto start=[&](int logical,int k) {
-                w.onStartMeasureClicked();
-                card.expectCommand(paimage::configCommand(4000,1000,1000));
-                if (variant==6) {
-                    // Hold the real loopback CONFIG ACK, explicitly select a
-                    // different next recipe, and try the auto-save slot.
-                    auto* autosave=widget<QCheckBox>(w,"chkAutoSave");
-                    const auto request=w.m_netController->rawSaveIntent().requestId;
-                    confirmNext();
-                    check(w.m_measurementConfigFrozen && !w.m_netController->activeAcquisitionSource() &&
-                          w.requestedAcquisitionPlan().logicalTriggers==8 && !autosave->isEnabled(),
-                          "next confirmed recipe cannot authorize autosave while old CONFIG is pending");
-                    autosave->setChecked(true);
-                    check(!autosave->isChecked() && w.m_netController->isSaving() &&
-                          !w.m_netController->autoSaveEnabled() &&
-                          w.m_netController->rawSaveIntent().requestId==request,
-                          "direct auto-save toggle cannot stop the existing manual writer during pending CONFIG");
-                }
-                card.send(8000,std::vector<unsigned char>(60));
-                waitFor([&]{return w.m_isMeasuring;},"authorized raw source starts");
-                card.expectCommand(paimage::startCommand());
-                const auto snap=w.m_netController->physicalRoundSnapshot();
-                check(snap.configuredLogicalTriggersPerRound==quint64(logical) &&
-                      snap.startupFilterTriggerCount==quint64(k) && snap.disableCountBoundary &&
-                      !w.m_imagingController->hasActiveService(),
-                      "preset validation does not change source cadence or start imaging");
-                w.onStartMeasureClicked();
-                card.expectCommand(paimage::stopCommand());
-                check(!w.m_isMeasuring,"local input fenced independently");
-            };
-            if (variant==4) {
-                w.m_cmbImagingMode->setCurrentIndex(0);
-                start(8,3);
-            } else if (variant==6) {
-                start(37,3); // verified legacy raw cadence even with a Ring view
-            } else {
-                w.onStartMeasureClicked();
-                pump(35);
-                check(!card.commandAvailable() && !w.m_isMeasuring && !w.m_measurementConfigFrozen &&
-                      !w.m_netController->activeAcquisitionSource() &&
-                      widget<QTextEdit>(w,"txtLog")->toPlainText().contains(QStringLiteral("未开始测量")),
-                      "unknown Ring preset must not send CONFIG or START or freeze the raw source");
-                if (variant==0) {
-                    w.m_cmbImagingMode->setCurrentIndex(0);
-                    w.onStartMeasureClicked();
-                    pump(35);
-                    persisted.sync();
-                    check(!card.commandAvailable() && !w.m_isMeasuring &&
-                          persisted.value("DisplayParams/ImagingMode").toInt()==1 &&
-                          persisted.value("DisplayParams/ImagingViewMode").toInt()==0,
-                          "view mode cannot authorize an unknown source, now or after restart");
-                    w.m_cmbImagingMode->setCurrentIndex(1);
-                    confirmNext();
-                    start(8,3);
-                    check(!persisted.contains(group+RoundPolicySettings::keyRawPlanConfirmation()),
-                          "applying a session preset does not silently persist or migrate it");
-                }
-            }
+            check(w.m_isListening,"listener started with no acquisition confirmation");
+            w.onStartMeasureClicked();
+            card.expectCommand(paimage::configCommand(4000,1000,1000));
+            card.send(8000,std::vector<unsigned char>(60));
+            waitFor([&]{return w.m_isMeasuring;},"raw START needs no preset operation");
+            card.expectCommand(paimage::startCommand());
+            const auto snap=w.m_netController->physicalRoundSnapshot();
+            check(snap.configuredLogicalTriggersPerRound==quint64(variant==1||variant==3 ? 8 : 37) &&
+                snap.startupFilterTriggerCount==3 && snap.disableCountBoundary &&
+                !w.m_imagingController->hasActiveService(),
+                "raw mode does not configure or start imaging");
+            w.onStartMeasureClicked();
+            card.expectCommand(paimage::stopCommand());
+            check(!w.m_isMeasuring,"measurement stops without involving image service");
             w.onStartListenClicked();
-            waitFor([&]{return !w.m_netController;},"preset fixture listener drained");
+            waitFor([&]{return !w.m_netController;},"listener drained");
         }
         QFile::remove(paimageSettingsPath());
-        std::cout<<"PASS fresh, partial, malformed, old, confirmed and stale presets; legacy linear and explicit Ring start\n";
+        std::cout<<"PASS raw Start without a preset confirmation in either view\n";
     }
 
     // Small FBP grid, but real GUI/receiver/assembler/service/MP4 paths. A
@@ -1513,8 +1431,6 @@ public:
             RoundPolicySettings::save(s, {1, true});
             s.beginGroup("RingConfigDialog/Defaults");
             s.setValue("block",10); s.setValue("totalAlines",4000); s.setValue("timeoutResetSec",2.0);
-            s.setValue(RoundPolicySettings::keyRawPlanConfirmation(),
-                RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(4000,2,1,true,2.0)));
             s.setValue("fovMm",4.0); s.setValue("gridMm",0.1); s.setValue("exactFbpEnabled",true);
             s.setValue("ringVideoEnabled",true); s.setValue("ringVideoResolution",640);
             for (int c=0; c<8; ++c)
@@ -1581,8 +1497,7 @@ public:
             check(w.m_btnImagingConfig->isEnabled(),"raw scan must not lock parameter button");
             bool edited=false;
             QTimer::singleShot(0,&dialog,[&] {
-                edited = dialog.isVisible() &&
-                    widget<QLabel>(dialog,"ringActiveChannels")->text().contains(QStringLiteral("下一轮扫描"));
+                edited = dialog.isVisible();
                 for (int c=0; c<8; ++c) {
                     auto* box=widget<QCheckBox>(dialog,qPrintable(QString("ringChannel%1").arg(c)));
                     edited &= box->isEnabled();
@@ -1599,7 +1514,7 @@ public:
             });
             w.m_btnImagingConfig->click();
             check(edited && dialog.acceptedChannelMask()==3 && dialog.draftChannelMask()==3 &&
-                  dialog.hasPendingMeasurementConfig() && !controller.hasActiveService() &&
+                  !controller.hasActiveService() &&
                   QSettings(paimageSettingsPath(),QSettings::IniFormat)
                      .value("RingConfigDialog/Defaults/ch0").toBool(),"accepted vs draft vs live mask");
         }
@@ -2297,8 +2212,8 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
-        if (app.arguments().contains("--raw-preset-guard")) {
-            MainWindowStartIntegrationTest::rawPresetGuard();
+        if (app.arguments().contains("--raw-start-independent")) {
+            MainWindowStartIntegrationTest::startWithoutAcquisitionConfirmation();
             return 0;
         }
         if (app.arguments().contains("--raw-session-replay")) {

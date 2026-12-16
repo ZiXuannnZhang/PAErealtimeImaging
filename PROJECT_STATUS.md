@@ -1,5 +1,9 @@
 # PAERealtimeImaging 当前项目状态
 
+## 移除开测预设确认，允许在持续采集中修改成像
+
+以实机版本 5bff13d 为基线，移除应用下次采集预设、确认记录和开测拦截。开始测量不读取待应用成像参数。采集设置不变时，应用成像设置并重新勾选即可在同一原始会话重建下一轮；成像输入上限使用当次成像配置，不再使用原始分轮阈值。保留原始写盘、Count/Timeout 及 STOP 语义。
+
 > 实现分支更新时间：2026-12-16（UTC+8）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
 
 ## 本地候选：原始测量与环形成像解耦（2026-12-16，UTC+8）

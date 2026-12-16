@@ -732,6 +732,11 @@ void NetworkController::setStartupFilterTriggerCount(std::uint64_t count) {
         m_paimage->output().setStartupFilterTriggerCount(count);
 }
 
+void NetworkController::setRingImagingTriggerLimit(std::uint64_t limit) {
+    m_ringImagingTriggerLimit = limit;
+    if (m_paimage) m_paimage->output().setRingImagingTriggerLimit(limit);
+}
+
 void NetworkController::setDisableCountBoundary(bool disable) {
     m_disableCountBoundary = disable;
     if (m_paimage && !m_measurementRunning && !m_paimageStartPending)
