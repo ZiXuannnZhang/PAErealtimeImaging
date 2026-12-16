@@ -41,6 +41,7 @@ public:
     void sysDelayPerChannel(int out[8][2]) const;   // 每通道双波长延时截断（[通道][波长]）
     bool applyConfig(QString *error = nullptr); // 自动联动传入 error 时不弹出模态窗口
     bool applyMotorScanDirection(bool ccw, QString *error);
+    int requestedMotorSectorCcw() const { return m_motorSectorCcw; }
     void setMeasurementConfigFrozen(bool frozen);
     quint32 draftChannelMask() const;
     quint32 acceptedChannelMask() const { return m_acceptedChannels; }
@@ -167,13 +168,17 @@ private:
     };
     AcquisitionRoundPlan draftAcquisitionPlan() const;
     void confirmAcquisitionPlan();
-    bool acceptDraft(QString *error, bool stageOnly);
+    MeasurementConfig captureDraft() const;
+    bool validateMeasurementConfig(const MeasurementConfig& config, QString *error) const;
     bool activateMeasurementConfig(const MeasurementConfig &config, QString *error);
     void applyDisplayMask();
     std::optional<MeasurementConfig> m_requestedMeasurementConfig;
     std::optional<MeasurementConfig> m_preparedImagingConfig;
     bool m_measurementConfigFrozen = false;
     bool m_measurementConfigPending = false;
+    bool m_hasExplicitImagingApply = false;
+    bool m_displayMaskAccepted = false;
+    double m_displayMaskRadiusAccepted = 6.57;
     quint32 m_acceptedChannels = 0;
     QLabel *m_channelNotice = nullptr;
 public slots:

@@ -190,7 +190,9 @@ public:
     bool sendStartMeasure();
     bool sendStopMeasure();
 #ifdef MAINWINDOW_START_TEST_SEAM
-    void failNextPaimageStopForTest() { if (m_paimage) m_paimage->failNextStopForTest(); }
+    void failNextPaimageStopForTest(int cardsSent = 0, std::function<void()> duringSend = {}) {
+        if (m_paimage) m_paimage->failNextStopForTest(cardsSent, std::move(duringSend));
+    }
 #endif
     // 测量门控：true=开始测量（处理并显示数据），false=停止测量（丢弃数据）
     // 仅保留给旧测试/兼容调用方；生产 Start/Stop 必须走 session transaction。

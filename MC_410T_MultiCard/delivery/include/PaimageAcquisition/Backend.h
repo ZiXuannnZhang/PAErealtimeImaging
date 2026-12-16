@@ -26,8 +26,13 @@ public:
     bool configure(int durationNs,int delayA,int delayB);
     bool startMeasurement(std::uint64_t);
     bool stopMeasurement();
+    struct StopCardSend { bool attempted=false, sent=false; int bytes=-1,error=0; };
+    const std::vector<StopCardSend>& stopCardSends() const { return stopCardSends_; }
 #ifdef MAINWINDOW_START_TEST_SEAM
-    void failNextStopForTest() { failNextStop_ = true; }
+    void failNextStopForTest(int cardsSent, std::function<void()> duringSend) {
+        stopCardsBeforeFailure_ = cardsSent;
+        duringFailedStop_ = std::move(duringSend);
+    }
 #endif
     void feedback(int card,int type){control_.feedback(card,type);}
     void poll(){
@@ -49,8 +54,10 @@ private:
     Settings settings_;TraceWriter* trace_;TimingWriter* timing_;ControlSocket socket_;
     HostOutput output_;SocketReceiver receiver_;ControlState control_;
     bool listening_=false;std::uint64_t session_=0;
+    std::vector<StopCardSend> stopCardSends_;
 #ifdef MAINWINDOW_START_TEST_SEAM
-    bool failNextStop_ = false;
+    int stopCardsBeforeFailure_ = -1;
+    std::function<void()> duringFailedStop_;
 #endif
 };
 }

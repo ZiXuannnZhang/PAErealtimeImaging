@@ -244,11 +244,14 @@ int main(int argc,char** argv) {
         respondToPreset(QStringLiteral("确认下次采集预设"),QMessageBox::Cancel);
         rawButton->click();
         check(frozen.accepts(next),"cancelled source plan did not stage acquisition");
-        const auto stored=RoundPolicySettings::loadRingPlan();
+        auto status=RoundPolicySettings::RingPresetStatus::Absent;
+        const auto stored=RoundPolicySettings::loadRingPlan(status);
+        check(status == RoundPolicySettings::RingPresetStatus::Confirmed, "the saved default has explicit raw provenance");
         respondToPreset(QStringLiteral("确认采集默认预设"),QMessageBox::Cancel);
         for(auto* b:fbpRestart.findChildren<QPushButton*>())
             if(b->text()==QStringLiteral("设为默认")) {b->click();break;}
-        check(stored.accepts(RoundPolicySettings::loadRingPlan()) && frozen.accepts(next),
+        check(stored.accepts(RoundPolicySettings::loadRingPlan(status)) &&
+              status == RoundPolicySettings::RingPresetStatus::Confirmed && frozen.accepts(next),
               "cancelled defaults cannot replace persistent or active raw config");
         respondToPreset(QStringLiteral("确认下次采集预设"),QMessageBox::Yes);
         rawButton->click();

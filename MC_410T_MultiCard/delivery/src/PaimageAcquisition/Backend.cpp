@@ -1,5 +1,7 @@
 #include "PaimageAcquisition/Backend.h"
 #include <stdexcept>
+#include <algorithm>
+#include <utility>
 namespace paimage {
 namespace {std::vector<SocketReceiver::Endpoint> endpoints(const Backend::Settings& s){
     std::vector<SocketReceiver::Endpoint> result;
@@ -15,19 +17,31 @@ Backend::Backend(Settings settings,std::vector<DataProcessor*> p,std::vector<Fil
      receiver_(settings_.acquisition,endpoints(settings_),{settings_.feedbackPort,{}},settings_.targets,trace,timing,loopLog,
         [this](Frame f){output_.card(f);},[this](auto t,const auto& f,bool startup){output_.sync(t,f,startup);}),
     control_(settings_.acquisition.cards,[this](const Command& cmd,const auto& cards){
-#ifdef MAINWINDOW_START_TEST_SEAM
-        if (cmd == stopCommand() && std::exchange(failNextStop_, false)) return false;
-#endif
-        return socket_.send(cmd,cards,[this](const Command& bytes,const ControlSocket::SendResult& sent){
-            if(bytes[4]==3&&bytes[57]==1)
-                receiver_.afterStartSend(sent.card,sent.bytes==int(bytes.size())&&sent.error==0);
+        const bool stopping = cmd == stopCommand();
+        const auto observe = [this, stopping](const Command& bytes,const ControlSocket::SendResult& sent){
+            const bool success = sent.bytes == int(bytes.size()) && sent.error == 0;
+            if(bytes[4]==3&&bytes[57]==1) receiver_.afterStartSend(sent.card,success);
+            if(stopping && sent.card>=0 && std::size_t(sent.card)<stopCardSends_.size())
+                stopCardSends_[sent.card] = {true,success,sent.bytes,sent.error};
             if(!trace_)return;TraceRecord r;r.monotonicNs=SocketReceiver::now();r.session=session_;r.stage=6;
             r.reason=bytes[4];r.packet=bytes[57];r.threadId=GetCurrentThreadId();
             r.card=sent.card;r.sourceIPv4=sent.targetIPv4;r.localPort=socket_.localPort();
             r.sourcePort=settings_.controlPort;r.value=sent.error;r.length=sent.bytes<0?0:sent.bytes;
-            trace_->push(r);}, [this](const Command& bytes,int card){
-        if(bytes[4]==3&&bytes[57]==1)receiver_.beforeStartSend(card);
-    });
+            trace_->push(r);
+        };
+        const auto before = [this](const Command& bytes,int card){
+            if(bytes[4]==3&&bytes[57]==1)receiver_.beforeStartSend(card);
+        };
+#ifdef MAINWINDOW_START_TEST_SEAM
+        if (stopping && stopCardsBeforeFailure_ >= 0) {
+            const auto prefix = (std::min)(std::exchange(stopCardsBeforeFailure_, -1), int(cards.size()));
+            auto duringSend = std::exchange(duringFailedStop_, {});
+            if (prefix) socket_.send(cmd, {cards.begin(), cards.begin() + prefix}, observe, before);
+            if (duringSend) duringSend();
+            return false;
+        }
+#endif
+        return socket_.send(cmd,cards,observe,before);
     },SocketReceiver::now){
     if(settings_.targets.size()!=std::size_t(settings_.acquisition.cards))throw std::invalid_argument("target/card mapping");
     receiver_.rawGapSink=[this](const Observation& o){output_.observeSourceGap(o);};
@@ -69,9 +83,16 @@ bool Backend::startMeasurement(std::uint64_t session){
     return sent&&fenceOk;
 }
 bool Backend::stopMeasurement(){
-    const bool sent=control_.stop([&]{receiver_.prepareStop();},[&](bool ok){receiver_.completeStop(ok);});
-    // The receiver completed its decision first. Successful STOP closes raw
-    // admission only; the writer settles the already admitted queue separately.
+    stopCardSends_.assign(std::size_t(settings_.acquisition.cards), {});
+    const bool sent=control_.stop([]{},[&](bool ok){
+        // No input blackout while a synchronous UDP send can still fail.
+        // A mixed/failed command keeps exactly the same local input session.
+        if (!ok) return;
+        receiver_.prepareStop();
+        receiver_.completeStop(true);
+    });
+    // Only an all-sent local receipt closes input. Already admitted writes
+    // have their own settlement. No UDP receipt confirms card stoppage.
     output_.endSession(sent);
     return sent;
 }

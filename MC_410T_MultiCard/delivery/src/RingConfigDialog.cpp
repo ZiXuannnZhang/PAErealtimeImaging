@@ -152,6 +152,9 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     m_timevarAccepted = timevarConfig();
     m_fbpAccepted=fbpSettings();
     m_videoRecordAccepted = videoRecordConfig();
+    m_requestedMeasurementConfig = captureDraft();
+    m_displayMaskAccepted = m_chkDisplayMask->isChecked();
+    m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
 
     // 记忆上次关闭前的大小
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
@@ -174,6 +177,7 @@ void RingConfigDialog::buildUi()
     auto *grpData = new QGroupBox("采集与数据格式");
     auto *fData = new QFormLayout(grpData);
     m_spnBlock = new QSpinBox; m_spnBlock->setRange(2, 10000); m_spnBlock->setSingleStep(2); m_spnBlock->setValue(200);
+    m_spnBlock->setObjectName(QStringLiteral("ringAlinesPerBlock"));
     m_chkShiftWL2 = new QCheckBox("1064 跨块对齐（首块不偏移）"); m_chkShiftWL2->setChecked(true);
     // 采样率/采样深度只读：数据来源与线性扫描一致（采集时间/采样间隔），由 MainWindow 下发
     const QString roStyle = "color:#AAAAAA; background:#2A2A2A; padding:4px 8px; border:1px solid #3C3C3C; border-radius:3px;";
@@ -236,6 +240,7 @@ void RingConfigDialog::buildUi()
     for (int c = 0; c < 8; ++c) {
         const QString chName = ChannelNaming::channelShortName(c);
         m_spnRadiusCh[c] = new QDoubleSpinBox;
+        m_spnRadiusCh[c]->setObjectName(QStringLiteral("ringRadiusCh%1").arg(c));
         m_spnRadiusCh[c]->setRange(0.1, 50);
         m_spnRadiusCh[c]->setDecimals(4);
         m_spnRadiusCh[c]->setValue(6.57);
@@ -245,6 +250,7 @@ void RingConfigDialog::buildUi()
 
         for (int w = 0; w < 2; ++w) {
             m_spnSysDelayCh[c][w] = new QSpinBox;
+            m_spnSysDelayCh[c][w]->setObjectName(QStringLiteral("ringDelayCh%1Wl%2").arg(c).arg(w+1));
             m_spnSysDelayCh[c][w]->setRange(1, 100000);
             m_spnSysDelayCh[c][w]->setValue(w == 0 ? 358 : 371);
             m_spnSysDelayCh[c][w]->setToolTip(
@@ -417,7 +423,11 @@ void RingConfigDialog::buildUi()
     fGrid->addRow("", m_chkDisplayMask);
     auto *applyMask = new QPushButton(QStringLiteral("应用显示掩膜"));
     fGrid->addRow("", applyMask);
-    connect(applyMask, &QPushButton::clicked, this, &RingConfigDialog::applyDisplayMask);
+    connect(applyMask, &QPushButton::clicked, this, [this] {
+        m_displayMaskAccepted = m_chkDisplayMask->isChecked();
+        m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
+        applyDisplayMask();
+    });
     reconLayout->addWidget(grpGrid);
 
     auto *videoSettings = new QGroupBox(QStringLiteral("实时成像视频"));
@@ -615,11 +625,12 @@ void RingConfigDialog::setAcquisitionParams(double sampleIntervalNs, int acqTime
         m_lblSampDepth->setText(QString::number(m_sampDepth));
     }
     m_acquisitionKnown = true;
-    if(firstAcquisition) {
+    if (firstAcquisition && !m_hasExplicitImagingApply && m_requestedMeasurementConfig) {
         std::string e;
-        if(!ring_timevar::validate(timevarConfig(),m_daqHz,m_sampDepth,&e)) {
-            setTimevarDraft(RingTimevarLowpassConfig{});
-            m_timevarAccepted=timevarConfig();
+        if (!ring_timevar::validate(m_requestedMeasurementConfig->timevar,m_daqHz,m_sampDepth,&e)) {
+            m_timevarAccepted = RingTimevarLowpassConfig{};
+            m_requestedMeasurementConfig->timevar = m_timevarAccepted;
+            setTimevarDraft(m_timevarAccepted);
             const auto message=QString::fromStdString(e);
             QTimer::singleShot(0,this,[this,message] {
                 QMessageBox::warning(this,"默认参数无效","时变低通默认值不适用于当前采集，使用完整关闭的出厂配置，原记录未改写："+message);
@@ -730,6 +741,7 @@ static QString acquisitionPlanSummary(const AcquisitionRoundPlan& plan)
 
 void RingConfigDialog::confirmAcquisitionPlan()
 {
+    if (!m_configTabs->isEnabled()) return;
     const auto plan = draftAcquisitionPlan();
     if (!plan.hasGeometry()) {
         QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
@@ -743,6 +755,7 @@ void RingConfigDialog::confirmAcquisitionPlan()
 
 void RingConfigDialog::saveDefaults()
 {
+    if (!m_btnSaveDefault->isEnabled()) return;
     QString draftError;
     if (!validateDraft(&draftError)) {
         QMessageBox::warning(this,"参数错误",draftError); return;
@@ -752,9 +765,9 @@ void RingConfigDialog::saveDefaults()
         QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
         return;
     }
-    bool savedPlan = false;
-    const auto prior = RoundPolicySettings::loadRingPlan(&savedPlan);
-    if ((!savedPlan || !prior.accepts(plan)) &&
+    auto status = RoundPolicySettings::RingPresetStatus::Absent;
+    const auto prior = RoundPolicySettings::loadRingPlan(status);
+    if ((status != RoundPolicySettings::RingPresetStatus::Confirmed || !prior.accepts(plan)) &&
         QMessageBox::question(this, QStringLiteral("确认采集默认预设"),
             acquisitionPlanSummary(plan) + QStringLiteral("\n\n同时写入下次启动程序使用的原始采集预设？本进程的采集预设保持不变。"),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
@@ -807,6 +820,7 @@ void RingConfigDialog::saveDefaults()
     s.setValue(kKeyFeLpEnable, feFilter.lpEnable);
     s.setValue(kKeyFeLpCutoff, feFilter.lpCutoffMhz);
     s.setValue(kKeyFeLpOrder, feFilter.lpOrder);
+    s.setValue(RoundPolicySettings::keyRawPlanConfirmation(), RoundPolicySettings::rawPlanReceipt(plan));
     s.endGroup();
     // 物理轮次启动策略与其他默认参数同一次“设为默认”落盘（同一 Defaults group，
     // 独立 key；helper 内部自行 sync）
@@ -976,24 +990,36 @@ void RingConfigDialog::editTimevarAdvanced()
 
 bool RingConfigDialog::validateDraft(QString* error) const
 {
-    auto fail=[&](const QString& e){if(error)*error=e;return false;};
-    int cnt=0; for(int c=0;c<8;++c)if(m_chkCh[c]->isChecked())++cnt;
-    if(!cnt)return fail("请至少勾选一个通道");
-    if (!paimage::evenRingBlock(m_spnBlock->value()))
+    double radii[8], speeds[8]; int nr, ns;
+    if (!parseSoundSpeedModel(m_edtSosRadii->text(), m_edtSosSpeeds->text(), radii, &nr, speeds, &ns, error))
+        return false;
+    return validateMeasurementConfig(captureDraft(), error);
+}
+
+bool RingConfigDialog::validateMeasurementConfig(const MeasurementConfig& request, QString* error) const
+{
+    const auto fail = [&](const QString& message) { if (error) *error = message; return false; };
+    const auto& cfg = request.ring;
+    const int channels = int(std::count_if(std::begin(cfg.enabledChannels), std::end(cfg.enabledChannels),
+                                          [](int enabled) { return enabled != 0; }));
+    if (!channels || channels != cfg.enabledChannelCount)
+        return fail(QStringLiteral("请至少勾选一个通道"));
+    if (!paimage::evenRingBlock(cfg.alinesPerChannelPerBlock))
         return fail(QStringLiteral("每通道每块 A-line 数须为正偶数"));
-    const int total=m_spnTotalAlines->value(), block=m_spnBlock->value()/2;
-    if(total%(cnt*2)||total/(cnt*2)<2||block<1||total/(cnt*2)%block)
-        return fail("单圈 A-line 数与通道、波长或块数不匹配");
-    double radii[8],speeds[8]; int nr,ns;
-    if(!parseSoundSpeedModel(m_edtSosRadii->text(),m_edtSosSpeeds->text(),radii,&nr,speeds,&ns,error))return false;
-    const auto fe=frontend_filter::validate(frontendFilterConfig());
-    if(fe!=frontend_filter::Validation::Ok)return fail(QString::fromUtf8(frontend_filter::validationMessage(fe)));
-    std::string e;
-    if(!ring_timevar::validate(timevarConfig(),m_daqHz,m_sampDepth,&e))return fail(QString::fromStdString(e));
-    int delays[8][2];sysDelayPerChannel(delays);
-    const auto cfg=config();
-    if(!ring_sample_window::validate(m_sampDepth,cfg.delayCut!=0,delays,cfg.enabledChannels,&e))return fail(QString::fromStdString(e));
-    return ring_fbp_settings::validate(fbpSettings(), cfg, delays, error);
+    const int total = cfg.alinesPerFrame, block = cfg.alinesPerChannelPerBlock / 2;
+    if (total % (channels * 2) || total / (channels * 2) < 2 ||
+        total / (channels * 2) % block)
+        return fail(QStringLiteral("单圈 A-line 数与通道、波长或块数不匹配"));
+    if (cfg.soundSpeedRadiiCount < 0)
+        return fail(QStringLiteral("声速或半径设置无效，请在成像参数中检查并应用"));
+    const auto fe = frontend_filter::validate(request.frontend);
+    if (fe != frontend_filter::Validation::Ok)
+        return fail(QString::fromUtf8(frontend_filter::validationMessage(fe)));
+    std::string message;
+    if (!ring_timevar::validate(request.timevar,cfg.daqHz,cfg.sampDepth,&message) ||
+        !ring_sample_window::validate(cfg.sampDepth,cfg.delayCut != 0,request.delays,cfg.enabledChannels,&message))
+        return fail(QString::fromStdString(message));
+    return ring_fbp_settings::validate(request.fbp, cfg, request.delays, error);
 }
 
 void RingConfigDialog::sysDelayPerChannel(int out[8][2]) const
@@ -1034,93 +1060,44 @@ bool RingConfigDialog::MeasurementConfig::operator==(const MeasurementConfig& ot
            ring_fbp_settings::toJson(fbp) == ring_fbp_settings::toJson(other.fbp);
 }
 
-bool RingConfigDialog::applyConfig(QString *error)
+RingConfigDialog::MeasurementConfig RingConfigDialog::captureDraft() const
 {
-    return acceptDraft(error, false);
-}
-
-bool RingConfigDialog::acceptDraft(QString *error, bool stageOnly)
-{
-    if (!m_controller) return false;
-    if (error) error->clear();
-    const auto rejectConfig = [this, error](const QString &message) {
-        if (error) *error = message;
-        else QMessageBox::warning(this, "参数错误", message);
-        return false;
-    };
-
-    int cnt = 0;
-    for (int c = 0; c < 8; ++c)
-        if (m_chkCh[c]->isChecked()) ++cnt;
-    if (cnt == 0) {
-        return rejectConfig(QStringLiteral("请至少勾选一个通道。"));
-    }
-
-    const int total = m_spnTotalAlines->value();
-    const int divisor = cnt * 2;    // 启用通道数 × 激发光波长数(2)
-    if (total % divisor != 0) {
-        return rejectConfig(
-            QString("单圈总A-line数 %1 无法按 %2 个通道 × 2 个波长整除，请调整单圈总A-line数。")
-                .arg(total).arg(cnt));
-    }
-    const int k = total / divisor;
-    if (k < 2) {
-        return rejectConfig(
-            QString("换算后每通道每波长每圈A-line数 K=%1 过小（至少 2）。").arg(k));
-    }
-    if (!paimage::evenRingBlock(m_spnBlock->value()))
-        return rejectConfig(QStringLiteral("每通道每块 A-line 数须为正偶数。"));
-    const int blockWl = m_spnBlock->value() / 2;   // 每块单波长A-line数
-    if (k % blockWl != 0) {
-        return rejectConfig(
-            QString("换算后每通道每波长每圈A-line数 K=%1 需能被每块单波长A-line数 %2 整除，"
-                    "请调整单圈总A-line数或每通道每块A-line数。").arg(k).arg(blockWl));
-    }
-
-    // 双声速模型参数校验（格式/递增/元素数关系）
-    double radiiM[8] = {0};
-    int radiiCount = 0;
-    double speedsMps[8] = {0};
-    int speedsCount = 0;
-    QString sosErr;
-    if (!parseSoundSpeedModel(m_edtSosRadii->text(), m_edtSosSpeeds->text(),
-                              radiiM, &radiiCount, speedsMps, &speedsCount, &sosErr)) {
-        return rejectConfig(sosErr);
-    }
-
-    // 前端滤波参数校验（任务 3.4）。任一不满足则拒绝本次下发：配置保持原值不变，
-    // 本次整体不下发（含重建配置），并在界面提示原因。
-    {
-        const frontend_filter::Config feFilter = frontendFilterConfig();
-        const frontend_filter::Validation feResult = frontend_filter::validate(feFilter);
-        if (feResult != frontend_filter::Validation::Ok) {
-            return rejectConfig(QString::fromUtf8(frontend_filter::validationMessage(feResult)));
-        }
-    }
-
-    QString draftError;
-    if (!validateDraft(&draftError)) return rejectConfig(draftError);
     MeasurementConfig requested{config(), timevarConfig(), fbpSettings(), {},
         startupFilterTriggerCount(), disableCountBoundary(), frontendFilterConfig()};
     sysDelayPerChannel(requested.delays);
-    if (!stageOnly && !(videoRecordConfig() == m_videoRecordAccepted) && !m_measurementConfigPending &&
-        m_controller->isRingMode() && m_requestedMeasurementConfig &&
-        *m_requestedMeasurementConfig == requested) {
-        applyDisplayMask();
-        applyVideoRecordConfig();
-        return true;
+    return requested;
+}
+
+bool RingConfigDialog::applyConfig(QString *error)
+{
+    if (error) error->clear();
+    if (!m_controller || !m_btnApply->isEnabled()) {
+        if (error) *error = QStringLiteral("请先取消勾选实时成像");
+        return false;
     }
-    // Unchecking restores editing immediately. During asynchronous teardown
-    // the requested values belong to the next start, not to the old instance.
-    const bool defer = stageOnly || m_measurementConfigFrozen || m_controller->isStopping();
+    const auto rejectConfig = [this, error](const QString& message) {
+        if (error) *error = message;
+        else QMessageBox::warning(this, QStringLiteral("参数错误"), message);
+        return false;
+    };
+    QString draftError;
+    if (!validateDraft(&draftError)) return rejectConfig(draftError);
+    auto requested = captureDraft();
+    // An unchecked UI is editable even with a closing/retained service.
+    // An Apply then changes only the accepted request, not live resources.
+    const bool defer = m_measurementConfigFrozen || m_controller->hasActiveService() ||
+                       m_controller->isStopping();
     if (!defer && !activateMeasurementConfig(requested, &draftError))
         return rejectConfig(draftError);
 
     m_requestedMeasurementConfig = requested;
+    m_hasExplicitImagingApply = true;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     m_measurementConfigPending = defer;
     m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
+    m_displayMaskAccepted = m_chkDisplayMask->isChecked();
+    m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
     applyDisplayMask();
     applyVideoRecordConfig();
     return true;
@@ -1145,9 +1122,12 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
         if (error) *error = QStringLiteral("成像服务仍在停止");
         return false;
     }
-    // During acquisition use the accepted request, never an unapplied draft.
-    // Outside acquisition a fresh explicit check is the existing Apply path.
-    if ((!source || !m_requestedMeasurementConfig) && !acceptDraft(error, true)) return false;
+    // Checkbox and motor events never apply an editable draft, regardless of
+    // whether raw capture is active. Only Apply/OK replace the full snapshot.
+    if (!m_requestedMeasurementConfig) {
+        if (error) *error = QStringLiteral("请先应用成像参数");
+        return false;
+    }
     auto requested = *m_requestedMeasurementConfig;
     requested.ring.daqHz = m_daqHz;
     requested.ring.sampDepth = m_sampDepth;
@@ -1165,6 +1145,7 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
         if (error) *error = QStringLiteral("成像配置与本次测量的分圈或采样不一致");
         return false;
     }
+    if (!validateMeasurementConfig(requested, error)) return false;
     const auto mask = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     if (addressableSlots > 0) {
         const auto missing = mask & ~ChannelNaming::addressableMask(addressableSlots);
@@ -1183,13 +1164,13 @@ bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, i
     m_measurementConfigPending = false;
     frontend = requested.frontend;
     plan = geometry;
+    applyDisplayMask();
     return true;
 }
 
 void RingConfigDialog::applyDisplayMask()
 {
-    emit displayMaskChanged(m_chkDisplayMask->isChecked(),
-                            m_spnDisplayMaskRadiusMm->value());
+    emit displayMaskChanged(m_displayMaskAccepted, m_displayMaskRadiusAccepted);
 }
 
 quint64 RingConfigDialog::startupFilterTriggerCount() const
@@ -1205,22 +1186,14 @@ bool RingConfigDialog::applyMotorScanDirection(bool ccw, QString *error)
         if (error) *error = QStringLiteral("参数窗口正在编辑，关闭后应用电机方向");
         return false;
     }
-    const auto oldDirection = m_motorSectorCcw;
-    const auto oldLinked = m_motorStartLinked;
     m_motorSectorCcw = ccw ? 0 : 1; // 实机校正：顺时针为正向
     m_motorStartLinked = true;
-    // The first link can also move a previously manual origin to nine o'clock.
-    // Subsequent reversals only change the direction on the next round.
-    if (m_controller && m_controller->isRingMode() &&
-        (m_measurementConfigFrozen || m_controller->isRunning())) {
+    // Forward only motor direction/origin through the existing round latch,
+    // even while idle. This must never consume or validate an unrelated draft.
+    if (m_controller && m_controller->isRingMode())
         m_controller->applyMotorRingDirection(m_motorSectorCcw, true);
-        if (error) error->clear();
-        return true;
-    }
-    if (applyConfig(error)) return true;
-    m_motorSectorCcw = oldDirection;
-    m_motorStartLinked = oldLinked;
-    return false;
+    if (error) error->clear();
+    return true;
 }
 
 void RingConfigDialog::setMotorScanLinkageStatus(const QString &status)

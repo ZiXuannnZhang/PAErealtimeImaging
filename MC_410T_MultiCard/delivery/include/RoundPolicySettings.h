@@ -60,24 +60,77 @@ inline Policy loadDefault()
     return load(settings);
 }
 
-// Raw START can read the existing saved plan without constructing a dialog,
-// validating GPU settings, reading a calibration, or starting any service.
-inline AcquisitionRoundPlan loadRingPlan(bool* explicitlySaved = nullptr)
+// Existing display-mode preference and image draft geometry don't establish
+// which cadence the operator intended for the raw source. A saved receipt
+// proves only deliberate acceptance of this exact acquisition preset.
+enum class RingPresetStatus { Absent, Invalid, Unconfirmed, Confirmed };
+inline QString keyRawPlanConfirmation() { return QStringLiteral("rawPlanConfirmation"); }
+
+inline QString rawPlanReceipt(const AcquisitionRoundPlan& plan)
+{
+    return QStringLiteral("v1|%1|%2|%3|%4|%5|%6")
+        .arg(plan.totalAlines).arg(plan.channelCount).arg(plan.logicalTriggers)
+        .arg(qulonglong(plan.startupControls)).arg(plan.disableCount ? 1 : 0)
+        .arg(QString::number(plan.timeoutSec, 'g', 17));
+}
+
+inline bool parseStoredBool(const QVariant& value, bool& out)
+{
+    const auto text = value.toString().trimmed().toLower();
+    if (text == QStringLiteral("true") || text == QStringLiteral("1")) {
+        out = true;
+        return true;
+    }
+    if (text == QStringLiteral("false") || text == QStringLiteral("0")) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+inline AcquisitionRoundPlan loadRingPlan(QSettings& settings, RingPresetStatus& status)
+{
+    settings.beginGroup(groupName());
+    status = RingPresetStatus::Absent;
+    if (!settings.contains(QStringLiteral("totalAlines"))) {
+        settings.endGroup();
+        return {};
+    }
+    status = RingPresetStatus::Invalid;
+    int count = 0;
+    bool channelsValid = true;
+    for (int i = 0; i < 8; ++i) {
+        bool selected = false;
+        // A partial file cannot establish the selected channel count.
+        const bool known = parseStoredBool(settings.value(QStringLiteral("ch%1").arg(i)), selected);
+        channelsValid &= known;
+        count += known && selected;
+    }
+    bool linesOk = false, controlsOk = false, timeoutOk = false;
+    const int lines = settings.value(QStringLiteral("totalAlines")).toInt(&linesOk);
+    const qulonglong controls =
+        settings.value(keyStartupFilterTriggerCount(), 1).toULongLong(&controlsOk);
+    bool disableCount = false;
+    const bool countOk = parseStoredBool(settings.value(keyDisableCountBoundary(), false), disableCount);
+    const double timeout = settings.value(QStringLiteral("timeoutResetSec"), 0.0).toDouble(&timeoutOk);
+    const auto receipt = settings.value(keyRawPlanConfirmation()).toString();
+    settings.endGroup();
+    // Check the stored range and resolution; do not clamp a malformed cadence.
+    if (!channelsValid || !linesOk || lines < 2 || lines > 1000000
+        || !controlsOk || controls > 1000000 || !countOk || !timeoutOk
+        || !std::isfinite(timeout) || timeout < 0.0 || timeout > 3600.0
+        || std::fabs(timeout - std::round(timeout * 10.0) / 10.0) > 1e-9)
+        return {};
+    const auto plan = AcquisitionRoundPlan::ring(lines, count, controls, disableCount, timeout);
+    if (!plan.hasGeometry()) return {};
+    status = receipt == rawPlanReceipt(plan) ? RingPresetStatus::Confirmed : RingPresetStatus::Unconfirmed;
+    return plan;
+}
+
+inline AcquisitionRoundPlan loadRingPlan(RingPresetStatus& status)
 {
     QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
-    const auto policy = load(settings);
-    settings.beginGroup(groupName());
-    if (explicitlySaved) *explicitlySaved = settings.contains(QStringLiteral("totalAlines"));
-    int count = 0;
-    for (int i = 0; i < 8; ++i)
-        if (settings.value(QStringLiteral("ch%1").arg(i), true).toBool()) ++count;
-    const int lines = std::clamp(settings.value(QStringLiteral("totalAlines"), 8000).toInt(), 2, 1000000);
-    const double stored = settings.value(QStringLiteral("timeoutResetSec"), 0.0).toDouble();
-    // Match the existing one-decimal spin box's units and range.
-    const double timeout = std::isfinite(stored)
-        ? std::round(std::clamp(stored, 0.0, 3600.0) * 10.0) / 10.0 : 0.0;
-    return AcquisitionRoundPlan::ring(lines, count,
-        (std::min)(policy.startupFilterTriggerCount, quint64{1000000}), policy.disableCountBoundary, timeout);
+    return loadRingPlan(settings, status);
 }
 
 } // namespace RoundPolicySettings

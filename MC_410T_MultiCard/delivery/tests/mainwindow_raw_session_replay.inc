@@ -37,6 +37,10 @@
         prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage);
         prefs.setValue("ringVideoResolution",640);
         for(int c=0;c<8;++c) prefs.setValue(QString("ch%1").arg(c),c<count);
+#ifndef PAE_RAW_REPLAY_BASELINE
+        prefs.setValue(RoundPolicySettings::keyRawPlanConfirmation(),
+            RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(alines,count,controls,timeoutOnly,timeoutSec)));
+#endif
         prefs.endGroup(); prefs.sync();
         LoopbackCard first("127.0.0.2");
         std::unique_ptr<LoopbackCard> second;
@@ -237,8 +241,36 @@
                       "old filter revision rejected even with current source identity");
                 const auto instance=w.m_ringVideoRecorder->openInstance({session,1});
                 const auto before=net.physicalRoundSnapshot();
-                net.failNextPaimageStopForTest();
+                if (two) {
+                    // Card 0 receives the STOP; card 1 does not. A tagged
+                    // trigger reaches the still-active raw input before the
+                    // local failure returns, without dispatching GUI events.
+                    net.failNextPaimageStopForTest(1,[&]{
+                        const int id=++tag, number=next++;
+                        for(int c=0;c<count;++c) {
+                            packets(c,number,id,false);
+                            expected.back().column[c].push_back({id,false});
+                        }
+                        for(int attempt=0;attempt<200;++attempt) {
+                            if(net.physicalRoundSnapshot().currentLogicalDistinctCount>
+                               before.currentLogicalDistinctCount) return;
+                            QThread::msleep(2);
+                        }
+                    });
+                    ++i; // this logical scan is already on the wire
+                } else {
+                    net.failNextPaimageStopForTest();
+                }
                 w.onStartMeasureClicked();
+                if(two) {
+                    cards[0]->expectCommand(paimage::stopCommand());
+                    check(!cards[1]->commandAvailable() &&
+                          net.physicalRoundSnapshot().currentLogicalDistinctCount==
+                              before.currentLogicalDistinctCount+1 &&
+                          widget<QTextEdit>(w,"txtLog")->toPlainText().contains(
+                              QStringLiteral("部分 STOP 命令未发送，设备状态未确认")),
+                          "same local session accepts the in-flight raw sample despite a mixed STOP");
+                }
                 check(w.m_isMeasuring && net.isSaving() && net.activeAcquisitionSource() &&
                       net.physicalRoundSnapshot().measurementSession==session &&
                       net.physicalRoundSnapshot().roundGeneration==before.roundGeneration &&
@@ -260,6 +292,22 @@
                     "real next-round GPU receipt and popup complete after STOP failure");
             check(w.m_imagingBypass->snapshot().accepted==oldAccepted+quint64(logical),
                   "matched exact selected slot admits only the new round");
+            const auto eventFile=QDir(recorder->runDirectory()).filePath("events.jsonl");
+            waitFor([&] {
+                if (!recorder->flush()) return false;
+                QFile file(eventFile);
+                if (!file.open(QIODevice::ReadOnly)) return false;
+                while (!file.atEnd()) {
+                    const auto row=QJsonDocument::fromJson(file.readLine()).object();
+                    const auto fields=row.value("fields").toObject();
+                    if (row.value("message").toString().startsWith("ring_video_") &&
+                        fields.value("measurementSession").toString()==QString::number(session) &&
+                        fields.value("roundGeneration").toString()=="1" &&
+                        fields.value("terminal").toBool() && fields.value("result").toString()!="failed")
+                        return true;
+                }
+                return false;
+            }, "matching real terminal reached the new recorder before explicit imaging OFF");
             w.m_chkRealtimeImaging->setChecked(false);
             waitFor([&]{return !w.m_imagingController->hasActiveService();},"independent imaging unsubscribe");
             check(w.m_isMeasuring && net.isSaving(),"imaging OFF leaves raw and writer untouched");
@@ -354,7 +402,7 @@
         }, "actual writer settlement receipts persisted");
         const auto audit=receipts();
         if (switchImage) {
-            bool completedOnNewMask=false, oldVideo=false, newVideo=false;
+            bool completedOnNewMask=false, oldVideo=false, newVideo=false, mixedStop=false;
             QFile file(receiptPath);
             check(file.open(QIODevice::ReadOnly),"image settlements written to diagnostic log");
             while(!file.atEnd()) {
@@ -367,6 +415,13 @@
                     completedOnNewMask=lines.size()==2 && lines[0].toArray().at(0).toInt()==2 &&
                         lines[1].toArray().at(0).toInt()==3;
                 }
+                if (row.value("message").toString()=="measurement_stop_failed" &&
+                    fields.value("traceSession").toString()==QString::number(session)) {
+                    const auto sends=fields.value("localSends").toArray();
+                    mixedStop=fields.value("sentCards").toInt()==1 && sends.size()==2 &&
+                        sends[0].toObject().value("sent").toBool() && !sends[1].toObject().value("sent").toBool(true) &&
+                        !fields.value("hardwareStopConfirmed").toBool(true);
+                }
                 if(row.value("message").toString().startsWith("ring_video_") &&
                    fields.value("measurementSession").toString()==QString::number(session)) {
                     const auto round=fields.value("roundGeneration").toString();
@@ -375,6 +430,7 @@
                 }
             }
             check(completedOnNewMask && oldVideo && newVideo,"GPU settlement matches new slots; old video cannot inherit terminal");
+            if (two) check(mixedStop,"persist exact per-card STOP results without claiming device confirmation");
         }
         QString writerRequest;
         std::array<int,2> totals{};

@@ -850,8 +850,21 @@ bool NetworkController::stopPaimageMeasurement(){
     if (m_paimageSavingRequested)
         emit statusMessage(QStringLiteral("会话 %1：STOP 处理中，原始保存待排水确认").arg(m_measurementSessionToken));
     const bool ok=m_paimage->stopMeasurement();
+    const auto& sends = m_paimage->stopCardSends();
+    QJsonArray localSends;
+    int sentCount = 0;
+    for (int ordinal = 0; ordinal < int(sends.size()); ++ordinal) {
+        const auto& result = sends[ordinal];
+        sentCount += result.sent;
+        localSends.append(QJsonObject{{"cardOrdinal", ordinal},
+            {"attempted", result.attempted}, {"sent", result.sent},
+            {"bytes", result.bytes}, {"socketError", result.error}});
+    }
     recordDiagnosticEvent("paimage.measure",ok?"measurement_stopped":"measurement_stop_failed",DiagnosticRecorder::Severity::Info,
-        {{"measurementSessionId",m_measurementSessionId},{"traceSession",QString::number(m_measurementSessionToken)},{"configId",m_currentConfigId},{"commandSucceeded",ok}});
+        {{"measurementSessionId",m_measurementSessionId},
+         {"traceSession",QString::number(m_measurementSessionToken)},{"configId",m_currentConfigId},
+         {"commandSucceeded",ok},{"sentCards",sentCount},{"localSends",localSends},
+         {"hardwareStopConfirmed",false}});
     if (ok) {
         const auto session = m_activeAcquisitionSource->measurementSession;
         m_activeAcquisitionSource.reset();
@@ -860,7 +873,9 @@ bool NetworkController::stopPaimageMeasurement(){
         emit measurementInputFenced(session);
         emit measurementStopped(m_measurementSessionId, true);
     } else {
-        emit measurementStopFailed(m_measurementSessionId,"PAimage STOP send failed");
+        emit measurementStopFailed(m_measurementSessionId, sentCount > 0
+            ? QStringLiteral("部分 STOP 命令未发送，设备状态未确认，仍保留本次采集与写盘")
+            : QStringLiteral("STOP 未发送，仍保留本次采集与写盘"));
     }
     return ok;
 }

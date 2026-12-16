@@ -27,6 +27,7 @@
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QMessageBox>
+#include <QStatusBar>
 #include <QDialog>
 #include <QGridLayout>
 #include <QVBoxLayout>
@@ -2120,6 +2121,16 @@ void MainWindow::onStartListenClicked()
 
                 // 先更新 UI，再异步删除 controller（避免在 slot 里同步 delete QObject）
                 m_isListening = false;
+                if (m_isMeasuring) {
+                    // An explicit listener close may follow a failed UDP
+                    // STOP. Reset local ownership, not presumed card state.
+                    m_isMeasuring = false;
+                    setBtnText(ui->btnStartMeasure, "开始测量");
+                    ui->btnStartMeasure->setProperty("state", QVariant());
+                    ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
+                    ui->btnStartMeasure->style()->polish(ui->btnStartMeasure);
+                    logMessage(QStringLiteral("本机监听已关闭，采集卡停机状态未确认"));
+                }
                 setBtnText(ui->btnStartListen, "开始监听");
                 ui->btnStartListen->setProperty("state", QVariant());
                 ui->btnStartListen->style()->unpolish(ui->btnStartListen);
@@ -2495,8 +2506,9 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
             this, [this](const QString& sessionId, const QString& reason) {
-        logMessage(QString("⚠️ STOP 发送失败，保留本次测量与保存状态：%1（%2）")
-                   .arg(sessionId, reason));
+        const auto message = QStringLiteral("%1：%2").arg(reason, sessionId);
+        logMessage(message);
+        statusBar()->showMessage(message, 12000);
     });
 
     // 初始状态：等待卡片就绪
@@ -2630,6 +2642,14 @@ void MainWindow::onStartMeasureClicked()
 {
     if (!m_isMeasuring) {
         if (!m_netController || m_measurementConfigFrozen) return;
+        if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1 &&
+            !m_confirmedAcquisitionPlan.hasGeometry()) {
+            const auto message = QStringLiteral("未开始测量：%1。请取消勾选实时成像，在成像参数中「应用为下次采集预设」。")
+                .arg(m_ringAcquisitionPresetIssue);
+            statusBar()->showMessage(message, 12000);
+            logMessage(message);
+            return;
+        }
         m_netController->stageAcquisitionRoundPlan(requestedAcquisitionPlan());
         recordDiagnosticAction(QStringLiteral("measure_button"),
                                {{QStringLiteral("phase"), QStringLiteral("start")}});
@@ -3815,14 +3835,26 @@ void MainWindow::loadSettings()
         AcqConfig::kDefaultLogicalTriggersPerRound).toInt();
     if (m_logicalTriggersPerRound <= 0)
         m_logicalTriggersPerRound = AcqConfig::kDefaultLogicalTriggersPerRound;
-    // Existing explicitly saved geometry is the acquisition preset. An
-    // imaging-mode switch or unsaved dialog defaults cannot replace it.
-    bool savedRingPlan = false;
-    m_confirmedAcquisitionPlan = RoundPolicySettings::loadRingPlan(&savedRingPlan);
-    if (!savedRingPlan || !m_confirmedAcquisitionPlan.hasGeometry()) {
-        m_confirmedAcquisitionPlan.totalAlines = m_confirmedAcquisitionPlan.channelCount = 0;
-        m_confirmedAcquisitionPlan.logicalTriggers = m_logicalTriggersPerRound;
-        if (!savedRingPlan) m_confirmedAcquisitionPlan.timeoutSec = 0.0;
+    using PresetStatus = RoundPolicySettings::RingPresetStatus;
+    PresetStatus presetStatus{};
+    const auto ringPreset = RoundPolicySettings::loadRingPlan(presetStatus);
+    if (presetStatus == PresetStatus::Confirmed) {
+        m_confirmedAcquisitionPlan = ringPreset;
+        m_ringAcquisitionPresetIssue.clear();
+    } else {
+        // The established linear/raw path keeps its numeric threshold and
+        // startup policy. Never reinterpret that fallback as Ring geometry.
+        const auto legacy = RoundPolicySettings::loadDefault();
+        m_confirmedAcquisitionPlan = {0, 0, m_logicalTriggersPerRound,
+                                      legacy.startupFilterTriggerCount, legacy.disableCountBoundary, 0.0};
+        switch (presetStatus) {
+        case PresetStatus::Invalid:
+            m_ringAcquisitionPresetIssue = QStringLiteral("环形采集预设不完整或无效"); break;
+        case PresetStatus::Unconfirmed:
+            m_ringAcquisitionPresetIssue = QStringLiteral("现有环形参数尚未确认为采集预设"); break;
+        default:
+            m_ringAcquisitionPresetIssue = QStringLiteral("尚无已确认的环形采集预设"); break;
+        }
     }
     const double registrySampleIntervalNs =
         settings.value("AcquisitionParams/SampleIntervalNs", FPGA_ADC_INTERVAL_NS).toDouble();
@@ -4527,6 +4559,7 @@ void MainWindow::ensureRingConfigDialog()
     connect(m_ringConfigDialog, &RingConfigDialog::acquisitionPlanRequested,
             this, [this](const AcquisitionRoundPlan& plan) {
         m_confirmedAcquisitionPlan = plan;
+        m_ringAcquisitionPresetIssue.clear();
         logMessage(QStringLiteral("已确认下次采集预设：%1 次有效触发/圈，启动过滤 %2，计数边界%3，超时 %4 s")
             .arg(plan.logicalTriggers).arg(plan.startupControls)
             .arg(plan.disableCount ? QStringLiteral("关闭") : QStringLiteral("开启"))
@@ -5727,15 +5760,15 @@ void MainWindow::onMotorScanLinkageParams(const motor_scan_linkage::Params &para
         recordDiagnosticAction(QStringLiteral("motor_linkage_apply_failed"), fields);
         return;
     }
-    const auto &cfg = m_imagingController->ringConfig();
-    m_ringRoundDirection.request(cfg.sectorCcw);
+    const int sectorCcw = m_ringConfigDialog->requestedMotorSectorCcw();
+    m_ringRoundDirection.request(sectorCcw);
     m_motorDirectionApplied = true;
     m_motorDirectionCcw = params.directionCcw;
-    fields[QStringLiteral("sectorStartDeg")] = cfg.sectorStartDeg;
-    fields[QStringLiteral("sectorCcw")] = cfg.sectorCcw;
+    fields[QStringLiteral("sectorStartDeg")] = ring_sector::kNineOClockDeg;
+    fields[QStringLiteral("sectorCcw")] = sectorCcw;
     recordDiagnosticAction(QStringLiteral("motor_linkage_applied"), fields);
-    logMessage(QStringLiteral("电机方向已下发：%1 起点角=%2° sectorCcw=%3")
-                   .arg(direction).arg(cfg.sectorStartDeg).arg(cfg.sectorCcw));
+    logMessage(QStringLiteral("已接收电机方向：%1 起点角=%2° sectorCcw=%3")
+                   .arg(direction).arg(ring_sector::kNineOClockDeg).arg(sectorCcw));
 }
 
 // =====================================================================
