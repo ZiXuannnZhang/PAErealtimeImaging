@@ -761,8 +761,8 @@ int main(int argc, char** argv)
         check(until([&] { return output.savingApplied(started); }), "source Count request ready");
         SourceCore source({2, samples, 32, 0}, [&](Frame frame) { output.card(frame); },
                           [&](auto seq, const auto& frames, bool startup) { output.sync(seq, frames, startup); });
-        source.setAssemblySink([&](int card, auto session, auto ingress, Time first) {
-            output.assemblyStarted(card, session, ingress, first);
+        source.setAssemblySink([&](int card, auto session, auto ingress, Time first, std::uint16_t trigger) {
+            output.assemblyStarted(card, session, ingress, first, trigger);
         });
         source.prepareStart(778);
         source.completeStart(true, 0);
@@ -982,18 +982,19 @@ int main(int argc, char** argv)
         output.card(makeFrame(6001,0,10,1000000000LL,1));
         output.card(makeFrame(6001,1,10,1000000000LL,1));
         check(until([&]{return s0.acceptedCount()==1 && s1.acceptedCount()==1;}),"T1 initial files open");
-        output.assemblyStarted(0,6001,11,1900000000LL);
+        output.assemblyStarted(0,6001,11,1900000000LL,11);
         check(output.pollPhysicalRoundTimeout(2000000000LL),"T1 boundary");
         check(output.stageRoundPolicy({8,3,false,0,124,8,1}),"T1 latest Apply accepted while new round empty");
         auto wrong=std::const_pointer_cast<CardFrame>(makeFrame(6001,0,10,2010000000LL,3));wrong->firstIngressId=22;
         output.card(wrong);
         auto tail=std::const_pointer_cast<CardFrame>(makeFrame(6001,0,11,1900000000LL,2));tail->firstIngressId=11;tail->closed=2050000000LL;
-        output.card(tail);
-        output.sync(tail->trigger,{tail},false);
-        auto anotherCard=std::const_pointer_cast<CardFrame>(makeFrame(6001,1,11,2051000000LL,5));
-        anotherCard->firstIngressId=23; // arrived after cutoff, not eligible for the original file
+        auto anotherCard=std::const_pointer_cast<CardFrame>(makeFrame(6001,1,11,2010000000LL,5));
+        anotherCard->firstIngressId=23; // no old ingress token, completes before the eligible slow tail
         output.card(anotherCard);
-        output.sync(anotherCard->trigger,{tail,anotherCard},false);
+        check(output.normalizerSnapshot().currentPhysicalDistinctCount==0,
+              "T1 reverse arrival cannot consume the new K before the old token card closes");
+        output.card(tail);
+        output.sync(tail->trigger,{tail,anotherCard},false);
         const auto empty=output.normalizerSnapshot();
         check(empty.roundGeneration==1 && empty.currentPhysicalDistinctCount==0 &&
               empty.currentStartupFilteredCount==0 && empty.logicalDistinctAccepted==1 &&
@@ -1019,6 +1020,44 @@ int main(int argc, char** argv)
               "T1 same trigger on another post-cutoff card remains isolated to the old round");
         check(hasSize(dataFile(QDir(root.path()).filePath("_late/session-6001-round-0"),0,"tail"),32),"T1 non-token isolated");
         check(!QFile::exists(QDir(root.path()).filePath("Card1_ChA_tail_001.dat")),"T1 no split official file");
+    }
+    // Before the idle watermark runs, post-cutoff x can itself be
+    // the first card to finish an assembly already known on an old card.
+    {
+        QTemporaryDir root;FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
+        DataProcessor p0(0,nullptr,nullptr,c),p1(1,nullptr,nullptr,c);
+        HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,0,true);
+        out.beginSession(6010);out.start();
+        const auto req=out.startSaving(root.path(),100,"classify-tail");
+        check(until([&]{return out.savingApplied(req);}),"classify-tail writer");
+        out.card(makeFrame(6010,0,9,1000000000,1));
+        out.card(makeFrame(6010,1,9,1000000000,1));
+        out.assemblyStarted(0,6010,12,1900000000,10);
+        check(!out.stageRoundPolicy({4,1,false,0,16,4,1}),"stage while old active");
+        const auto noToken=makeFrame(6010,1,10,2010000000,5);
+        out.card(noToken);
+        check(out.normalizerSnapshot().roundGeneration==0 &&
+              out.normalizerSnapshot().logicalDistinctAccepted==1 &&
+              out.normalizerSnapshot().lastDistinctTriggerTimeNs==1000000000,
+              "pre-poll duplicate cannot create Timeout or refresh idle");
+        out.card(makeFrame(6010,1,11,2020000000,4)); // genuinely new, discovers real Timeout
+        const auto active=out.normalizerSnapshot();
+        check(active.roundGeneration==1 && active.timeoutBoundaryResets==1 &&
+              active.policy.revision==16 && active.currentPhysicalDistinctCount==1 &&
+              active.currentStartupFilteredCount==1,"classify finds old idle then uses new K once");
+        auto old=std::const_pointer_cast<CardFrame>(makeFrame(6010,0,10,1900000000,2));
+        old->firstIngressId=12;old->closed=2050000000;
+        out.card(old);out.sync(old->trigger,{old,noToken},false);
+        check(out.normalizerSnapshot().currentPhysicalDistinctCount==1 &&
+              out.normalizerSnapshot().lastDistinctTriggerTimeNs==2020000000,
+              "old saved tail does not advance new round");
+        const auto stop=out.stopSaving();
+        check(until([&]{return out.savingApplied(stop);}),"classify-tail writer drained");
+        out.stop();
+        check(hasSize(dataFile(root.path(),0,"classify-tail"),64) &&
+              hasSize(dataFile(root.path(),1,"classify-tail"),32) &&
+              hasSize(dataFile(QDir(root.path()).filePath("_late/session-6010-round-0"),1,"classify-tail"),32),
+              "classify old-tail official and quarantine remain separate");
     }
     // T1-K: an ingress token also owns an old identity when that card never
     // delivered an old logical column; writer eligibility stays separate.

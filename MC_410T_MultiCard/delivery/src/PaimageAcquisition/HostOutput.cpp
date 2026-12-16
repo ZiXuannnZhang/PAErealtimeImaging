@@ -94,10 +94,11 @@ void HostOutput::requestStop()
     sourceSaveRequest_.reset();
     workers_.requestStop();
 }
-void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t ingress,Time first){
+void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t ingress,Time first,
+                                std::optional<std::uint16_t> trigger){
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     if(card<0 || static_cast<std::size_t>(card)>=activeAssemblies_.size())return;
-    auto& a=activeAssemblies_[card];a={session,ingress,first,{}};
+    auto& a=activeAssemblies_[card];a={session,ingress,first,{},trigger};
     if(normalizer_){const auto s=normalizer_->snapshot();
         if(s.measurementSession==session && s.currentPhysicalDistinctCount)
             a.round={session,s.roundGeneration};}
@@ -275,7 +276,17 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
         t.generation=saveSessionResolver_ ? saveSessionResolver_(old.measurementSession,old.roundGeneration) : 0;
         const bool healthy = !sourceSaveRequest_ || !sourceSaveRequest_->cards[c].fault.load();
         const bool knownOld=a.round==old && a.ingress && a.first>0 && a.first<=cutoff;
-        if (knownOld) t.active=a; // identity even during K or with no writer
+        if (knownOld) {
+            t.active=a; // identity even during K or with no writer
+            if (a.trigger) {
+                PhysicalRoundClassification bound;
+                bound.measurementSession=old.measurementSession;
+                bound.roundGeneration=old.roundGeneration;
+                bound.triggerSeq=*a.trigger;
+                bound.policy=event.policy;
+                normalizer_->bindKnownOldTail(bound);
+            }
+        }
         t.waiting=t.writerArmed=knownOld && healthy && cardSaveRounds_[c]==old;
         if (!t.waiting) sealCard(int(c),old,&event.policy);
         else roundFor(int(c),old,&event.policy);
@@ -479,8 +490,30 @@ void HostOutput::card(Frame f){
             // Remember its bounded identity for another card with the same seq.
             classification=normalizer_->bindKnownOldTail(classification);
         } else {
-            classification=normalizer_->classify(f->measurementSession,f->trigger,
-                                                normalizationTime(f), ringImagingTriggerLimit_);
+            const auto& old=preBoundarySnapshot_;
+            const auto observed=normalizationTime(f);
+            const RoundIdentity oldId{old.measurementSession,old.roundGeneration};
+            // Match an already-open old assembly across cards before
+            // classify can treat a post-cutoff packet as a new distinct.
+            // A cache/tail hit does not itself produce a Timeout; the idle
+            // watermark or the next genuinely new trigger still owns it.
+            const bool afterOldCutoff=oldId.valid() && old.measurementSession==f->measurementSession &&
+                old.hasLastDistinctTrigger && old.timeoutResetNs>0 && observed>old.lastDistinctTriggerTimeNs &&
+                observed-old.lastDistinctTriggerTimeNs>=old.timeoutResetNs;
+            const bool matchesOld=afterOldCutoff && std::any_of(activeAssemblies_.cbegin(),activeAssemblies_.cend(),
+                [&](const auto& a){return a.round==oldId && a.ingress && a.first>0 &&
+                    a.first-old.lastDistinctTriggerTimeNs<=old.timeoutResetNs &&
+                    a.trigger && *a.trigger==f->trigger;});
+            if (matchesOld) {
+                classification.measurementSession=oldId.measurementSession;
+                classification.roundGeneration=oldId.roundGeneration;
+                classification.triggerSeq=f->trigger;
+                classification.policy=old.policy;
+                classification=normalizer_->bindKnownOldTail(classification,true);
+            } else {
+                classification=normalizer_->classify(f->measurementSession,f->trigger,
+                                                    observed,ringImagingTriggerLimit_);
+            }
         }
         converter_.tagNormalization(f,classification);
         if (imageEdgeSink_ && classification.newDistinct &&
@@ -532,7 +565,7 @@ void HostOutput::card(Frame f){
     const bool staleCached = preBoundarySnapshot_.measurementSession==session &&
         preBoundarySnapshot_.hasLastDistinctTrigger && preBoundarySnapshot_.timeoutResetNs>0 &&
         f->first>preBoundarySnapshot_.lastDistinctTriggerTimeNs &&
-        f->first-preBoundarySnapshot_.lastDistinctTriggerTimeNs>preBoundarySnapshot_.timeoutResetNs &&
+        f->first-preBoundarySnapshot_.lastDistinctTriggerTimeNs>=preBoundarySnapshot_.timeoutResetNs &&
         !classification.newDistinct && classification.roundGeneration==preBoundarySnapshot_.roundGeneration;
     // Count recovery owns saving for this card while the old request is
     // draining. Keep the normalized index and avoid Timeout's late/tail tags.

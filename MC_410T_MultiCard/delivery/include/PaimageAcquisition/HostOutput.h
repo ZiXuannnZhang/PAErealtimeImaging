@@ -113,7 +113,8 @@ public:
     }
     void card(Frame f);
     // Called by the receiver with its core lock held, before packet assembly.
-    void assemblyStarted(int card,std::uint64_t session,std::uint64_t ingress,Time first);
+    void assemblyStarted(int card,std::uint64_t session,std::uint64_t ingress,Time first,
+                         std::optional<std::uint16_t> trigger = {});
     void sync(std::uint16_t,const std::vector<Frame>&,bool startup);
     bool pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<Time>* cardWatermarks = nullptr,
                                   Time now = 0);
@@ -223,6 +224,7 @@ private:
         std::uint64_t session=0, ingress=0;
         Time first=0;
         RoundIdentity round;
+        std::optional<std::uint16_t> trigger;
     };
     std::vector<ActiveAssembly> activeAssemblies_;
     struct Tail {

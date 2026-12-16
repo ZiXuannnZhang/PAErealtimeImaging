@@ -58,7 +58,7 @@ public:
     using Observer=std::function<void(const Observation&)>;
     using CardSink=std::function<void(Frame)>;
     using SyncSink=std::function<void(std::uint16_t,const std::vector<Frame>&,bool startupRelease)>;
-    using AssemblySink=std::function<void(int,std::uint64_t,std::uint64_t,Time)>;
+    using AssemblySink=std::function<void(int,std::uint64_t,std::uint64_t,Time,std::uint16_t)>;
     void setAssemblySink(AssemblySink sink){assemblySink_=std::move(sink);}
     SourceCore(Config,CardSink,SyncSink,Observer={});
     void prepareStart(std::uint64_t diagnosticSession=0,Time now=0);
