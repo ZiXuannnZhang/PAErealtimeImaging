@@ -3418,15 +3418,15 @@ QString MainWindow::ringInputWarning() const
         !m_imagingController->isRingMode() || !m_imagingController->isRunning()) return {};
     const auto s = m_imagingBypass->snapshot();
     if (!s.enabled || !s.serviceReady)
-        return QStringLiteral("成像输入未启用，原始采集独立");
+        return QStringLiteral("成像输入未启用");
     const auto active = ChannelNaming::selectionMask(m_imagingController->ringConfig().enabledChannels);
     if (active != s.configuredMask)
-        return QStringLiteral("成像输入与生效通道不一致，请停止成像后重试");
+        return QStringLiteral("成像输入与生效通道不一致");
     const int count = m_netController->activePaimageSlots();
     if (count > 0) {
         const auto missing = active & ~ChannelNaming::addressableMask(count);
         if (missing)
-            return QStringLiteral("本次监听不含所选通道 %1，请停止测量后核对通道")
+            return QStringLiteral("监听缺少所选通道：%1")
                 .arg(ChannelNaming::maskNames(missing));
     }
     return {};
@@ -5267,7 +5267,9 @@ void MainWindow::onImagingError(const QString &error)
     }
     setImagingParamControlsEnabled(!releasing);  // 有活动资源时由 svcStopped 重新开放入口
     if (m_lblImagingStatus) {
-        setRingImagingStatusText(QStringLiteral("成像失败，释放后请重新勾选（原始采集独立）"));
+        setRingImagingStatusText(m_imagingController && m_imagingController->isRingMode()
+            ? QStringLiteral("成像失败")
+            : QStringLiteral("成像失败，释放后请重新勾选（原始采集独立）"));
         m_lblImagingStatus->setStyleSheet(
             "color: #FF4444; background: transparent; padding: 2px 8px;"
             "font-size: 12px;");
@@ -5778,7 +5780,7 @@ void MainWindow::updateRingImagingStatus()
     const auto ui = m_roundUi.snapshot();
     if (m_pendingRingDirectionRevision != 0 && !ui.hasDirectionWarning(m_ringDirectionTarget)) {
         setRingImagingStatusText(m_ringDirectionTarget.valid()
-            ? QStringLiteral("已进入换向轮次，等待首帧…")
+            ? QStringLiteral("已进入换向轮次，等待重建…")
             : QStringLiteral("换向已下发，等待下一轮采集…"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
@@ -5790,46 +5792,51 @@ void MainWindow::updateRingImagingStatus()
     }
     if (awaitingPhysicalRound) {
         setRingImagingStatusText(m_measurementRingImagingAvailable.load()
-            ? QStringLiteral("成像已就绪，等待下一个物理轮")
-            : QStringLiteral("重建配置不可用，继续采集波形"));
+            ? QStringLiteral("成像已就绪，等待下一轮扫描")
+            : QStringLiteral("重建配置不可用"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
     }
 
     using State = paimage::RingReconProgressState;
     const auto progress = ui.reconProgress;
+    const QString count = progress.valid()
+        ? QStringLiteral("%1 / %2 块").arg(progress.accumulated).arg(progress.expected)
+        : QString{};
+    const auto withCount = [&count](const QString& label) {
+        return count.isEmpty() ? label : label + QStringLiteral(" · 已重建 ") + count;
+    };
     QString status;
     switch (ui.reconProgressState) {
     case State::Waiting:
         status = ringInputWarning();
         if (status.isEmpty()) status = QStringLiteral("成像已就绪，等待重建进度…");
         break;
-    case State::Accumulating: status = QStringLiteral("本轮已重建 %1 / %2 块")
-        .arg(progress.accumulated).arg(progress.expected); break;
-    case State::Draining:
-        status = progress.valid() && progress.accumulated < progress.expected
-            ? QStringLiteral("本轮成像输入已达上限，重建中 %1 / %2 块").arg(progress.accumulated).arg(progress.expected)
-            : QStringLiteral("本轮成像输入已达上限，重建完整性待确认");
+    case State::Accumulating:
+        status = QStringLiteral("本轮已重建 ") + count;
         break;
-    case State::Complete: status = QStringLiteral("本轮重建完整 · %1 / %2 块（软件覆盖，物理相位未验证）")
-        .arg(progress.accumulated).arg(progress.expected); break;
-    case State::Incomplete: status = QStringLiteral("本轮重建不完整 · %1 / %2 块，缺 %3 块")
-        .arg(progress.accumulated).arg(progress.expected).arg(progress.expected - progress.accumulated); break;
-    case State::Unconfirmed: status = QStringLiteral("未能确认重建完整性，不能判定缺块"); break;
+    case State::Draining:
+        status = count.isEmpty() ? QStringLiteral("本轮成像输入已达上限，等待重建进度…")
+                                 : withCount(QStringLiteral("本轮成像输入已达上限"));
+        break;
+    case State::Complete:
+        status = QStringLiteral("本轮重建完成 · ") + count;
+        break;
+    case State::Incomplete:
+        status = QStringLiteral("本轮重建不完整 · ") + count;
+        break;
+    case State::Unconfirmed:
+        status = withCount(QStringLiteral("本轮重建未确认完成"));
+        break;
     }
     if (progress.orderFault)
-        status = QStringLiteral("触发顺序异常，波长归属未确认，暂停本轮 FBP");
+        status = withCount(QStringLiteral("本轮重建暂停：触发顺序异常"));
     else if (progress.anchorMissing)
-        status = QStringLiteral("缺少同卡同轮控制序号，物理起点未确认，仅作部分重建");
+        status = withCount(QStringLiteral("本轮重建受限：缺少控制触发记录"));
     else if (progress.prefixTriggers && ui.reconProgressState != State::Unconfirmed)
-        status = QStringLiteral("FBP 校时中，已缓存 %1 次触发，尚未累积").arg(progress.prefixTriggers);
-    else if (progress.received && ui.reconProgressState != State::Unconfirmed)
-        status += QStringLiteral(" · 输入 %1 块，最少 %2 行/流，待处理 %3 行")
-            .arg(progress.received).arg(progress.rowsPerStream).arg(progress.pendingRows);
-    if (progress.relativeOnly && !progress.orderFault && !progress.anchorMissing)
-        status += QStringLiteral(" · 仅核对相对顺序，物理起点未确认");
+        status = withCount(QStringLiteral("环形成像校时中"));
     if (progress.calibrationFallback)
-        status += QStringLiteral(" · 文件标定未应用，使用基础参数");
+        status += QStringLiteral(" · 标定文件未应用");
     setRingImagingStatusText(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }

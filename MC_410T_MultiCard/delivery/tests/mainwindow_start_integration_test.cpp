@@ -1064,9 +1064,8 @@ public:
                           state.reconProgressState==paimage::RingReconProgressState::Complete,
                           "only the same session/round's verified 2/2 may mark software coverage");
                     const auto label=window.m_lblImagingStatus->text();
-                    check(label.contains(QStringLiteral("本轮重建完整")) && label.contains("2 / 2") &&
-                          label.contains(QStringLiteral("软件覆盖，物理相位未验证")),
-                          "service progress must not be downgraded or promoted to physical proof");
+                    check(label == QStringLiteral("本轮重建完成 · 2 / 2 块 · 标定文件未应用"),
+                          "show settled 2/2 and the actual calibration warning only");
                     std::cout<<"PASS stale display 0/0, verified 2/2 session="<<state.previewRound.measurementSession
                              <<" round="<<state.previewRound.roundGeneration<<", decoded terminal PNG pair\n";
                 }
@@ -1255,7 +1254,8 @@ public:
                         !window.m_chkRealtimeImaging->isChecked() && window.m_chkRealtimeImaging->isEnabled(); },
                         "fatal FBP fully retired and recheck enabled");
                     check(configurationErrors==QStringList{"injected controller recovery"} &&
-                          window.m_netController->isSaving() && window.m_isMeasuring,
+                          window.m_netController->isSaving() && window.m_isMeasuring &&
+                          window.m_lblImagingStatus->text() == QStringLiteral("成像失败"),
                           "fault must be explicit and leave raw acquisition active");
                     configurationErrors.clear();
                     window.m_chkRealtimeImaging->setChecked(true);
@@ -1265,7 +1265,7 @@ public:
                     check(controller.isRunning() && controller.m_fbpHandshake.mapping!=old.mapping &&
                           configurationErrors.isEmpty() && window.m_isMeasuring &&
                           window.m_netController->physicalRoundSnapshot().measurementSession==session &&
-                          window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")),
+                          window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一轮扫描")),
                           "mid-round restart must keep session and defer reconstruction");
                     interrupted=pngDirectory.absolutePath();
                     deliver(durationNs,triggers,1,split);
@@ -1647,7 +1647,7 @@ public:
             const auto previousAvailability = window.m_measurementRingImagingAvailable.exchange(true);
             const auto statusSession = ++fixtureMeasurementSession;
             window.prepareRingMeasurement(statusSession);
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一轮扫描")),
                   "new measurement must immediately show waiting for the round");
             window.bindRingRoundDirection({statusSession, 0});
             window.onImagingStarted(); // models a later one-shot svcReady slot
@@ -1679,15 +1679,21 @@ public:
                 window.m_imagingDisplayWindow = new ImagingDisplayWindow();
             auto* const preview = window.m_imagingDisplayWindow;
             auto* const popupStatus = widget<QLabel>(*preview, "ringImagingStatus");
-            const auto checkSharedStatus = [&] {
-                check(popupStatus->text() == window.m_lblImagingStatus->text(),
-                      "popup and panel must use the same accepted progress record");
+            const auto checkSharedStatus = [&](const QString& expected = {}) {
+                const auto panelStatus = window.m_lblImagingStatus->text();
+                check(popupStatus->text() == panelStatus &&
+                      popupStatus->toolTip() == panelStatus &&
+                      window.m_lblImagingStatus->toolTip() == panelStatus,
+                      "popup, panel and tooltips must use the same accepted progress record");
+                if (!expected.isEmpty()) {
+                    if (panelStatus != expected)
+                        std::cerr << "status=" << panelStatus.toStdString()
+                                  << " expected=" << expected.toStdString() << '\n';
+                    check(panelStatus == expected, "status should contain only state, block count and active warning");
+                }
             };
             reportProgress(0, false, false);
-            checkSharedStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("校时中")) &&
-                  window.m_lblImagingStatus->text().contains(QStringLiteral("文件标定未应用")),
-                  "buffered prefix and calibration fallback were not disclosed");
+            checkSharedStatus(QStringLiteral("环形成像校时中 · 已重建 0 / 200 块 · 标定文件未应用"));
             reportProgress(197, false, false);
             checkSharedStatus();
             // A different preview sequence must never overwrite service progress.
@@ -1696,12 +1702,9 @@ public:
             preview->applyRingFrame(std::make_shared<std::vector<float>>(32), 4, 7, tile, tile);
             checkSharedStatus();
             check(preview->lastSeq() == 7, "progress changed the independent PNG sequence");
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("重建中 197 / 200")),
-                  "service progress must bypass preview delivery");
+            checkSharedStatus(QStringLiteral("本轮成像输入已达上限 · 已重建 197 / 200 块 · 标定文件未应用"));
             reportProgress(200, true, false);
-            checkSharedStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("本轮重建完整")),
-                  "exhausted physical cap plus verified software coverage settles complete");
+            checkSharedStatus(QStringLiteral("本轮重建完成 · 200 / 200 块 · 标定文件未应用"));
             // No extra trigger means no preview gate in the next two rounds.
             window.bindRingRoundDirection({statusSession, 1});
             QCoreApplication::processEvents();
@@ -1716,26 +1719,41 @@ public:
             window.m_pendingRingDirectionRevision = 1;
             window.m_ringDirectionTarget = {statusSession, 2};
             window.updateRingImagingStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待首帧")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("换向轮次，等待重建")),
                   "idle direction wait hidden");
             paimage::RingReconProgress warning{0,200,10,false,false,1};
             warning.calibrationFallback = true;
             check(window.m_roundUi.noteReconProgress({statusSession, 2}, warning), "fallback rejected");
             window.updateRingImagingStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("文件标定未应用")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("标定文件未应用")),
                   "direction wait hid calibration fallback");
             warning.received = 2; warning.orderFault = true;
             check(window.m_roundUi.noteReconProgress({statusSession, 2}, warning), "order fault rejected");
             window.updateRingImagingStatus();
-            checkSharedStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("触发顺序异常")),
-                  "direction wait hid the no-frame fault");
+            checkSharedStatus(QStringLiteral("本轮重建暂停：触发顺序异常 · 已重建 0 / 200 块 · 标定文件未应用"));
             window.m_ringDirectionTarget = {statusSession, 3};
             window.updateRingImagingStatus();
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待首帧")),
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("换向轮次，等待重建")),
                   "stale fault carried into the next direction");
             window.m_pendingRingDirectionRevision = 0;
             window.m_ringDirectionTarget = {};
+            window.bindRingRoundDirection({statusSession, 3});
+            check(window.m_roundUi.noteReconProgress({statusSession, 3}, {200,200,10,false,true}),
+                  "unverified 200/200 progress rejected");
+            window.updateRingImagingStatus();
+            checkSharedStatus(QStringLiteral("本轮重建未确认完成 · 已重建 200 / 200 块"));
+            window.bindRingRoundDirection({statusSession, 4});
+            check(window.m_roundUi.noteReconProgress({statusSession, 4}, {197,200,10,false,true}),
+                  "incomplete progress rejected");
+            window.updateRingImagingStatus();
+            checkSharedStatus(QStringLiteral("本轮重建不完整 · 197 / 200 块"));
+            window.bindRingRoundDirection({statusSession, 5});
+            paimage::RingReconProgress missingControl{0,200,10,false,false,1};
+            missingControl.anchorMissing = true;
+            check(window.m_roundUi.noteReconProgress({statusSession, 5}, missingControl),
+                  "missing control progress rejected");
+            window.updateRingImagingStatus();
+            checkSharedStatus(QStringLiteral("本轮重建受限：缺少控制触发记录 · 已重建 0 / 200 块"));
             QMetaObject::invokeMethod(&window, [&] { window.updateRingImagingStatus(); },
                                       Qt::QueuedConnection);
             window.freezeMeasurementConfig(false);
@@ -1746,7 +1764,7 @@ public:
                   "queued old redraw revived the prior cap");
             checkSharedStatus();
             window.prepareRingMeasurement(++fixtureMeasurementSession);
-            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一个物理轮")) &&
+            check(window.m_lblImagingStatus->text().contains(QStringLiteral("等待下一轮扫描")) &&
                   !window.m_roundUi.closePreviewGate({statusSession, 0}, 2000),
                   "new measurement retained prior frozen gate");
             window.freezeMeasurementConfig(false);
@@ -1969,7 +1987,7 @@ public:
                 check(window.m_lblImagingStatus->text().contains("等待下一轮"),
                       "late old-direction snapshot cleared pending switch");
                 const auto second = normalizer.classify(session, 101);
-                waitFor([&]{return window.m_lblImagingStatus->text().contains("等待首帧");},
+                waitFor([&]{return window.m_lblImagingStatus->text().contains("换向轮次，等待重建");},
                         "first trigger did not advance direction status");
                 feedBlock(second);
                 waitFor([&]{return window.m_pendingRingDirectionRevision == 0;},
