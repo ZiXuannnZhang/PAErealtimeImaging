@@ -148,6 +148,7 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     // “设为默认”保存的默认值在构造时即加载：下次启动程序即为上次设为默认的值；
     // 未保存过时回退到出厂硬编码默认值
     restoreDefaults();
+    m_acceptedChannels = draftChannelMask();
     m_timevarAccepted = timevarConfig();
     m_fbpAccepted=fbpSettings();
     m_videoRecordAccepted = videoRecordConfig();
@@ -220,9 +221,15 @@ void RingConfigDialog::buildUi()
         // 换算只在 ChannelNaming 一处，避免两套命名各自演化后对不上现场通道。
         // 持久化键仍是 ch%1，与显示文本无关，既有配置无需迁移。
         m_chkCh[c] = new QCheckBox(ChannelNaming::channelShortName(c));
+        m_chkCh[c]->setObjectName(QStringLiteral("ringChannel%1").arg(c));
         m_chkCh[c]->setChecked(true);
         chRow->addWidget(m_chkCh[c]);
     }
+    m_channelNotice = new QLabel;
+    m_channelNotice->setObjectName(QStringLiteral("ringActiveChannels"));
+    m_channelNotice->setWordWrap(true);
+    m_channelNotice->hide();
+    fCh->addRow(m_channelNotice);
     fCh->addRow("启用通道", chRow);
     // 每通道重建参数：重建半径 + 波长1/波长2 延时截断（同一行排列）。
     // 半径随配准模式/通道勾选联动；双波长延时始终可编辑（与通道是否勾选无关）。
@@ -352,7 +359,7 @@ void RingConfigDialog::buildUi()
     tabs->addTab(scanScroll, "扫描参数");
 
     // ══ 重建参数：成像网格与DAS + 声速模型 + 预处理 + 显示 ══
-    auto *reconPage = m_reconPage = new QWidget;
+    auto *reconPage = new QWidget;
     auto *reconLayout = new QVBoxLayout(reconPage);
 
     auto *grpGrid = new QGroupBox("成像网格与重建");
@@ -407,11 +414,11 @@ void RingConfigDialog::buildUi()
     connect(applyMask, &QPushButton::clicked, this, &RingConfigDialog::applyDisplayMask);
     reconLayout->addWidget(grpGrid);
 
-    m_videoSettingsGroup = new QGroupBox(QStringLiteral("实时成像视频"));
-    auto *videoRow = new QHBoxLayout(m_videoSettingsGroup);
+    auto *videoSettings = new QGroupBox(QStringLiteral("实时成像视频"));
+    auto *videoRow = new QHBoxLayout(videoSettings);
     m_chkVideoRecord = new QCheckBox(QStringLiteral("保存实时成像视频"));
     m_chkVideoRecord->setObjectName(kKeyVideoEnabled);
-    m_videoSettingsGroup->setToolTip(QStringLiteral(
+    videoSettings->setToolTip(QStringLiteral(
         "勾选并开启手动保存或自动保存后，每轮按实际时间录制 532nm 和 1064nm 两个独立 MP4，"
         "保存在对应轮次的 recon_png 文件夹。未勾选时关闭录制。"));
     m_cmbVideoResolution = new QComboBox;
@@ -430,7 +437,7 @@ void RingConfigDialog::buildUi()
     videoRow->addStretch();
     connect(m_chkVideoRecord, &QCheckBox::toggled, m_cmbVideoResolution, &QWidget::setEnabled);
     connect(m_chkVideoRecord, &QCheckBox::toggled, m_cmbVideoFps, &QWidget::setEnabled);
-    reconLayout->addWidget(m_videoSettingsGroup);
+    reconLayout->addWidget(videoSettings);
 
     auto *grpEnhance = new QGroupBox("重建增强");
     auto *fEnhance = new QFormLayout(grpEnhance);
@@ -580,11 +587,7 @@ void RingConfigDialog::buildUi()
 
     connect(m_btnSaveDefault, &QPushButton::clicked, this, &RingConfigDialog::saveDefaults);
     connect(m_btnRestore, &QPushButton::clicked, this, &RingConfigDialog::restoreDefaults);
-    const auto apply = [this] {
-        if (!m_videoSettingsOnly) return applyConfig();
-        applyVideoRecordConfig();
-        return true;
-    };
+    const auto apply = [this] { return m_btnApply->isEnabled() && applyConfig(); };
     connect(m_btnApply, &QPushButton::clicked, this, apply);
     connect(m_btnOk, &QPushButton::clicked, this, [this, apply] {
         if (apply()) accept();
@@ -620,10 +623,6 @@ void RingConfigDialog::setAcquisitionParams(double sampleIntervalNs, int acqTime
 
 void RingConfigDialog::restoreDefaults()
 {
-    if (m_videoSettingsOnly) {
-        setVideoRecordDraft(loadVideoRecordDefaults());
-        return;
-    }
     // 采样率/采样深度不参与恢复默认：数据来源固定为线性采集参数
     // 优先使用“设为默认”保存的参数；未保存过则回退到出厂硬编码默认值
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
@@ -707,13 +706,6 @@ void RingConfigDialog::restoreDefaults()
 
 void RingConfigDialog::saveDefaults()
 {
-    if (m_videoSettingsOnly) {
-        QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
-        settings.beginGroup(QStringLiteral("RingConfigDialog/Defaults"));
-        writeVideoDefaults(settings, videoRecordConfig());
-        settings.sync();
-        return;
-    }
     QString draftError;
     if (!validateDraft(&draftError)) {
         QMessageBox::warning(this,"参数错误",draftError); return;
@@ -858,8 +850,32 @@ void RingConfigDialog::setTimevarDraft(const RingTimevarLowpassConfig& c)
     m_spnTimevarMax->setEnabled(c.enabled); m_spnTimevarMin->setEnabled(c.enabled);
     m_spnTimevarP1->setEnabled(c.enabled); m_spnTimevarP2->setEnabled(c.enabled);
 }
+quint32 RingConfigDialog::draftChannelMask() const
+{
+    quint32 mask = 0;
+    for (int i = 0; i < 8; ++i)
+        if (m_chkCh[i]->isChecked()) mask |= 1u << i;
+    return mask;
+}
+
+void RingConfigDialog::setMeasurementConfigFrozen(bool frozen)
+{
+    m_measurementConfigFrozen = frozen;
+    if (frozen) {
+        const auto active = m_controller && m_controller->isRingMode()
+            ? ChannelNaming::selectionMask(m_controller->ringConfig().enabledChannels) : 0u;
+        m_channelNotice->setText(QStringLiteral("本次测量配置：%1。此处修改的通道下次测量才生效。")
+            .arg(active ? ChannelNaming::maskNames(active) : QStringLiteral("无可用通道")));
+    }
+    m_channelNotice->setVisible(frozen);
+}
+
 void RingConfigDialog::reject()
 {
+    // Saving defaults alone is not Apply. Never reopen with cancelled
+    // checkboxes that disagree with the accepted measurement selection.
+    for (int i = 0; i < 8; ++i)
+        m_chkCh[i]->setChecked(m_acceptedChannels & (1u << i));
     setFbpDraft(m_fbpAccepted);
     setTimevarDraft(m_timevarAccepted);
     setVideoRecordDraft(m_videoRecordAccepted);
@@ -1039,13 +1055,16 @@ bool RingConfigDialog::applyConfig(QString *error)
         applyVideoRecordConfig();
         return true;
     }
-    if (!m_measurementConfigFrozen &&
-        !activateMeasurementConfig(requested, &draftError))
+    // Unchecking restores editing immediately. During asynchronous teardown
+    // the requested values belong to the next start, not to the old instance.
+    const bool defer = m_measurementConfigFrozen || m_controller->isStopping();
+    if (!defer && !activateMeasurementConfig(requested, &draftError))
         return rejectConfig(draftError);
 
     m_requestedMeasurementConfig = requested;
-    m_measurementConfigPending = m_measurementConfigFrozen;
-    if (!m_measurementConfigFrozen) publishMeasurementConfig(requested);
+    m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
+    m_measurementConfigPending = defer;
+    if (!defer) publishMeasurementConfig(requested);
     m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
     applyDisplayMask();
@@ -1101,7 +1120,13 @@ bool RingConfigDialog::prepareMeasurement(QString *error)
     // artifact can no longer be loaded.
     publishMeasurementConfig(requested);
     const auto &active = m_controller->ringConfig();
+    // Equal channel counts do not imply equal physical source slots.
+    if (m_controller->isStopping()) {
+        if (error) *error = QStringLiteral("旧成像服务释放中，新参数留待下次启动");
+        return false;
+    }
     if (m_measurementConfigPending || !m_controller->isRingMode() ||
+        ChannelNaming::selectionMask(active.enabledChannels) != m_acceptedChannels ||
         active.daqHz != requested.ring.daqHz ||
         active.sampDepth != requested.ring.sampDepth ||
         active.sectorStartDeg != requested.ring.sectorStartDeg) {
@@ -1236,14 +1261,13 @@ void RingConfigDialog::applyVideoRecordConfig()
     emit videoRecordConfigChanged(m_videoRecordAccepted);
 }
 
-void RingConfigDialog::setVideoSettingsOnly(bool videoOnly)
+void RingConfigDialog::setEditingLocked(bool locked)
 {
-    m_videoSettingsOnly = videoOnly;
-    m_configTabs->setTabEnabled(0, !videoOnly);
-    for (auto* group : m_reconPage->findChildren<QGroupBox*>(QString(), Qt::FindDirectChildrenOnly)) {
-        if (group != m_videoSettingsGroup) group->setEnabled(!videoOnly);
-    }
-    if (videoOnly) m_configTabs->setCurrentIndex(1);
+    // Lock the editing surface only. Cancelling and the internal validated
+    // configure path do not depend on user interface enablement.
+    m_configTabs->setEnabled(!locked);
+    for (auto* button : {m_btnApply, m_btnOk, m_btnSaveDefault, m_btnRestore})
+        button->setEnabled(!locked);
 }
 
 void RingConfigDialog::showEvent(QShowEvent *event)

@@ -56,6 +56,7 @@ public:
     void stopSvc();
     bool isRunning() const;
     bool hasActiveService() const { return m_svcResourcesActive; }
+    bool isStopping() const { return m_stopping; }
     bool preparingFbp() const { return m_fbpPreparing.load(); }
 
     // 配置（在 startSvc 之前调用）

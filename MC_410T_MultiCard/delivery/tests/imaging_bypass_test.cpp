@@ -16,12 +16,26 @@ int main(){
  require(bypass.tryPush(makeFrame(0,1,1))==ImagingSubmitResult::ServiceNotReady,"service not ready");bypass.setServiceReady(true);
  require(bypass.tryPush({})==ImagingSubmitResult::InvalidFrame,"null");require(bypass.tryPush(makeFrame(0,1,1,false))==ImagingSubmitResult::InvalidFrame,"incomplete");
  require(bypass.tryPush(makeFrame(1,1,1))==ImagingSubmitResult::Disabled,"disabled channels");
+ require(bypass.tryPush(makeFrame(7,1,1))==ImagingSubmitResult::Disabled,"out-of-range slot");
+ const auto before=bypass.snapshot();
+ require(before.disabledGlobal==1 && before.disabledChannelMask==1 && before.disabledCardRange==1 &&
+         before.droppedDisabled==3 && before.lastGlobal.cardId==0 && !before.lastGlobal.enabled &&
+         !before.lastGlobal.serviceReady && before.lastCardRange.cardId==7 &&
+         before.lastChannelMask.cardId==1 && before.lastChannelMask.enabled &&
+         before.lastChannelMask.serviceReady && before.lastChannelMask.channelMask==1,
+         "wrong rejection scope or decision-time gate");
  std::mutex mutex;std::condition_variable cv;bool release=false;std::atomic<int> entered{0},processed{0},saves{0};
  bypass.setConsumer([&](const TriggerGroupConstPtr& f,const std::array<bool,8>& enabled){require(f&&enabled[f->cardId*2],"shared frame");++entered;std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[&]{return release;});++processed;return true;});
  ++saves;require(bypass.tryPush(makeFrame(0,10,10))==ImagingSubmitResult::Accepted,"accepted 1");require(until([&]{return entered.load()==1;}),"worker entered");
  ++saves;require(bypass.tryPush(makeFrame(0,11,10))==ImagingSubmitResult::Accepted,"accepted 2");++saves;require(bypass.tryPush(makeFrame(0,12,10))==ImagingSubmitResult::Accepted,"accepted 3");
  ++saves;require(bypass.tryPush(makeFrame(0,13,10))==ImagingSubmitResult::QueueFull,"queue full");require(saves==4,"save independent");
  bypass.beginSession(11);require(bypass.tryPush(makeFrame(0,14,10))==ImagingSubmitResult::StaleSession,"stale");require(bypass.tryPush(makeFrame(0,15,11))==ImagingSubmitResult::Accepted,"new session");
+ bypass.clear(ImagingSubmitResult::Disabled);
+ require(bypass.snapshot().disabledClear==1 && bypass.snapshot().droppedDisabled==4,
+         "clear cause must not masquerade as input rejection");
+ require(bypass.snapshot().observedSlotMask==1,"new session retained old slots");
+ bypass.beginSession(12);
+ require(!bypass.snapshot().observedSlotMask,"session failed to reset observed slots");
  bypass.setServiceReady(false);require(bypass.tryPush(makeFrame(0,16,11))==ImagingSubmitResult::ServiceNotReady,"service stopped");
  {std::lock_guard<std::mutex> lock(mutex);release=true;}cv.notify_all();require(until([&]{return processed.load()==1;}),"in flight");bypass.stop();
  require(bypass.tryPush(makeFrame(0,17,11))==ImagingSubmitResult::Stopping,"stopping");const auto s=bypass.snapshot();
@@ -48,6 +62,8 @@ int main(){
  go=true;for(auto& producer:producers)producer.join();
  const bool drained=until([&]{return handled==4*perCard;});
  concurrent.stop();
+ require(concurrent.snapshot().observedSlotMask==15 && concurrent.snapshot().configuredMask==255,
+         "concurrent slot observations lost");
  require(drained&&errors==0&&concurrent.snapshot().droppedQueueBusy==0,"concurrent card FIFO lost or reordered data");
  std::cout<<"PASS imaging bypass: bounded admission, explicit drops, session/service isolation, early filters, saving independence\n";
 }

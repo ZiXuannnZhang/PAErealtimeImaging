@@ -581,8 +581,8 @@ MainWindow::MainWindow(QWidget *parent)
                 }
                 if (!videoInstance && owner->m_ringVideoConfig.enabled && videoEpoch==owner->m_videoEpoch)
                     owner->submitRingVideoFrame(round, image1, image2, roundComplete);
-                if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
                 owner->updateRingImagingStatus();
+                if (!win->isVisible()) { win->show(); win->raise(); win->activateWindow(); }
             }, Qt::QueuedConnection);
         };
         if (terminal) {
@@ -785,7 +785,7 @@ MainWindow::MainWindow(QWidget *parent)
             finalizeRingVideo(QStringLiteral("imaging_stopped"));
             m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
-            m_lblImagingStatus->setText(QStringLiteral("成像已停止"));
+            setRingImagingStatusText(QStringLiteral("成像已停止"));
         }
         setImagingParamControlsEnabled(true);   // 服务已完全停止：恢复成像参数/采集控制
     });
@@ -2966,6 +2966,7 @@ void MainWindow::onEnableDisplayToggled(bool checked)
 void MainWindow::onRealtimeImagingToggled(bool checked)
 {
     if (!m_imagingController) return;
+    syncImagingConfigAccess();
     const auto imagingToggleNs = paimage::SocketReceiver::now();
     recordDiagnosticAction(checked ? QStringLiteral("imaging_start_requested")
                                    : QStringLiteral("imaging_stop_requested"),
@@ -2997,6 +2998,11 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             // 请求成像即打开旁路门控；服务连接完成前帧明确记为 ServiceNotReady。
             configureRingAssembler();
             startRingFeedWorker();
+            const auto active = ChannelNaming::selectionMask(m_imagingController->ringConfig().enabledChannels);
+            if (m_measurementConfigFrozen && m_ringConfigDialog->acceptedChannelMask() != active)
+                logMessage(QStringLiteral("本次测量使用 %1；已申请的 %2 下次测量生效")
+                    .arg(ChannelNaming::maskNames(active),
+                         ChannelNaming::maskNames(m_ringConfigDialog->acceptedChannelMask())));
         }
         const bool alreadyRunning = m_imagingController->isRunning();
         if (m_imagingController->startSvc()) {
@@ -3018,7 +3024,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 return;
             }
             if (m_imagingController->isRingMode())
-                m_lblImagingStatus->setText(QStringLiteral("环形成像服务准备中…"));
+                setRingImagingStatusText(QStringLiteral("环形成像服务准备中…"));
             // A checked box can cancel preparation, never authorize input.
             // Only the controller's matched START ACK raises serviceReady.
             m_chkRealtimeImaging->setEnabled(true);
@@ -3048,7 +3054,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             m_imagingTimer->stop();
             m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
-            setImagingParamControlsEnabled(true);   // svcStopped 后恢复（停止完成前保持锁定）
+            setImagingParamControlsEnabled(true);   // 释放采集参数；成像参数在撤勾时即已解锁
             if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
             onImagingStopped();
         });
@@ -3057,9 +3063,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
 }
 
 // =====================================================================
-// setImagingParamControlsEnabled — 实时成像运行期间锁定参数修改入口
-// 勾选时禁用：成像参数按钮 + 采集控制框的采集时间/A延时/B延时；
-// 恢复统一放在 svcStopped（或启动失败/成像错误）之后，避免停止中途可改参数。
+// 采集参数仍须等原始测量/服务收尾，不与“成像参数”编辑入口共用锁。
 // =====================================================================
 void MainWindow::freezeMeasurementConfig(bool frozen)
 {
@@ -3078,14 +3082,22 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
     if (!frozen && !m_closing) updateRingImagingStatus();
 }
 
+bool MainWindow::imagingConfigLocked() const
+{
+    return m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
+}
+
+void MainWindow::syncImagingConfigAccess()
+{
+    const bool locked = imagingConfigLocked();
+    if (m_btnImagingConfig) m_btnImagingConfig->setEnabled(!locked);
+    if (m_ringConfigDialog) m_ringConfigDialog->setEditingLocked(locked);
+    if (m_imagingConfigDialog) m_imagingConfigDialog->setEnabled(!locked);
+}
+
 void MainWindow::setImagingParamControlsEnabled(bool enable)
 {
-    if (m_btnImagingConfig) {
-        const bool realtimeChecked = m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
-        const bool videoSettings = m_ringVideoConfig.enabled && realtimeChecked &&
-            m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1;
-        m_btnImagingConfig->setEnabled((enable && !realtimeChecked) || videoSettings);
-    }
+    syncImagingConfigAccess(); // Also covers rollbacks using QSignalBlocker.
     enable = enable && !m_measurementConfigFrozen;
     if (ui->edtDataTime)    ui->edtDataTime->setEnabled(enable);
     if (ui->edtADelay)      ui->edtADelay->setEnabled(enable);
@@ -3385,6 +3397,41 @@ QString MainWindow::formatCardStatusTooltip(const CardStats::Snapshot& stats,
     return CardStatusFormatting::tooltip(stats, round);
 }
 
+// UI thread only. Listener slots describe the possible input pairs, not
+// device identities, actual arrivals, or proof that either signal is valid.
+QJsonObject MainWindow::ringInputChannels() const
+{
+    const int count = m_netController ? m_netController->activePaimageSlots() : 0;
+    const auto active = m_imagingController && m_imagingController->isRingMode()
+        ? ChannelNaming::selectionMask(m_imagingController->ringConfig().enabledChannels) : 0u;
+    return {{"controllerMask", int(active)},
+            {"acceptedMask", m_ringConfigDialog ? int(m_ringConfigDialog->acceptedChannelMask()) : -1},
+            {"draftMask", m_ringConfigDialog ? int(m_ringConfigDialog->draftChannelMask()) : -1},
+            {"pendingNextMeasurement", m_ringConfigDialog && m_ringConfigDialog->hasPendingMeasurementConfig()},
+            {"measurementFrozen", m_measurementConfigFrozen},
+            {"listenerSlots", count}, {"listenerMask", int(ChannelNaming::addressableMask(count))}};
+}
+
+QString MainWindow::ringInputWarning() const
+{
+    if (!m_netController || !m_isMeasuring || !m_imagingBypass || !m_imagingController ||
+        !m_imagingController->isRingMode() || !m_imagingController->isRunning()) return {};
+    const auto s = m_imagingBypass->snapshot();
+    if (!s.enabled || !s.serviceReady)
+        return QStringLiteral("成像输入未启用，原始采集独立");
+    const auto active = ChannelNaming::selectionMask(m_imagingController->ringConfig().enabledChannels);
+    if (active != s.configuredMask)
+        return QStringLiteral("成像输入与生效通道不一致，请停止成像后重试");
+    const int count = m_netController->activePaimageSlots();
+    if (count > 0) {
+        const auto missing = active & ~ChannelNaming::addressableMask(count);
+        if (missing)
+            return QStringLiteral("本次监听不含所选通道 %1，请停止测量后核对通道")
+                .arg(ChannelNaming::maskNames(missing));
+    }
+    return {};
+}
+
 void MainWindow::onUpdateStatistics()
 {
     // 告警冷却递减（每 2s timer tick 减 1）
@@ -3392,7 +3439,15 @@ void MainWindow::onUpdateStatistics()
 
     if (m_imagingBypass) {
         const auto s = m_imagingBypass->snapshot();
+        if (m_imagingEnabled && !m_closing &&
+            m_roundUi.snapshot().reconProgressState == paimage::RingReconProgressState::Waiting)
+            updateRingImagingStatus();
         if (auto *recorder = DiagnosticRecorder::instance()) {
+            const auto decision = [](const ImagingBypass::InputDecision& d) {
+                if (d.cardId < 0) return QJsonObject{};
+                return QJsonObject{{"cardId", d.cardId}, {"mask", int(d.channelMask)},
+                                   {"enabled", d.enabled}, {"serviceReady", d.serviceReady}};
+            };
             RingBlockAssembler::Snapshot assembly;
             {
                 std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
@@ -3410,6 +3465,17 @@ void MainWindow::onUpdateStatistics()
                  {QStringLiteral("processed"), QString::number(s.processed)},
                  {QStringLiteral("processFailed"), QString::number(s.processFailed)},
                  {QStringLiteral("dropDisabled"), QString::number(s.droppedDisabled)},
+                 {"dropDisabledGlobal", QString::number(s.disabledGlobal)},
+                 {"dropDisabledCardRange", QString::number(s.disabledCardRange)},
+                 {"dropDisabledChannelMask", QString::number(s.disabledChannelMask)},
+                 {"dropDisabledWorker", QString::number(s.disabledWorker)},
+                 {"dropDisabledClear", QString::number(s.disabledClear)},
+                 {"lastDisabledGlobal", decision(s.lastGlobal)},
+                 {"lastDisabledCardRange", decision(s.lastCardRange)},
+                 {"lastDisabledChannelMask", decision(s.lastChannelMask)},
+                 {"feedEnabled", s.enabled}, {"feedReady", s.serviceReady},
+                 {"feedMask", int(s.configuredMask)}, {"observedSlotMask", qint64(s.observedSlotMask)},
+                 {"channels", ringInputChannels()},
                  {QStringLiteral("dropQueueFull"), QString::number(s.droppedQueueFull)},
                  {QStringLiteral("dropQueueBusy"), QString::number(s.droppedQueueBusy)},
                  {QStringLiteral("dropStopping"), QString::number(s.droppedStopping)},
@@ -4408,6 +4474,7 @@ void MainWindow::ensureRingConfigDialog()
 {
     if (m_ringConfigDialog) return;
     m_ringConfigDialog = new RingConfigDialog(m_imagingController, this);
+    syncImagingConfigAccess();
     m_ringConfigDialog->setMeasurementConfigFrozen(m_measurementConfigFrozen);
     if (m_motorScanMonitor) {
         m_ringConfigDialog->setMotorScanLinkageStatus(m_motorScanMonitor->lastStatus());
@@ -4457,8 +4524,6 @@ void MainWindow::ensureRingConfigDialog()
         m_ringVideoConfig = config;
         if (m_ringVideoRecorder) m_ringVideoRecorder->setConfig(config);
         updateVideoStatus();
-        if (m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked())
-            setImagingParamControlsEnabled(false);
     });
     // 显示掩膜（工作一，仅显示层）：持有最新值；显示窗口已存在则即时下发，
     // 未创建则缓存（创建窗口时注入）。applyConfig 每次成功都会发出该信号，
@@ -4493,17 +4558,13 @@ void MainWindow::pushRingDisplayGridGeometry()
 
 void MainWindow::onImagingConfigClicked()
 {
-    // 成像方式=环形扫描时，成像参数按钮打开环形扫描参数设定窗口
+    // Guard the slot too: a queued activation must not reopen a video-only
+    // exception after live imaging has been requested.
+    if (imagingConfigLocked()) return;
     if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
         ensureRingConfigDialog();
-        const bool videoOnly = m_ringVideoConfig.enabled &&
-            ((m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked()) ||
-             (m_imagingController && m_imagingController->hasActiveService()));
-        if (videoOnly) m_ringConfigDialog->setVideoSettingsOnly(true);
-        else m_ringConfigDialog->setAcquisitionParams(
-                m_sampleIntervalNs, ui->edtDataTime->text().toInt());
+        m_ringConfigDialog->setAcquisitionParams(m_sampleIntervalNs, ui->edtDataTime->text().toInt());
         m_ringConfigDialog->exec();
-        if (videoOnly) m_ringConfigDialog->setVideoSettingsOnly(false);
         return;
     }
 
@@ -5062,7 +5123,7 @@ void MainWindow::onImagingStarted()
         m_freqColorRange = m_colorMap->dataRange();
         saveSettings();
     }
-    m_lblImagingStatus->setText("正在启动…");
+    setRingImagingStatusText(QStringLiteral("正在启动…"));
     m_lblImagingStatus->setStyleSheet(
         "color: #FFAA00; background: transparent; padding: 2px 8px;"
         "font-size: 12px;");
@@ -5078,7 +5139,7 @@ void MainWindow::onImagingStopped()
         saveSettings();
     }
 
-    m_lblImagingStatus->setText("成像已停止");
+    setRingImagingStatusText(QStringLiteral("成像已停止"));
     m_lblImagingStatus->setStyleSheet(
         "color: #888888; background: transparent; padding: 2px 8px;"
         "font-size: 12px;");
@@ -5203,7 +5264,7 @@ void MainWindow::onImagingError(const QString &error)
     }
     setImagingParamControlsEnabled(!releasing);  // 有活动资源时由 svcStopped 重新开放入口
     if (m_lblImagingStatus) {
-        m_lblImagingStatus->setText(QStringLiteral("成像失败，释放后请重新勾选（原始采集独立）"));
+        setRingImagingStatusText(QStringLiteral("成像失败，释放后请重新勾选（原始采集独立）"));
         m_lblImagingStatus->setStyleSheet(
             "color: #FF4444; background: transparent; padding: 2px 8px;"
             "font-size: 12px;");
@@ -5548,12 +5609,14 @@ void MainWindow::configureRingAssembler()
          {"endMonotonicNs", QString::number(configureEndNs)},
          {"durationNs", QString::number(configureEndNs - configureBeginNs)},
          {"enabledChannels", cfg.enabledChannelCount},
+         {"channels", ringInputChannels()},
+         {"feedMask", m_imagingBypass ? int(m_imagingBypass->snapshot().configuredMask) : -1},
          {"alinesPerChannelPerBlock", cfg.alinesPerChannelPerBlock},
          {"configuredLogicalTriggersPerRound", logicalTriggersPerRound},
          {"logicalRoundConfigSource", QStringLiteral(
              "RingReconCudaConfig.alinesPerFrame/enabledChannelCount")}});
     logDiagnosticMessage(QString("[环形采集] 组包器已配置: 通道=%1 每块=%2 step=%3°")
-               .arg(cfg.enabledChannelCount)
+               .arg(ChannelNaming::maskNames(ChannelNaming::selectionMask(cfg.enabledChannels)))
                .arg(cfg.alinesPerChannelPerBlock)
                .arg(step, 0, 'f', 4));
 }
@@ -5676,6 +5739,14 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
     }, Qt::QueuedConnection);
 }
 
+void MainWindow::setRingImagingStatusText(const QString& status)
+{
+    m_lblImagingStatus->setText(status);
+    m_lblImagingStatus->setToolTip(status);
+    if (m_imagingDisplayWindow && m_imagingController && m_imagingController->isRingMode())
+        m_imagingDisplayWindow->setRingStatus(status);
+}
+
 void MainWindow::updateRingImagingStatus()
 {
     if (!m_lblImagingStatus || !m_imagingEnabled) return;
@@ -5685,7 +5756,7 @@ void MainWindow::updateRingImagingStatus()
         "color: #FFAA00; background: transparent; padding: 2px 8px;"
         "font-size: 12px;";
     if (!m_imagingServiceReady.load(std::memory_order_acquire)) {
-        m_lblImagingStatus->setText(QStringLiteral("环形成像服务准备中…"));
+        setRingImagingStatusText(QStringLiteral("环形成像服务准备中…"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
         return;
     }
@@ -5696,14 +5767,14 @@ void MainWindow::updateRingImagingStatus()
             noMeasurement = m_ringAdmissionSession == 0;
         }
         if (noMeasurement) {
-            m_lblImagingStatus->setText(QStringLiteral("成像已就绪，等待测量开始"));
+            setRingImagingStatusText(QStringLiteral("成像已就绪，等待测量开始"));
             m_lblImagingStatus->setStyleSheet(amberStyle);
             return;
         }
     }
     const auto ui = m_roundUi.snapshot();
     if (m_pendingRingDirectionRevision != 0 && !ui.hasDirectionWarning(m_ringDirectionTarget)) {
-        m_lblImagingStatus->setText(m_ringDirectionTarget.valid()
+        setRingImagingStatusText(m_ringDirectionTarget.valid()
             ? QStringLiteral("已进入换向轮次，等待首帧…")
             : QStringLiteral("换向已下发，等待下一轮采集…"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
@@ -5715,7 +5786,7 @@ void MainWindow::updateRingImagingStatus()
         awaitingPhysicalRound = m_ringAdmissionSession && !m_ringReadyFromRound.valid();
     }
     if (awaitingPhysicalRound) {
-        m_lblImagingStatus->setText(m_measurementRingImagingAvailable.load()
+        setRingImagingStatusText(m_measurementRingImagingAvailable.load()
             ? QStringLiteral("成像已就绪，等待下一个物理轮")
             : QStringLiteral("重建配置不可用，继续采集波形"));
         m_lblImagingStatus->setStyleSheet(amberStyle);
@@ -5726,7 +5797,10 @@ void MainWindow::updateRingImagingStatus()
     const auto progress = ui.reconProgress;
     QString status;
     switch (ui.reconProgressState) {
-    case State::Waiting: status = QStringLiteral("成像已就绪，等待重建进度…"); break;
+    case State::Waiting:
+        status = ringInputWarning();
+        if (status.isEmpty()) status = QStringLiteral("成像已就绪，等待重建进度…");
+        break;
     case State::Accumulating: status = QStringLiteral("本轮已重建 %1 / %2 块")
         .arg(progress.accumulated).arg(progress.expected); break;
     case State::Draining:
@@ -5753,8 +5827,7 @@ void MainWindow::updateRingImagingStatus()
         status += QStringLiteral(" · 仅核对相对顺序，物理起点未确认");
     if (progress.calibrationFallback)
         status += QStringLiteral(" · 文件标定未应用，使用基础参数");
-    m_lblImagingStatus->setText(status);
-    m_lblImagingStatus->setToolTip(status);
+    setRingImagingStatusText(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }
 

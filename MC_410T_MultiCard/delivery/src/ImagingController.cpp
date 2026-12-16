@@ -1,4 +1,5 @@
 #include "ImagingController.h"
+#include "ChannelNaming.h"
 #include "RingSampleWindow.h"
 #include "RingSectorGeometry.h"
 #include "RingTimevarLowpassSettings.h"
@@ -408,10 +409,12 @@ bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
         }
     }
     m_ringMode   = true;
-    emit svcStatus(QString("[诊断] configureRing: sampDepth=%1 block=%2 nx=%3")
+    emit svcStatus(QString("[诊断] configureRing: sampDepth=%1 block=%2 nx=%3 channels=%4")
                        .arg(m_ringConfig.sampDepth)
                        .arg(m_ringConfig.alinesPerBlock)
-                       .arg(nx), 0, /*diagnosticOnly=*/true);
+                       .arg(nx)
+                       .arg(ChannelNaming::maskNames(ChannelNaming::selectionMask(ringCfg.enabledChannels))),
+                   0, /*diagnosticOnly=*/true);
     if (calibrationFallback)
         emit svcStatus(QStringLiteral("FBP 标定未应用，使用本次基础参数。文件 %1。原因 %2")
             .arg(fbp.calibrationFile, fbpError), 0);

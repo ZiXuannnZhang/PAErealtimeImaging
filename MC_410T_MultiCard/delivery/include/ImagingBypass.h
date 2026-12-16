@@ -32,6 +32,13 @@ const char *imagingSubmitResultName(ImagingSubmitResult result) noexcept;
 class ImagingBypass final
 {
 public:
+    // Last input decision for each Disabled cause. Unlike a periodic snapshot,
+    // this records the source card and exact gate read by that producer.
+    struct InputDecision {
+        int cardId = -1; // no sample yet
+        std::uint32_t channelMask = 0;
+        bool enabled = false, serviceReady = false;
+    };
     struct Snapshot {
         std::uint64_t attempts = 0;
         std::uint64_t accepted = 0;
@@ -42,7 +49,14 @@ public:
         std::uint64_t blocksSubmitted = 0;
         std::uint64_t blocksSkipped = 0;
         std::uint64_t blockExceptions = 0;
+        // Sum is the legacy dropDisabled. Only the first three are new
+        // input rejections; worker/clear retire previously admitted items.
         std::uint64_t droppedDisabled = 0;
+        std::uint64_t disabledGlobal = 0, disabledCardRange = 0, disabledChannelMask = 0;
+        std::uint64_t disabledWorker = 0, disabledClear = 0;
+        std::uint32_t configuredMask = 0, observedSlotMask = 0;
+        bool enabled = false, serviceReady = false;
+        InputDecision lastGlobal, lastCardRange, lastChannelMask;
         std::uint64_t droppedQueueFull = 0;
         std::uint64_t droppedQueueBusy = 0;
         std::uint64_t droppedStopping = 0;
@@ -69,7 +83,7 @@ public:
 
     void setConsumer(Consumer consumer);
     void setEnabledChannels(const std::array<bool, 8> &channels);
-    void setEnabled(bool enabled) noexcept { enabled_.store(enabled, std::memory_order_release); }
+    void setEnabled(bool enabled) noexcept;
     void setServiceReady(bool ready);
     void beginSession(std::uint64_t session);
     void start();
@@ -96,19 +110,24 @@ private:
     std::size_t head_ = 0, size_ = 0;
     std::shared_ptr<const Consumer> consumer_;
     std::array<bool, 8> enabledChannels_{};
-    std::atomic<std::uint32_t> enabledMask_{0};
+    // One coherent read for both phases of admission. Flag setters preserve
+    // all other bits, including channel updates concurrent with READY/stop.
+    static constexpr std::uint32_t kChannels = 0xffu, kEnabled = 1u << 8, kReady = 1u << 9;
+    std::atomic<std::uint32_t> gate_{0};
+    std::atomic<std::uint64_t> lastGlobal_{0}, lastCardRange_{0}, lastChannelMask_{0};
     std::thread worker_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{true};
-    std::atomic<bool> enabled_{false};
-    std::atomic<bool> serviceReady_{false};
     std::atomic<std::uint64_t> activeSession_{0};
 
     std::atomic<std::uint64_t> attempts_{0}, accepted_{0}, dequeued_{0};
     std::atomic<std::uint64_t> processed_{0}, processFailed_{0};
     std::atomic<std::uint64_t> blocksFormed_{0}, blocksSubmitted_{0};
     std::atomic<std::uint64_t> blocksSkipped_{0}, blockExceptions_{0};
-    std::atomic<std::uint64_t> droppedDisabled_{0}, droppedQueueFull_{0};
+    std::atomic<std::uint64_t> disabledGlobal_{0}, disabledCardRange_{0}, disabledChannelMask_{0};
+    std::atomic<std::uint64_t> disabledWorker_{0}, disabledClear_{0};
+    std::atomic<std::uint32_t> observedSlotMask_{0}; // 1 bit per seen listener slot, active measurement
+    std::atomic<std::uint64_t> droppedQueueFull_{0};
     std::atomic<std::uint64_t> droppedQueueBusy_{0};
     std::atomic<std::uint64_t> droppedStopping_{0}, droppedInvalidFrame_{0};
     std::atomic<std::uint64_t> droppedStaleSession_{0}, droppedServiceNotReady_{0};

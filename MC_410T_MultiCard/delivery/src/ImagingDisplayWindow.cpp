@@ -127,6 +127,8 @@ void ImagingDisplayWindow::buildUi()
 
     m_lblStatus = new QLabel("就绪", this);
     m_lblStatus->setStyleSheet("color: #888888; background: transparent; padding: 2px 8px;");
+    m_lblStatus->setObjectName(QStringLiteral("ringImagingStatus"));
+    m_lblStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     root->addWidget(m_lblStatus);
 
     // 右键菜单动作（每个图像区独立）
@@ -339,6 +341,12 @@ QImage ImagingDisplayWindow::renderFrame(const float *buf, int dn, double lo, do
     return img;
 }
 
+void ImagingDisplayWindow::setRingStatus(const QString& status)
+{
+    m_lblStatus->setText(status);
+    m_lblStatus->setToolTip(status);
+}
+
 void ImagingDisplayWindow::applyRingFrame(std::shared_ptr<std::vector<float>> frame,
                                           int nx, int frameIdx,
                                           const QImage &img1, const QImage &img2)
@@ -355,7 +363,7 @@ void ImagingDisplayWindow::applyRingFrame(std::shared_ptr<std::vector<float>> fr
 
     const bool sizeChanged = (nx != m_lastDn);
     m_lastDn = nx;
-    m_lastSeq = frameIdx;   // 与主窗口相同的“圈末/超时重置后重新计数”序号
+    m_lastSeq = frameIdx;   // 预览缓存身份，不代表重建块数。
     // 掩膜 LUT 与帧尺寸失配（如快照路径未先经 displayMaskForFrame）时按当前
     // spacing/半径重建，保证右键重绘/后续捕获与新帧尺寸一致。
     if (m_mask && m_mask->nx != nx)
@@ -368,7 +376,6 @@ void ImagingDisplayWindow::applyRingFrame(std::shared_ptr<std::vector<float>> fr
     }
     m_bar1->setRange(m_range1.lower, m_range1.upper);
     m_bar2->setRange(m_range2.lower, m_range2.upper);
-    if (m_lblStatus) m_lblStatus->setText(QString("第 %1 帧").arg(frameIdx));
     syncBarHeights();
 }
 

@@ -169,7 +169,12 @@ private:
     void saveReconImage(const QImage &image, const QString &tag); // 实时重建图像 PNG 保存
     void applyAutoSaveCommitToUi(const AutoSaveCommit& commit);
     void queueAutoSaveFailure(const AutoSaveCommit& commit, NetworkController *source);
-    void updateRingImagingStatus(); // 环形模式成像运行状态反馈（当前块脉冲数，主线程调用）
+    void updateRingImagingStatus(); // 主面板和弹窗共用实际重建进度
+    void setRingImagingStatusText(const QString& status);
+    bool imagingConfigLocked() const;
+    void syncImagingConfigAccess();
+    QJsonObject ringInputChannels() const;
+    QString ringInputWarning() const;
     // targetSourceKind: "explicit_target_ips" 或 "config_ack_discovery"
     void startListeningWithIPs(const QVector<QString>& onlineIPs,
                                const QString& targetSourceKind); // 发现/显式目标完成后：创建 controller 并启动监听（主线程）

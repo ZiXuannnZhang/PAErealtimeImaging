@@ -190,6 +190,15 @@ public:
     bool isRunning()   const { return m_running; }
     bool isSaving()    const;
     int  activeCards() const { return m_config.nCards; }
+    // Owner thread only. Slots are ordered exactly as the current receiver's
+    // targets; not a count of responders, a saved preference or an IP suffix.
+    // Zero means no authoritative topology (including a backend restart).
+    int activePaimageSlots() const {
+        if (!m_running || !m_paimage || m_paimageStopPending || m_paimageConfigDrain ||
+            m_config.targetIPs.empty() || m_targetIPs.size() != m_config.nCards ||
+            m_targetIPs.size() != static_cast<int>(m_processors.size())) return 0;
+        return static_cast<int>(m_targetIPs.size());
+    }
     const AcqConfig& config() const { return m_config; }
     QString diagnosticRunId() const { return m_paimageRunId; }
     QString diagnosticRunDirectory() const { return m_paimageTracePath; }

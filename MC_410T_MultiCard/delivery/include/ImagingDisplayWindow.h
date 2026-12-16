@@ -63,9 +63,10 @@ public:
     std::shared_ptr<const DisplayMask> displayMaskForFrame(int nx);
 
     // 后台转换完成后的回投入口（仅 UI 线程调用）：保存数据缓存并贴图。
-    // frameIdx 与主窗口“输出 x 帧”一致（圈末/超时重置后重新计数）
+    // frameIdx 只用于显示缓存和 PNG 序号，重建进度由 MainWindow 独立发布。
     void applyRingFrame(std::shared_ptr<std::vector<float>> frame, int nx, int frameIdx,
                         const QImage &img1, const QImage &img2);
+    void setRingStatus(const QString& status);
     int lastSeq() const { return m_lastSeq; }
     // 按当前色标范围（m_range1/2）将窗口两幅图像渲染为 1600×1600 ARGB32 并保存 PNG
     bool saveWindowPngs(const QString &dir, const QString &suffix, int seq) const;

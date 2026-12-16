@@ -40,7 +40,10 @@ public:
     void sysDelayPerChannel(int out[8][2]) const;   // 每通道双波长延时截断（[通道][波长]）
     bool applyConfig(QString *error = nullptr); // 自动联动传入 error 时不弹出模态窗口
     bool applyMotorScanDirection(bool ccw, QString *error);
-    void setMeasurementConfigFrozen(bool frozen) { m_measurementConfigFrozen = frozen; }
+    void setMeasurementConfigFrozen(bool frozen);
+    quint32 draftChannelMask() const;
+    quint32 acceptedChannelMask() const { return m_acceptedChannels; }
+    bool hasPendingMeasurementConfig() const { return m_measurementConfigPending; }
     bool prepareMeasurement(QString *error);
 
     // 物理轮次启动策略控件当前值（Session B；持久化见 RoundPolicySettings）
@@ -56,7 +59,7 @@ public:
     // 也经由此处取得同一份持久化值；无历史键时回退出厂默认。
     static frontend_filter::Config loadFrontendFilterDefaults();
     static RingVideoConfig loadVideoRecordDefaults();
-    void setVideoSettingsOnly(bool videoOnly);
+    void setEditingLocked(bool locked);
 
     // ══ 电机参数联动（LabVIEW → 本程序，只读消费端见 MotorScanLinkage）══
     // 联动状态行（“电机联动”标签文本；未联动/已联动/拒绝原因）。
@@ -172,6 +175,8 @@ private:
     std::optional<MeasurementConfig> m_requestedMeasurementConfig;
     bool m_measurementConfigFrozen = false;
     bool m_measurementConfigPending = false;
+    quint32 m_acceptedChannels = 0;
+    QLabel *m_channelNotice = nullptr;
 public slots:
     void reject() override;
 private:
@@ -185,9 +190,6 @@ private:
     QComboBox *m_cmbVideoFps = nullptr;
     RingVideoConfig m_videoRecordAccepted;
     QTabWidget *m_configTabs = nullptr;
-    QWidget *m_reconPage = nullptr;
-    QGroupBox *m_videoSettingsGroup = nullptr;
-    bool m_videoSettingsOnly = false;
     QLineEdit       *m_edtSosRadii;    // 分层声速边界 [mm]（空/0=单一声速，多个用逗号分隔）
     QLineEdit       *m_edtSosSpeeds;   // 各层声速 [m/s]（元素数=边界数+1，逗号分隔）
     QSpinBox        *m_spnMaskLen;

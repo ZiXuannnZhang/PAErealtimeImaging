@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
+#include <cstdint>
 
 // ============================================================
 // ChannelNaming  通道下标 ↔ (卡序号, 通道 A/B) 的唯一换算
@@ -46,6 +48,29 @@ inline QString channelShortName(int index)
     return QStringLiteral("%1-%2")
         .arg(channelCardNumber(index))
         .arg(channelLetter(index));
+}
+
+// Only the first four listener slots feed Ring. A slot identifies an A/B
+// input pair; it never certifies that either signal was received.
+inline std::uint32_t addressableMask(int slotsCount) noexcept
+{
+    return slotsCount <= 0 ? 0u : slotsCount >= 4 ? 0xffu : (1u << (2 * slotsCount)) - 1u;
+}
+
+inline std::uint32_t selectionMask(const int (&selected)[8]) noexcept
+{
+    std::uint32_t mask = 0;
+    for (int i = 0; i < 8; ++i)
+        if (selected[i]) mask |= 1u << i;
+    return mask;
+}
+
+inline QString maskNames(std::uint32_t mask)
+{
+    QStringList names;
+    for (int i = 0; i < 8; ++i)
+        if (mask & (1u << i)) names << channelShortName(i);
+    return names.join(QStringLiteral("、"));
 }
 
 }  // namespace ChannelNaming
