@@ -2,7 +2,15 @@
 
 > 实现分支更新时间：2026-12-16（UTC+8）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
 
-## 本地候选：环形成像旁路与状态反馈（2026-12-16，UTC+8）
+## 本地候选：原始测量与环形成像解耦（2026-12-16，UTC+8）
+
+- 基线 `7f02b69f313db740fdd891406b1f644af2166cf7`；实现分支 `codex/raw-measurement-imaging-split-20261216`。按下“开始测量”只准备采集预设和下发原始 CONFIG/START；无需访问成像对话框、标定或 ImagingSvc。原 `RingConfigDialog/Defaults` 键、A/B 文件格式和源侧同步分圈绑定不变。
+- 每次 raw START 冻结预设总 A-line `A`、启用数 `C`、`L=A/C`、每轮控制数 `K`、Count/Timeout、监听槽顺序和实际采样。独立的有效触发数 `n` 不计入 `K`，不能把 `L` 当作实际圈长/完整性；Count 关闭时仍可采集/保存超额数据。普通成像 Apply、模式切换不修改后续采集。改变分圈/启动过滤须用“应用为下次采集预设”明确确认；“设为默认”若涉及采集参数也须确认，仅写下次启动使用的既有 INI。
+- 兼容的同数量通道换选和成像参数在撤勾、应用、重勾之后，由匹配服务就绪和下一源 `RoundStarted` 入场。前端克隆携实际使用的滤波系数版本；旧代、旧会话、已开始轮的后缀不会升级为新订阅。FBP 保持同实例 CONFIG/START 回执，不改 DAS 数学或接口。失配只拒绝成像，不修改原始目录、保存请求或自动换槽。
+- STOP 成功是本机输入栅栏，不是硬件停机或已落盘。已入队的原始 A/B 由写线程排水并回执，已停会话不再由空闲轮询触发 Timeout。STOP 发送失败保留同一会话、前端和录像，诊断保留潜在中断；不伪造轮末。上一录像只能在截止前收到属于自身的终帧，不能靠迟到输出新开录像或换目录。
+- Windows UDP 回环双判据：基线实际程序路径与候选均跑单/双卡、K=0/1/3、Count/Timeout、慢卡、重复和单包缺失。五个案例 64 份 A/B 文件逐字节相同，独立核对归属、列顺序、缺包填零与写回回执。快速续测时的旧目录差异仅由基线 STOP 后伪 Timeout 导致；候选没有这次目录分配。参见同目录测试 `compare_raw_replay_oracle.py`。
+
+## 上一候选：环形成像旁路与状态反馈（2026-12-16，UTC+8）
 
 **范围**：隔离分支 `codex/ring-preview-status-20261214-fix`，基线 `b01e6e523d1a331c91313a44ffdfe6d91b7806ac`。实现 `f6e7e15`，拒绝样本来源与测试补正 `7be62b6dcb7aec369d2bacca8b7b543f9fabd64b`，`MC_410T_MultiCard` 子树 `424f03f490b79cf65c840fdfcb639816790cf38b`。随后仅调整测试 `3473d122e45f8b6787978e526d7fdc09775a9fee`，对应子树 `bc08e9777caad5a329b5c61cfff9ce5cc8e47eb5`，产品源码未变。本地源码候选，不是实机验收包。
 
