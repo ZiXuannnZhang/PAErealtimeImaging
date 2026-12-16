@@ -888,6 +888,26 @@ public:
             window.m_cmbImagingMode->setCurrentIndex(1);
             constexpr int durationNs = 6000;
             widget<QLineEdit>(window, "edtDataTime")->setText(QString::number(durationNs));
+            // Save the unavailable path before checking live imaging. Saving
+            // defaults is not Apply, and a checked service forbids this edit.
+            window.ensureRingConfigDialog();
+            auto& dialog = *window.m_ringConfigDialog;
+            dialog.setAcquisitionParams(4, durationNs);
+            const auto calibrationFile = save.filePath("fbp-calibration.json");
+            auto* calibrationInput = widget<QLineEdit>(dialog, "ringFbpCalibrationFile");
+            widget<QComboBox>(dialog, "ringReconAlgorithm")->setCurrentIndex(1);
+            calibrationInput->setText(calibrationFile);
+            const auto buttons = dialog.findChildren<QPushButton*>();
+            const auto saveDefault = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto* button) {
+                return button->text() == QStringLiteral("设为默认");
+            });
+            check(saveDefault != buttons.cend() && (*saveDefault)->isEnabled() &&
+                  !QFile::exists(calibrationFile), "unchecked edit with unavailable calibration");
+            (*saveDefault)->click();
+            check(QSettings(paimageSettingsPath(), QSettings::IniFormat)
+                      .value("RingConfigDialog/Defaults/exactFbpCalibration").toString() == calibrationFile,
+                  "defaults preserve the operator's unavailable calibration path");
+            dialog.reject();
             window.m_chkRealtimeImaging->setChecked(true);
             waitFor([&]{ return window.m_imagingServiceReady.load(); }, "Ring service ready");
             const auto cfg = controller.ringConfig();
@@ -1074,10 +1094,7 @@ public:
             check(QDir(timeoutWhileSaving.path()).entryList({"*.png"}, QDir::Files).size() == 2,
                   "Timeout pair kept its original target through listener changes");
 
-            auto& dialog = *window.m_ringConfigDialog;
-            auto* calibrationInput = widget<QLineEdit>(dialog, "ringFbpCalibrationFile");
             widget<QComboBox>(dialog, "ringReconAlgorithm")->setCurrentIndex(1);
-            const auto calibrationFile = save.filePath("fbp-calibration.json");
             RingFbpSettings fileOffsets;
             fileOffsets.angleOffset[0] = 1.5;
             fileOffsets.delayOffset[0][1] = .25;
@@ -1196,15 +1213,13 @@ public:
                 if (pass == 2) {
                     check(QFile::remove(calibrationFile) && controller.m_fbpSettings.angleOffset[0] == 1.5,
                           "resident service keeps the loaded snapshot until applying again");
-                    const auto buttons = dialog.findChildren<QPushButton*>();
-                    const auto saveDefault = std::find_if(buttons.cbegin(), buttons.cend(), [](const auto* button) {
-                        return button->text() == QStringLiteral("设为默认");
-                    });
-                    check(saveDefault != buttons.cend(), "find the save defaults button");
+                    check(!(*saveDefault)->isEnabled(), "checked service cannot edit defaults");
+                    calibrationInput->clear();
                     (*saveDefault)->click();
-                    const QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
-                    check(settings.value("RingConfigDialog/Defaults/exactFbpCalibration").toString() == calibrationFile,
-                          "defaults preserve the operator's unavailable calibration path");
+                    check(QSettings(paimageSettingsPath(), QSettings::IniFormat)
+                              .value("RingConfigDialog/Defaults/exactFbpCalibration").toString() == calibrationFile,
+                          "a disabled save cannot overwrite the operator's calibration path");
+                    calibrationInput->setText(calibrationFile);
                 }
                 const int starts = controller.m_testSvcStarts;
                 const auto oldRounds = completed.size();
