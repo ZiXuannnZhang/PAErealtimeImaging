@@ -57,6 +57,7 @@ struct PhysicalRoundClassification {
     std::uint64_t controlsRemaining = 0;
     PhysicalRoundPolicy policy; // retained on bounded cache hits
     std::uint64_t imagingTriggerLimit = 0; // as classified, not part of raw policy
+    bool startupUnresolved = false;        // attribution-only old tail in unfinished K phase
 };
 
 struct PhysicalRoundEvent {
@@ -141,8 +142,9 @@ public:
 
     // Known old ingress is not a new physical event. Publish its bounded
     // identity for other cards, with no logical index unless already known.
-    PhysicalRoundClassification bindKnownOldTail(PhysicalRoundClassification old,
-                                                 bool preserveCachedIdentity = false);
+    PhysicalRoundClassification bindKnownOldTail(PhysicalRoundClassification old);
+    std::optional<PhysicalRoundClassification> cachedClassification(std::uint64_t session,
+                                                                     std::uint16_t triggerSeq) const;
     void beginSession(std::uint64_t measurementSession);
     void endSession();
     // Whole policy transaction. An empty round can use it immediately; a

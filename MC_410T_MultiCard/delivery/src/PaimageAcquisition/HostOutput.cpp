@@ -275,7 +275,9 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
         t.round=old;t.policy=event.policy;t.deadline=cutoff+kSaveTailGraceNs;
         t.generation=saveSessionResolver_ ? saveSessionResolver_(old.measurementSession,old.roundGeneration) : 0;
         const bool healthy = !sourceSaveRequest_ || !sourceSaveRequest_->cards[c].fault.load();
-        const bool knownOld=a.round==old && a.ingress && a.first>0 && a.first<=cutoff;
+        // The idle interval is half-open: a fresh first ingress at the
+        // threshold belongs to the new round, not to an old writer tail.
+        const bool knownOld=a.round==old && a.ingress && a.first>0 && a.first<cutoff;
         if (knownOld) {
             t.active=a; // identity even during K or with no writer
             if (a.trigger) {
@@ -284,6 +286,7 @@ void HostOutput::beginTailSeals(const PhysicalRoundEvent& event){
                 bound.roundGeneration=old.roundGeneration;
                 bound.triggerSeq=*a.trigger;
                 bound.policy=event.policy;
+                bound.startupUnresolved=preBoundarySnapshot_.currentStartupFilteredCount<event.policy.startupControls;
                 normalizer_->bindKnownOldTail(bound);
             }
         }
@@ -474,6 +477,7 @@ void HostOutput::card(Frame f){
     if(!f)return;
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     PhysicalRoundClassification classification;
+    bool preBoundaryLate=false, unknownStartup=false;
     if(normalizer_){
         preBoundarySnapshot_=normalizer_->snapshot();
         boundaryObservedNs_ = f->closed > 0 ? f->closed : normalizationTime(f);
@@ -501,15 +505,23 @@ void HostOutput::card(Frame f){
                 old.hasLastDistinctTrigger && old.timeoutResetNs>0 && observed>old.lastDistinctTriggerTimeNs &&
                 observed-old.lastDistinctTriggerTimeNs>=old.timeoutResetNs;
             const bool matchesOld=afterOldCutoff && std::any_of(activeAssemblies_.cbegin(),activeAssemblies_.cend(),
-                [&](const auto& a){return a.round==oldId && a.ingress && a.first>0 &&
-                    a.first-old.lastDistinctTriggerTimeNs<=old.timeoutResetNs &&
+                [&](const auto& a){return a.round==oldId && a.ingress && a.ingress!=f->firstIngressId &&
+                    a.first>0 && a.first-old.lastDistinctTriggerTimeNs<old.timeoutResetNs &&
                     a.trigger && *a.trigger==f->trigger;});
             if (matchesOld) {
-                classification.measurementSession=oldId.measurementSession;
-                classification.roundGeneration=oldId.roundGeneration;
-                classification.triggerSeq=f->trigger;
-                classification.policy=old.policy;
-                classification=normalizer_->bindKnownOldTail(classification,true);
+                preBoundaryLate=true;
+                if (auto cached=normalizer_->cachedClassification(f->measurementSession,f->trigger))
+                    classification=*cached;
+                else {
+                    // Quarantine this particular late card only. A genuine old
+                    // card can still complete BEFORE Timeout and must consume
+                    // its original K/scan slot, not inherit a guess from here.
+                    classification.measurementSession=oldId.measurementSession;
+                    classification.roundGeneration=oldId.roundGeneration;
+                    classification.triggerSeq=f->trigger;
+                    classification.policy=old.policy;
+                    unknownStartup=old.currentStartupFilteredCount<old.startupFilterTriggerCount;
+                }
             } else {
                 classification=normalizer_->classify(f->measurementSession,f->trigger,
                                                     observed,ringImagingTriggerLimit_);
@@ -533,6 +545,15 @@ void HostOutput::card(Frame f){
         const bool token=t.matches(f);
         const bool oldControl=classification.roundGeneration==t.round.roundGeneration &&
                               classification.decision==PhysicalTriggerDecision::OperationalStartupControl;
+        if (unknownStartup || classification.startupUnresolved ||
+            (preBoundaryLate && classification.decision==PhysicalTriggerDecision::OperationalStartupControl)) {
+            if ((unknownStartup || classification.startupUnresolved) && sourceSaveRequest_)
+                reportSaveTail({classification.measurementSession,classification.roundGeneration},
+                f->trigger,f->card,SaveTailOutcome::UnverifiedRound);
+            auto& active=activeAssemblies_[f->card];
+            if (active.session==f->measurementSession && active.ingress==f->firstIngressId && active.first==f->first) active={};
+            return;
+        }
         if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl && (!token || oldControl)){
             const RoundIdentity control{classification.measurementSession,classification.roundGeneration};
             closeCountBefore(f->card,control);
@@ -593,7 +614,7 @@ void HostOutput::card(Frame f){
             finishFailedBoundary();
             return;
         }
-    }else if(!recoveringCount && (staleCached || (classification.measurementSession==timeoutSession_ && classification.roundGeneration<timeoutGeneration_))){
+    }else if(!recoveringCount && (preBoundaryLate || staleCached || (classification.measurementSession==timeoutSession_ && classification.roundGeneration<timeoutGeneration_))){
         converter_.tagSaveOverride(f,session,classification.roundGeneration,saveGeneration,true);
     }
     if(tail.waiting && classification.roundGeneration>tail.round.roundGeneration &&
@@ -602,8 +623,10 @@ void HostOutput::card(Frame f){
         tail.waiting=false;sealCard(card,tail.round);
     }
     const RoundIdentity round{session, classification.roundGeneration};
-    if (classification.decision == PhysicalTriggerDecision::LogicalScan && cardSaveRounds_[card] < round)
-        cardSaveRounds_[card] = round;
+    if (classification.decision == PhysicalTriggerDecision::LogicalScan &&
+        classification.logicalTriggerIndex>=0 && !preBoundaryLate && !staleCached &&
+        (session!=timeoutSession_ || classification.roundGeneration>=timeoutGeneration_) &&
+        cardSaveRounds_[card]<round) cardSaveRounds_[card]=round;
     // Publication contract: classification, save generation and any save
     // override are all tagged before this enqueue. SourceCore delivers each
     // card before publishing the corresponding sync group (also on startup).
@@ -641,7 +664,9 @@ void HostOutput::sync(std::uint16_t trigger,const std::vector<Frame>& frames,boo
                 converter_.tagNormalization(f,*existing);
             }
             const auto& classification=*existing;
-            if(classification.decision==PhysicalTriggerDecision::OperationalStartupControl)filter=true;
+            // An attribution-only old identity is never a logical imaging
+            // column. This also covers a pre-watermark, quarantined late card.
+            if(classification.logicalTriggerIndex<0)filter=true;
             if(classification.measurementSession==timeoutSession_ &&
                classification.roundGeneration<timeoutGeneration_)filter=true;
             if ((classification.imagingTriggerLimit || classification.policy.disableCount) &&

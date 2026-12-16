@@ -162,12 +162,17 @@ std::optional<PhysicalRoundClassification> PhysicalRoundNormalizer::cachedClassi
     return {};
 }
 
-PhysicalRoundClassification PhysicalRoundNormalizer::bindKnownOldTail(
-    PhysicalRoundClassification old, bool preserveCachedIdentity) {
+std::optional<PhysicalRoundClassification> PhysicalRoundNormalizer::cachedClassification(
+    std::uint64_t session, std::uint16_t triggerSeq) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cachedClassificationLocked(session,triggerSeq);
+}
+
+PhysicalRoundClassification PhysicalRoundNormalizer::bindKnownOldTail(PhysicalRoundClassification old) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto cached=cachedClassificationLocked(old.measurementSession,old.triggerSeq);
-    if (cached && (preserveCachedIdentity || cached->roundGeneration==old.roundGeneration)) return *cached;
-    if (!cached && old.measurementSession==measurementSession_ && old.roundGeneration<=roundGeneration_) {
+    if (cached && cached->roundGeneration==old.roundGeneration) return *cached;
+    if (!cached && old.measurementSession==measurementSession_ && old.roundGeneration<roundGeneration_) {
         recentDecisions_.push_back({old.measurementSession,old.roundGeneration,old.triggerSeq,old});
         trimCacheLocked();
     }

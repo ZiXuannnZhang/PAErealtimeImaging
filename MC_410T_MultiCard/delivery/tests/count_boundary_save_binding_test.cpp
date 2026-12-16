@@ -1059,6 +1059,68 @@ int main(int argc, char** argv)
               hasSize(dataFile(QDir(root.path()).filePath("_late/session-6010-round-0"),1,"classify-tail"),32),
               "classify old-tail official and quarantine remain separate");
     }
+    // Exact deadline is the first instant of the new round for a new seq.
+    // Include the current frame's assembly notification so self-matching at
+    // the cutoff cannot silently consume its own new start.
+    for(int delta : {-1,0,1}) {
+        QTemporaryDir root;FileSaver s(0);AcqConfig c;c.acqTimeNs=64;
+        DataProcessor p(0,nullptr,nullptr,c);
+        HostOutput out(32,50,{&p},{&s},nullptr,nullptr,8,{},1.0,0,true);
+        out.beginSession(6011);out.start();
+        const auto req=out.startSaving(root.path(),100,"cutoff");
+        check(until([&]{return out.savingApplied(req);}),"cutoff writer");
+        out.card(makeFrame(6011,0,9,1000000000,1));
+        check(!out.stageRoundPolicy({4,0,true,0,17,4,1}),"cutoff pending next policy");
+        const auto at=2000000000LL+delta;
+        auto frame=std::const_pointer_cast<CardFrame>(makeFrame(6011,0,10,at,2));
+        frame->firstIngressId=13;
+        out.assemblyStarted(0,6011,13,at,10);out.card(frame);out.sync(10,{frame},false);
+        const auto after=out.normalizerSnapshot();
+        check(after.roundGeneration==std::uint64_t(delta>=0) &&
+              after.currentLogicalDistinctCount==std::uint64_t(delta<0?2:1),
+              "T-1 old; T and T+1 recognize a true new first distinct");
+        const auto stop=out.stopSaving();
+        check(until([&]{return out.savingApplied(stop);}),"cutoff writer drained");
+        out.stop();
+        check(hasSize(dataFile(root.path(),0,"cutoff"),delta<0?64:32),
+              "cutoff attribution agrees with old official columns");
+        check(QFile::exists(QDir(root.path()).filePath("Card1_ChA_cutoff_001.dat"))==(delta>=0),
+              "new deadline column persists under the new round only");
+    }
+    // Another card arrives late before Timeout; the actual pre-cutoff
+    // packet then completes while the old round is still open. Check K
+    // and old logical variants, with observable official vs late files.
+    for (bool oldK : {false,true}) {
+        QTemporaryDir root;FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
+        DataProcessor p0(0,nullptr,nullptr,c),p1(1,nullptr,nullptr,c);
+        HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,oldK?3:0,true);
+        out.beginSession(6012);out.start();
+        const auto req=out.startSaving(root.path(),100,"before-timeout");
+        check(until([&]{return out.savingApplied(req);}),"before-timeout writer");
+        out.card(makeFrame(6012,0,9,1000000000,1));
+        out.assemblyStarted(0,6012,12,1900000000,10);
+        const auto late=makeFrame(6012,1,10,2010000000,5);
+        out.card(late);
+        auto soon=std::const_pointer_cast<CardFrame>(makeFrame(6012,0,10,1900000000,2));
+        soon->firstIngressId=12;soon->closed=2020000000;
+        out.card(soon);out.sync(10,{soon,late},false);
+        const auto active=out.normalizerSnapshot();
+        check(active.roundGeneration==0 && active.currentStartupFilteredCount==std::uint64_t(oldK?2:0) &&
+              active.currentLogicalDistinctCount==std::uint64_t(oldK?0:2) && active.lastDistinctTriggerTimeNs==1900000000,
+              "pre-Timeout late frame did not cache a fake logical decision; real old card consumes K/n");
+        const auto stop=out.stopSaving();
+        check(until([&]{return out.savingApplied(stop);}),"before-timeout writer drained");
+        out.stop();
+        if (oldK)
+            check(s0.acceptedCount()==0 && s1.acceptedCount()==0 &&
+                  !QFile::exists(dataFile(root.path(),0,"before-timeout")),
+                  "neither unverified late K nor actual old control is written as a waveform");
+        else
+            check(hasSize(dataFile(root.path(),0,"before-timeout"),64) &&
+                  !QFile::exists(dataFile(root.path(),1,"before-timeout")) &&
+                  hasSize(dataFile(QDir(root.path()).filePath("_late/session-6012-round-0"),1,"before-timeout"),32),
+                  "actual old logical column remains official, unindexed late column stays isolated");
+    }
     // T1-K: an ingress token also owns an old identity when that card never
     // delivered an old logical column; writer eligibility stays separate.
     {
@@ -1070,11 +1132,13 @@ int main(int argc, char** argv)
         const auto gen=out.startSaving(root.path(),100,"old-K");
         check(until([&]{return out.savingApplied(gen);}),"old-K configured");
         out.card(makeFrame(6009,0,10,1000000000,1)); // only K, no saved columns
-        out.assemblyStarted(0,6009,12,1900000000);
+        out.assemblyStarted(0,6009,12,1900000000,20);
         check(!out.stageRoundPolicy({8,0,true,0,15,8,1}),"old-K active");
         check(out.pollPhysicalRoundTimeout(2000000000),"true Timeout in K phase");
         auto old=std::const_pointer_cast<CardFrame>(makeFrame(6009,0,20,1900000000,2));
         old->firstIngressId=12;old->closed=2050000000;
+        out.card(makeFrame(6009,1,10,2010000000,3)); // cached known earliest K
+        out.card(makeFrame(6009,1,20,2020000000,4)); // only old ingress identity, K unfinished
         out.card(old);out.sync(old->trigger,{old},false);
         check(out.normalizerSnapshot().currentPhysicalDistinctCount==0 &&
               out.normalizerSnapshot().policy.revision==15,"old K-phase token does not use new K=0");
