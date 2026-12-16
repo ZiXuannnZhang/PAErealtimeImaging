@@ -15,7 +15,9 @@ int main(){
  require(bypass.tryPush(makeFrame(0,1,1))==ImagingSubmitResult::Disabled,"disabled");bypass.setEnabled(true);
  require(bypass.tryPush(makeFrame(0,1,1))==ImagingSubmitResult::ServiceNotReady,"service not ready");bypass.setServiceReady(true);
  require(bypass.tryPush({})==ImagingSubmitResult::InvalidFrame,"null");require(bypass.tryPush(makeFrame(0,1,1,false))==ImagingSubmitResult::InvalidFrame,"incomplete");
- require(bypass.tryPush(makeFrame(1,1,1))==ImagingSubmitResult::Disabled,"disabled channels");
+ auto excluded=makeFrame(1,1,1);
+ excluded->roundGeneration=47;
+ require(bypass.tryPush(excluded)==ImagingSubmitResult::Disabled,"disabled channels");
  require(bypass.tryPush(makeFrame(7,1,1))==ImagingSubmitResult::Disabled,"out-of-range slot");
  const auto before=bypass.snapshot();
  require(before.disabledGlobal==1 && before.disabledChannelMask==1 && before.disabledCardRange==1 &&
@@ -35,7 +37,11 @@ int main(){
          "clear cause must not masquerade as input rejection");
  require(bypass.snapshot().observedSlotMask==1,"new session retained old slots");
  bypass.beginSession(12);
- require(!bypass.snapshot().observedSlotMask,"session failed to reset observed slots");
+ const auto later=bypass.snapshot();
+ require(!later.observedSlotMask,"session failed to reset observed slots");
+ require(later.activeSession==12 && later.lastChannelMask.measurementSession==1 &&
+         later.lastChannelMask.roundGeneration==47 && later.disabledChannelMask==1,
+         "previous-session rejection attributed to current session");
  bypass.setServiceReady(false);require(bypass.tryPush(makeFrame(0,16,11))==ImagingSubmitResult::ServiceNotReady,"service stopped");
  {std::lock_guard<std::mutex> lock(mutex);release=true;}cv.notify_all();require(until([&]{return processed.load()==1;}),"in flight");bypass.stop();
  require(bypass.tryPush(makeFrame(0,17,11))==ImagingSubmitResult::Stopping,"stopping");const auto s=bypass.snapshot();

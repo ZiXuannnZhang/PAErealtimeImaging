@@ -3445,7 +3445,9 @@ void MainWindow::onUpdateStatistics()
         if (auto *recorder = DiagnosticRecorder::instance()) {
             const auto decision = [](const ImagingBypass::InputDecision& d) {
                 if (d.cardId < 0) return QJsonObject{};
-                return QJsonObject{{"cardId", d.cardId}, {"mask", int(d.channelMask)},
+                return QJsonObject{{"measurementSession", QString::number(d.measurementSession)},
+                                   {"roundGeneration", QString::number(d.roundGeneration)},
+                                   {"cardId", d.cardId}, {"mask", int(d.channelMask)},
                                    {"enabled", d.enabled}, {"serviceReady", d.serviceReady}};
             };
             RingBlockAssembler::Snapshot assembly;
@@ -3465,6 +3467,7 @@ void MainWindow::onUpdateStatistics()
                  {QStringLiteral("processed"), QString::number(s.processed)},
                  {QStringLiteral("processFailed"), QString::number(s.processFailed)},
                  {QStringLiteral("dropDisabled"), QString::number(s.droppedDisabled)},
+                 {"disabledCounterScope", "bypass_lifetime"},
                  {"dropDisabledGlobal", QString::number(s.disabledGlobal)},
                  {"dropDisabledCardRange", QString::number(s.disabledCardRange)},
                  {"dropDisabledChannelMask", QString::number(s.disabledChannelMask)},

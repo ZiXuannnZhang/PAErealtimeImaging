@@ -136,10 +136,15 @@ ImagingSubmitResult ImagingBypass::tryPush(const TriggerGroupConstPtr &frame) no
         return result;
     };
     auto disabled = [this, begin, &frame](std::atomic<std::uint64_t>& reason,
-                                         std::atomic<std::uint64_t>& sample, std::uint32_t gate) {
-        // Zero is reserved for "never rejected"; cardId is known nonnegative.
-        sample.store(((std::uint64_t(frame->cardId) + 1u) << 32) | gate, std::memory_order_relaxed);
-        reason.fetch_add(1, std::memory_order_relaxed);
+                                         InputDecision& sample, std::uint32_t gate) {
+        {
+            // The last rejection may predate the snapshot's active session.
+            // Keep the source identity with the gate that rejected it.
+            const std::lock_guard<std::mutex> lock(decisionMutex_);
+            sample = {frame->cardId, gate & kChannels, bool(gate & kEnabled), bool(gate & kReady),
+                      frame->measurementSession, frame->roundGeneration};
+            reason.fetch_add(1, std::memory_order_relaxed);
+        }
         updateMax(maxSubmitNs_, elapsedNs(begin));
         return ImagingSubmitResult::Disabled;
     };
@@ -275,8 +280,15 @@ ImagingBypass::Snapshot ImagingBypass::snapshot() const noexcept
     s.processed=processed_.load();s.processFailed=processFailed_.load();
     s.blocksFormed=blocksFormed_.load();s.blocksSubmitted=blocksSubmitted_.load();
     s.blocksSkipped=blocksSkipped_.load();s.blockExceptions=blockExceptions_.load();
-    s.disabledGlobal=disabledGlobal_.load();s.disabledCardRange=disabledCardRange_.load();
-    s.disabledChannelMask=disabledChannelMask_.load();
+    {
+        const std::lock_guard<std::mutex> lock(decisionMutex_);
+        s.disabledGlobal = disabledGlobal_.load();
+        s.disabledCardRange = disabledCardRange_.load();
+        s.disabledChannelMask = disabledChannelMask_.load();
+        s.lastGlobal = lastGlobal_;
+        s.lastCardRange = lastCardRange_;
+        s.lastChannelMask = lastChannelMask_;
+    }
     s.disabledWorker=disabledWorker_.load();s.disabledClear=disabledClear_.load();
     s.droppedDisabled=s.disabledGlobal+s.disabledCardRange+s.disabledChannelMask+
                       s.disabledWorker+s.disabledClear;
@@ -285,14 +297,6 @@ ImagingBypass::Snapshot ImagingBypass::snapshot() const noexcept
     s.enabled = gate & kEnabled;
     s.serviceReady = gate & kReady;
     s.observedSlotMask = observedSlotMask_.load();
-    const auto decision = [](std::uint64_t word) {
-        if (!word) return InputDecision{};
-        return InputDecision{int((word >> 32) - 1), std::uint32_t(word) & kChannels,
-                             bool(word & kEnabled), bool(word & kReady)};
-    };
-    s.lastGlobal = decision(lastGlobal_.load());
-    s.lastCardRange = decision(lastCardRange_.load());
-    s.lastChannelMask = decision(lastChannelMask_.load());
     s.droppedQueueFull=droppedQueueFull_.load();
     s.droppedQueueBusy=droppedQueueBusy_.load();
     s.droppedStopping=droppedStopping_.load();s.droppedInvalidFrame=droppedInvalidFrame_.load();

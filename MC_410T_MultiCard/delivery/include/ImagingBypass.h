@@ -38,6 +38,7 @@ public:
         int cardId = -1; // no sample yet
         std::uint32_t channelMask = 0;
         bool enabled = false, serviceReady = false;
+        std::uint64_t measurementSession = 0, roundGeneration = 0;
     };
     struct Snapshot {
         std::uint64_t attempts = 0;
@@ -114,7 +115,9 @@ private:
     // all other bits, including channel updates concurrent with READY/stop.
     static constexpr std::uint32_t kChannels = 0xffu, kEnabled = 1u << 8, kReady = 1u << 9;
     std::atomic<std::uint32_t> gate_{0};
-    std::atomic<std::uint64_t> lastGlobal_{0}, lastCardRange_{0}, lastChannelMask_{0};
+    // Rejected input only. Never acquire the FIFO mutex from this lock.
+    mutable std::mutex decisionMutex_;
+    InputDecision lastGlobal_, lastCardRange_, lastChannelMask_;
     std::thread worker_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{true};

@@ -1490,6 +1490,17 @@ public:
             check(dialog.prepareMeasurement(&error) && controller.ringConfig().enabledChannels[0] &&
                   controller.ringConfig().enabledChannels[1] && !dialog.hasPendingMeasurementConfig(),
                   "accepted channels activated at next measurement only");
+            // Inject a stale controller selection with exactly the same geometry.
+            // No pending flag remains; count-only comparison would miss this.
+            auto stale=controller.ringConfig();
+            stale.enabledChannels[0]=stale.enabledChannels[1]=0;
+            stale.enabledChannels[4]=stale.enabledChannels[5]=1;
+            check(controller.configureRing(stale,controller.ringTimevarConfig(),
+                                           controller.m_ringSysDelayCh,controller.m_fbpSettings) &&
+                  controller.ringConfig().enabledChannels[4] && dialog.prepareMeasurement(&error) &&
+                  controller.ringConfig().enabledChannels[0] && controller.ringConfig().enabledChannels[1] &&
+                  !controller.ringConfig().enabledChannels[4],
+                  "prepare must restore accepted physical slots even when channel counts match");
         }
         std::cout<<"PASS field input: raw pair and "<<(mismatch ? "pending selection" : "both MP4 tracks")<<"\n";
     }
