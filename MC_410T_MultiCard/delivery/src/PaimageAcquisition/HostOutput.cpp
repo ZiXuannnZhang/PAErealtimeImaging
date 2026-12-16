@@ -438,7 +438,10 @@ bool HostOutput::pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     if (!normalizer_) return false;
     preBoundarySnapshot_ = normalizer_->snapshot();
-    const bool result = idleWatermark > 0 && normalizer_->timeoutBoundaryIfIdle(idleWatermark);
+    // Receiver idle watermarks can continue moving after a successful STOP.
+    // A disarmed capture cannot create a new round, directory or video edge.
+    const bool result = captureSession_ && idleWatermark > 0 &&
+                        normalizer_->timeoutBoundaryIfIdle(idleWatermark);
     if (!now) now = idleWatermark;
     finishTailSeals(now, cardWatermarks);
     expireCounts(now,cardWatermarks);

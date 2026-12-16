@@ -26,6 +26,9 @@ public:
     bool configure(int durationNs,int delayA,int delayB);
     bool startMeasurement(std::uint64_t);
     bool stopMeasurement();
+#ifdef MAINWINDOW_START_TEST_SEAM
+    void failNextStopForTest() { failNextStop_ = true; }
+#endif
     void feedback(int card,int type){control_.feedback(card,type);}
     void poll(){
         const auto now = SocketReceiver::now();
@@ -46,5 +49,8 @@ private:
     Settings settings_;TraceWriter* trace_;TimingWriter* timing_;ControlSocket socket_;
     HostOutput output_;SocketReceiver receiver_;ControlState control_;
     bool listening_=false;std::uint64_t session_=0;
+#ifdef MAINWINDOW_START_TEST_SEAM
+    bool failNextStop_ = false;
+#endif
 };
 }

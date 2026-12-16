@@ -20,6 +20,9 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "PaimageAcquisition/SourceCore.h"
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QJsonArray>
+#include <QSet>
 #include <QElapsedTimer>
 #include <QDirIterator>
 #include <QFile>
@@ -94,13 +97,13 @@ static void pump(int milliseconds) {
 
 class LoopbackCard {
 public:
-    LoopbackCard() {
+    explicit LoopbackCard(const char* endpoint = "127.0.0.2") {
         WSADATA winsock{};
         check(WSAStartup(MAKEWORD(2,2), &winsock) == 0, "winsock startup");
         socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         address_.sin_family = AF_INET;
         address_.sin_port = htons(8080);
-        inet_pton(AF_INET, "127.0.0.2", &address_.sin_addr);
+        inet_pton(AF_INET, endpoint, &address_.sin_addr);
         if (bind(socket_, reinterpret_cast<sockaddr*>(&address_), sizeof(address_)) != 0) {
             closesocket(socket_);
             WSACleanup();
@@ -1126,11 +1129,11 @@ public:
             const auto start = [&](int acquisitionNs) {
                 widget<QLineEdit>(window, "edtDataTime")->setText(QString::number(acquisitionNs));
                 window.startListeningWithIPs({"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
-                if (!window.m_isListening || !window.m_netController || !window.m_chkRealtimeImaging->isChecked()) {
+                if (!window.m_isListening || !window.m_netController) {
                     std::cerr << "Listener setup at " << acquisitionNs << " ns, running=" << window.m_isListening
                               << ", imaging checked=" << window.m_chkRealtimeImaging->isChecked() << '\n'
                               << widget<QTextEdit>(window, "txtLog")->toPlainText().right(6500).toStdString() << '\n';
-                    throw std::runtime_error("loopback listener starts with an FBP request");
+                    throw std::runtime_error("loopback listener starts as raw only");
                 }
                 window.m_netController->setStartupFilterTriggerCount(0);
                 if (!window.m_autoSaveEnabled && !window.m_netController->isSaving())
@@ -1140,9 +1143,8 @@ public:
                 const auto delayA = widget<QLineEdit>(window, "edtADelay")->text().toInt();
                 const auto delayB = widget<QLineEdit>(window, "edtBDelay")->text().toInt();
                 window.onStartMeasureClicked();
-                if (acquisitionNs == durationNs)
-                    check(window.m_chkRealtimeImaging->isChecked() && !window.m_btnImagingConfig->isEnabled(),
-                          "measurement freeze must not unlock the imaging parameters during service restart");
+                check(!window.m_chkRealtimeImaging->isChecked() && !controller.hasActiveService(),
+                      "starting raw does not apply or start the staged imaging request");
                 card.expectCommand(paimage::configCommand(acquisitionNs, delayA, delayB));
                 card.send(8000, std::vector<unsigned char>(60));
                 waitFor([&] { return window.m_isMeasuring; }, "measurement really started");
@@ -1225,9 +1227,12 @@ public:
                           "a disabled save cannot overwrite the operator's calibration path");
                     calibrationInput->setText(calibrationFile);
                 }
+                window.m_chkRealtimeImaging->setChecked(false);
+                waitFor([&] { return !controller.hasActiveService(); },"releasing prior imaging request");
                 const int starts = controller.m_testSvcStarts;
                 const auto oldRounds = completed.size();
                 auto pngDirectory = start(durationNs);
+                window.m_chkRealtimeImaging->setChecked(true);
                 check(window.m_measurementRingImagingAvailable.load(), "optional calibration leaves FBP available");
                 waitFor([&] { return controller.m_testSvcStarts > starts && window.m_imagingServiceReady.load(); },
                         "reconfigured FBP service becomes ready before the next round");
@@ -1333,12 +1338,15 @@ public:
             // Repeat with manual saving and an invalid base FBP window.
             widget<QCheckBox>(window, "chkAutoSave")->setChecked(false);
             widget<QLineEdit>(window, "edtSaveDir")->setText(save.filePath("manual"));
+            window.m_chkRealtimeImaging->setChecked(false);
+            waitFor([&] { return !controller.hasActiveService(); },"release before the raw-only case");
             stage(calibrationFile);
             const auto oldRounds = completed.size();
             // 400 acquired samples permit raw saving and DelayCut, but
             // the retained FBP window is too short for either wavelength.
             constexpr int shortAcquisition = 1600;
             const auto rawOnly = start(shortAcquisition);
+            window.m_chkRealtimeImaging->setChecked(true);
             check(rawOnly == QDir(save.filePath("manual/recon_png")) && !window.m_autoSaveEnabled,
                   "the final capture uses the selected manual save directory");
             check(!window.m_measurementRingImagingAvailable.load() && fallback.size() == 1 &&
@@ -1404,17 +1412,22 @@ public:
         card.send(8000,std::vector<unsigned char>(60));
         waitFor([&]{return w.m_isMeasuring;},"raw measurement");
         card.expectCommand(paimage::startCommand());
+        w.ensureRingConfigDialog();
         auto& dialog=*w.m_ringConfigDialog;
-        check(w.m_measurementConfigFrozen && w.m_measurementRingImagingAvailable.load() &&
-              w.m_netController->activePaimageSlots()==1, "committed listener and raw geometry");
+        check(w.m_measurementConfigFrozen && w.m_netController->activePaimageSlots()==1,
+              "committed listener and raw geometry");
         if (mismatch) {
-            // Apply a new channel choice while raw measurement is already active.
-            // A visual draft/next-run choice must not silently relabel this scan.
+            // Reject impossible slots only on the imaging side, then explicitly
+            // accept a same-C selection before the first source boundary.
+            w.m_chkRealtimeImaging->setChecked(true);
+            check(!w.m_chkRealtimeImaging->isChecked() && w.m_isMeasuring &&
+                  w.m_lblImagingStatus->text().contains("3-A") && !controller.hasActiveService(),
+                  "impossible slots do not change source acquisition");
             check(w.m_btnImagingConfig->isEnabled(),"raw scan must not lock parameter button");
             bool edited=false;
             QTimer::singleShot(0,&dialog,[&] {
                 edited = dialog.isVisible() &&
-                    widget<QLabel>(dialog,"ringActiveChannels")->text().contains("3-A");
+                    widget<QLabel>(dialog,"ringActiveChannels")->text().contains(QStringLiteral("下一轮扫描"));
                 for (int c=0; c<8; ++c) {
                     auto* box=widget<QCheckBox>(dialog,qPrintable(QString("ringChannel%1").arg(c)));
                     edited &= box->isEnabled();
@@ -1431,8 +1444,8 @@ public:
             });
             w.m_btnImagingConfig->click();
             check(edited && dialog.acceptedChannelMask()==3 && dialog.draftChannelMask()==3 &&
-                  dialog.hasPendingMeasurementConfig() && controller.ringConfig().enabledChannels[4] &&
-                  !controller.ringConfig().enabledChannels[0] && QSettings(paimageSettingsPath(),QSettings::IniFormat)
+                  dialog.hasPendingMeasurementConfig() && !controller.hasActiveService() &&
+                  QSettings(paimageSettingsPath(),QSettings::IniFormat)
                      .value("RingConfigDialog/Defaults/ch0").toBool(),"accepted vs draft vs live mask");
         }
         if (!first) w.m_chkRealtimeImaging->setChecked(true);
@@ -1462,25 +1475,16 @@ public:
         const auto elapsed=cadence.elapsed();
         waitFor([&]{return w.m_imagingBypass->snapshot().attempts>=std::uint64_t(logical);},"K1 input count");
         w.onUpdateStatistics();
-        if (mismatch) {
-            const auto s=w.m_imagingBypass->snapshot();
-            check(s.accepted==0 && s.disabledChannelMask==std::uint64_t(logical) && !s.disabledGlobal &&
-                  s.lastChannelMask.cardId==0 && s.lastChannelMask.channelMask==48 &&
-                  s.lastChannelMask.enabled && s.lastChannelMask.serviceReady &&
-                  w.m_lblImagingStatus->text().contains("3-A") && w.m_netController->isSaving(),
-                  "diagnose impossible slot without altering capture or mapping");
-        } else {
-            waitFor([&]{return w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
-                w.m_roundUi.snapshot().reconProgress.received==logical/10 &&
-                (logical<2000 || w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete);},
-                "display and FBP progress");
-            const auto state=w.m_roundUi.snapshot();
-            const auto s=w.m_imagingBypass->snapshot();
-            check(s.accepted==std::uint64_t(logical) && s.blocksSubmitted==std::uint64_t(logical/10) &&
-                  !s.droppedDisabled && state.reconProgress.accumulated>=logical/10-1 &&
-                  widget<QLabel>(*w.m_imagingDisplayWindow,"ringImagingStatus")->text()==w.m_lblImagingStatus->text(),
-                  "full source admission and shared progress");
-        }
+        waitFor([&]{return w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
+            w.m_roundUi.snapshot().reconProgress.received==logical/10 &&
+            (logical<2000 || w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete);},
+            "display and FBP progress");
+        const auto state=w.m_roundUi.snapshot();
+        const auto s=w.m_imagingBypass->snapshot();
+        check(s.accepted==std::uint64_t(logical) && s.blocksSubmitted==std::uint64_t(logical/10) &&
+              s.configuredMask==3 && !s.droppedDisabled && state.reconProgress.accumulated>=logical/10-1 &&
+              widget<QLabel>(*w.m_imagingDisplayWindow,"ringImagingStatus")->text()==w.m_lblImagingStatus->text(),
+              "full source admission and shared progress");
         const auto feed=w.m_imagingBypass->snapshot();
         std::cout<<"K1 elapsed_ms="<<elapsed<<" input="<<feed.attempts<<" accepted="<<feed.accepted
                  <<" mask="<<feed.configuredMask<<" submitted="<<feed.blocksSubmitted
@@ -1501,29 +1505,12 @@ public:
         };
         for (const auto* ch : {"Card1_ChA_*.dat","Card1_ChB_*.dat"})
             check(fileBytes(QString::fromLatin1(ch))==qint64(logical)*samples*2,"raw A/B retained");
-        if (!mismatch) {
-            waitFor([&]{return fileBytes("*_532nm.mp4")>0 && fileBytes("*_1064nm.mp4")>0;},
-                    "both preview tracks published");
-        } else {
-            checkNoVideoFiles(save.path());
-            QString error;
-            check(dialog.prepareMeasurement(&error) && controller.ringConfig().enabledChannels[0] &&
-                  controller.ringConfig().enabledChannels[1] && !dialog.hasPendingMeasurementConfig(),
-                  "accepted channels activated at next measurement only");
-            // Inject a stale controller selection with exactly the same geometry.
-            // No pending flag remains; count-only comparison would miss this.
-            auto stale=controller.ringConfig();
-            stale.enabledChannels[0]=stale.enabledChannels[1]=0;
-            stale.enabledChannels[4]=stale.enabledChannels[5]=1;
-            check(controller.configureRing(stale,controller.ringTimevarConfig(),
-                                           controller.m_ringSysDelayCh,controller.m_fbpSettings) &&
-                  controller.ringConfig().enabledChannels[4] && dialog.prepareMeasurement(&error) &&
-                  controller.ringConfig().enabledChannels[0] && controller.ringConfig().enabledChannels[1] &&
-                  !controller.ringConfig().enabledChannels[4],
-                  "prepare must restore accepted physical slots even when channel counts match");
-        }
+        waitFor([&]{return fileBytes("*_532nm.mp4")>0 && fileBytes("*_1064nm.mp4")>0;},
+                "both preview tracks published");
         std::cout<<"PASS field input: raw pair and "<<(mismatch ? "pending selection" : "both MP4 tracks")<<"\n";
     }
+
+#include "mainwindow_raw_session_replay.inc"
 
     static void run() {
         const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
@@ -2108,6 +2095,10 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
         check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
+        if (app.arguments().contains("--raw-session-replay")) {
+            MainWindowStartIntegrationTest::rawSessionReplay(app.arguments());
+            return 0;
+        }
         if (app.arguments().contains("--ring-field")) {
             MainWindowStartIntegrationTest::ringFieldInput(app.arguments());
             return 0;

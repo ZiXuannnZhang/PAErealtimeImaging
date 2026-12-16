@@ -67,8 +67,15 @@ add_test(NAME mainwindow_operator_log_test COMMAND mainwindow_start_integration_
 add_test(NAME mainwindow_video_late_terminal_test COMMAND mainwindow_start_integration_test --video-late-terminal)
 add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integration_test --preview-pressure)
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
+add_test(NAME mainwindow_raw_count_replay_test COMMAND mainwindow_start_integration_test
+    --raw-session-replay --controls 0 --rapid)
+add_test(NAME mainwindow_raw_timeout_replay_test COMMAND mainwindow_start_integration_test
+    --raw-session-replay --timeout --two-cards --controls 3 --missing-packet)
+add_test(NAME mainwindow_raw_image_switch_test COMMAND mainwindow_start_integration_test
+    --raw-session-replay --two-cards --controls 1 --switch-image --rapid)
 set_tests_properties(mainwindow_start_integration_test mainwindow_listener_restart_png_test
     mainwindow_ring_field_input_test mainwindow_ring_pending_mask_test
     mainwindow_operator_log_test mainwindow_preview_pressure_test mainwindow_png_shutdown_test
-    mainwindow_video_late_terminal_test PROPERTIES
+    mainwindow_video_late_terminal_test mainwindow_raw_count_replay_test
+    mainwindow_raw_timeout_replay_test mainwindow_raw_image_switch_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")

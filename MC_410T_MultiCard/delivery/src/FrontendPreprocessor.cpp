@@ -74,14 +74,20 @@ bool FrontendPreprocessor::setFilterConfig(const frontend_filter::Config& config
     } catch (...) {
         return false;
     }
+    installFilterBank(config, designed, 0);
+    return true;
+}
+
+void FrontendPreprocessor::installFilterBank(const frontend_filter::Config& config,
+    const std::shared_ptr<const frontend_filter::Bank>& bank, std::uint64_t revision)
+{
     std::lock_guard<std::mutex> lock(filterMutex_);
-    // 同一份参数重复下发不算一次配置变更，不重复设计也不递增版本号。
-    if (filterBank_ && filterConfig_ == config) return true;
-    filterBank_ = std::move(designed);
+    filterRevision_ = revision;
+    if (filterBank_ && filterConfig_ == config) return;
+    filterBank_ = bank;
     filterConfig_ = config;
     filterDesigns_.fetch_add(1, std::memory_order_relaxed);
     filterConfigVersion_.fetch_add(1, std::memory_order_relaxed);
-    return true;
 }
 
 frontend_filter::Config FrontendPreprocessor::filterConfig() const {
@@ -495,6 +501,7 @@ void FrontendPreprocessor::workerLoop() noexcept {
         // while every frame dequeued after a configuration update uses the new
         // ones (任务 3.6 生效时机).
         std::shared_ptr<const frontend_filter::Bank> frameBank;
+        std::uint64_t frameRevision = 0;
 #ifdef FRONTEND_PREPROCESSOR_TEST_SEAM
         std::function<void()> seam;
 #endif
@@ -515,6 +522,7 @@ void FrontendPreprocessor::workerLoop() noexcept {
         {
             std::lock_guard<std::mutex> lock(filterMutex_);
             frameBank = filterBank_;
+            frameRevision = filterRevision_;
         }
         if (!item.raw) continue;
 
@@ -536,6 +544,7 @@ void FrontendPreprocessor::workerLoop() noexcept {
         TriggerGroupPtr frontend;
         try {
             frontend = std::make_shared<TriggerGroup>(*item.raw);
+            frontend->frontendFilterRevision = frameRevision;
         } catch (const std::bad_alloc&) {
             exceptionDropped_.fetch_add(1, std::memory_order_relaxed);
             continue;

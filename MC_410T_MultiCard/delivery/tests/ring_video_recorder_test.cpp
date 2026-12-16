@@ -391,6 +391,43 @@ void verifyRoundRoutingAndPressure(Decoder& decoder, const QTemporaryDir& work)
               << " coalesced previews under 2000 submissions, late CountBoundary terminal kept its old directory, "
                  "next-round config, timeout seal and disable seal confirmed\n";
 }
+void verifyInputFences(Decoder& decoder,const QTemporaryDir& work)
+{
+    const auto a=gradient(640,640,20), b=gradient(640,640,180);
+    const Round old{31,0}, after{32,0};
+    Receipts receipts;
+    RingVideoRecorder recorder(receipts.callback());
+    recorder.setConfig({true,640,24});
+    const auto oldDir=work.filePath("measure-stop-old");
+    const auto newDir=work.filePath("measure-stop-next");
+    recorder.beginMeasurement(31);
+    require(recorder.submitFrame(old,oldDir,{},a,a,false), "open old recording");
+    const auto oldInstance=recorder.openInstance(old);
+    recorder.endMeasurement(31);
+    require(oldInstance && recorder.openInstance(old)==oldInstance &&
+            !recorder.submitFrame(old,oldDir,{},a,a,false) &&
+            !recorder.submitFrame({31,1},oldDir,{},b,a,true),
+            "local fence closes ordinary admission without killing the old terminal slot");
+    recorder.beginMeasurement(32);
+    require(recorder.submitFrame(after,newDir,{},a,b,false), "begin next session during old closure");
+    require(!recorder.deliverTerminal(old,oldInstance+1,b,a) &&
+            recorder.deliverTerminal(old,oldInstance,b,a),
+            "only the old exact instance can settle after quick restart");
+    recorder.suspendImaging(after);
+    const auto nextInstance=recorder.openInstance(after);
+    require(nextInstance && !recorder.submitFrame(after,newDir,{},a,b,true) &&
+            recorder.deliverTerminal(after,nextInstance,b,a),
+            "imaging unsubscribe permits only its already-open pair's terminal");
+    const auto x=receipts.wait(0), y=receipts.wait(1);
+    require(x.round==old && x.directory==oldDir && x.terminal && y.round==after &&
+            y.directory==newDir && y.terminal && x.instance<y.instance,
+            "settlement did not retarget the next recording");
+    checkPair(decoder,x); checkPair(decoder,y);
+    require(!recorder.deliverTerminal(old,oldInstance,b,a) && recorder.shutdown(3000),
+            "settled terminal cannot reopen");
+    std::cout << "PASS raw STOP and imaging OFF leave bounded exact-instance terminal delivery\\n";
+}
+
 void verifyEndConditions(Decoder& decoder,const QTemporaryDir& work)
 {
     const auto a=gradient(640,640,20), b=gradient(640,640,180);
@@ -473,6 +510,7 @@ int main(int argc, char** argv)
         verifyWallClock(decoder, work, 30);
         verifyWallClock(decoder, work, 60);
         verifyRoundRoutingAndPressure(decoder, work);
+        verifyInputFences(decoder,work);
         verifyEndConditions(decoder,work);
         return 0;
     } catch (const std::exception& error) {

@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <optional>
 #include "Constants.h"
+#include "AcqConfig.h"
 #include "FrontendFilter.h"
 #include "RingTimevarLowpassConfig.h"
 #include "RingFbpSettings.h"
@@ -44,7 +45,10 @@ public:
     quint32 draftChannelMask() const;
     quint32 acceptedChannelMask() const { return m_acceptedChannels; }
     bool hasPendingMeasurementConfig() const { return m_measurementConfigPending; }
-    bool prepareMeasurement(QString *error);
+    // Only the imaging request uses this entry. A frozen source contract is
+    // read-only; mismatches reject imaging without touching acquisition.
+    bool prepareImaging(const AcquisitionSourceContract* source, int addressableSlots,
+                        frontend_filter::Config& frontend, AcquisitionRoundPlan& plan, QString *error);
 
     // 物理轮次启动策略控件当前值（Session B；持久化见 RoundPolicySettings）
     quint64 startupFilterTriggerCount() const;
@@ -68,15 +72,7 @@ public:
 
 signals:
     void motorScanParamsFileSelected(const QString &path);
-    // applyConfig 成功（应用/确定/成像启动下发）后发出，由 MainWindow 转发给
-    // NetworkController::setStartupFilterTriggerCount / setDisableCountBoundary。
-    void roundPolicyChanged(quint64 startupFilterTriggerCount, bool disableCountBoundary);
-    // applyConfig 成功后发出，由 MainWindow 转发给
-    // NetworkController::setFrontendFilterConfig（与重建配置下发相互独立）。
-    void frontendFilterChanged(const frontend_filter::Config& config);
-    // 在有效配置切换时同步采集侧，每圈触发数由组包所用几何推导。
-    void ringRoundTriggersChanged(quint64 logicalTriggersPerRound);
-    void roundTimeoutChanged(double seconds);
+    void acquisitionPlanRequested(const AcquisitionRoundPlan& plan);
     // applyConfig 成功后发出显示掩膜参数（工作一）。仅显示层：不写
     // RingReconCudaConfig / 不进 ring JSON / ImagingSvc；MainWindow 持有最新值
     // 并转发给 ImagingDisplayWindow::setDisplayMask（窗口未创建则缓存）。
@@ -124,12 +120,12 @@ private:
     QDoubleSpinBox  *m_spnSectorStart;
     QDoubleSpinBox  *m_spnTimeoutReset;   // 超时重置（秒，0=关闭）
     // 物理轮次启动策略（Session B）：持久化于 RingConfigDialog/Defaults，
-    // 经 RoundPolicySettings 读写； Apply/OK 成功后经 roundPolicyChanged 下发
+    // 经 RoundPolicySettings 读写；Apply/OK 只登记下一次原始测量预设
     QSpinBox        *m_spnStartupFilterTriggers;  // 启动过滤触发数（distinct physical trigger，0=不过滤）
     QCheckBox       *m_chkDisableCountBoundary;   // 禁用计数重置（勾选后仅超时为轮次边界）
     // 前端滤波（逐 A-line 零相位）：持久化于 RingConfigDialog/Defaults（键
     // feHpEnable / feHpCutoffMhz / feHpOrder / feLpEnable / feLpCutoffMhz /
-    // feLpOrder），Apply/OK 成功后经 frontendFilterChanged 下发。
+    // feLpOrder），由成像请求安装对应的前端系数。
     QCheckBox       *m_chkFeHpEnable;      // 启用高通
     QDoubleSpinBox  *m_spnFeHpCutoffMhz;   // 高通截止(MHz)
     QSpinBox        *m_spnFeHpOrder;       // 高通阶数
@@ -169,10 +165,11 @@ private:
         frontend_filter::Config frontend;
         bool operator==(const MeasurementConfig& other) const;
     };
+    bool acceptDraft(QString *error, bool stageOnly);
     bool activateMeasurementConfig(const MeasurementConfig &config, QString *error);
-    void publishMeasurementConfig(const MeasurementConfig &config);
     void applyDisplayMask();
     std::optional<MeasurementConfig> m_requestedMeasurementConfig;
+    std::optional<MeasurementConfig> m_preparedImagingConfig;
     bool m_measurementConfigFrozen = false;
     bool m_measurementConfigPending = false;
     quint32 m_acceptedChannels = 0;

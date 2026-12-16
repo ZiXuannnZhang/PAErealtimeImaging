@@ -330,7 +330,7 @@ void RingConfigDialog::buildUi()
 
     // ══ 物理轮次启动策略（Session B）══
     // 两个参数完全独立；持久化接入现有 RingConfigDialog/Defaults “设为默认/恢复默认”链，
-    // Apply/OK 成功后经 roundPolicyChanged 转发给 NetworkController。
+    // Apply/OK 只登记下一次原始测量预设。
     auto *grpRound = new QGroupBox("物理轮次启动策略");
     auto *fRound = new QFormLayout(grpRound);
     m_spnStartupFilterTriggers = new QSpinBox;
@@ -526,6 +526,7 @@ void RingConfigDialog::buildUi()
     m_chkFeLpEnable = new QCheckBox("启用低通");
     m_chkFeLpEnable->setChecked(true);
     m_spnFeLpCutoffMhz = makeCutoff();
+    m_spnFeLpCutoffMhz->setObjectName(QStringLiteral("ringFrontendLpCutoffMHz"));
     m_spnFeLpCutoffMhz->setValue(60.0);
     m_spnFeLpOrder = makeOrder();
     m_spnFeLpOrder->setValue(2);
@@ -864,7 +865,8 @@ void RingConfigDialog::setMeasurementConfigFrozen(bool frozen)
     if (frozen) {
         const auto active = m_controller && m_controller->isRingMode()
             ? ChannelNaming::selectionMask(m_controller->ringConfig().enabledChannels) : 0u;
-        m_channelNotice->setText(QStringLiteral("本次测量配置：%1。此处修改的通道下次测量才生效。")
+        m_channelNotice->setText(QStringLiteral(
+            "当前成像配置：%1。测量分圈设置留待下次测量；兼容的成像设置在重新勾选后从下一轮扫描使用。")
             .arg(active ? ChannelNaming::maskNames(active) : QStringLiteral("无可用通道")));
     }
     m_channelNotice->setVisible(frozen);
@@ -955,7 +957,7 @@ void RingConfigDialog::sysDelayPerChannel(int out[8][2]) const
 
 bool RingConfigDialog::MeasurementConfig::operator==(const MeasurementConfig& other) const
 {
-    // Compare the fields populated by config() and prepareMeasurement().
+    // Compare the fields populated by config() and the immutable imaging request.
     const auto fields = [](const RingReconCudaConfig& c) {
         return std::tie(c.sampDepth, c.reconDepth, c.daqHz, c.radius, c.multiRadius,
             c.spliceMode, c.spliceBlendDeg, c.shiftWL2, c.alinesPerFrame, c.alinesPerBlock,
@@ -985,6 +987,11 @@ bool RingConfigDialog::MeasurementConfig::operator==(const MeasurementConfig& ot
 }
 
 bool RingConfigDialog::applyConfig(QString *error)
+{
+    return acceptDraft(error, false);
+}
+
+bool RingConfigDialog::acceptDraft(QString *error, bool stageOnly)
 {
     if (!m_controller) return false;
     if (error) error->clear();
@@ -1048,7 +1055,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     MeasurementConfig requested{config(), timevarConfig(), fbpSettings(), {},
         startupFilterTriggerCount(), disableCountBoundary(), frontendFilterConfig()};
     sysDelayPerChannel(requested.delays);
-    if (!(videoRecordConfig() == m_videoRecordAccepted) && !m_measurementConfigPending &&
+    if (!stageOnly && !(videoRecordConfig() == m_videoRecordAccepted) && !m_measurementConfigPending &&
         m_controller->isRingMode() && m_requestedMeasurementConfig &&
         *m_requestedMeasurementConfig == requested) {
         applyDisplayMask();
@@ -1057,14 +1064,17 @@ bool RingConfigDialog::applyConfig(QString *error)
     }
     // Unchecking restores editing immediately. During asynchronous teardown
     // the requested values belong to the next start, not to the old instance.
-    const bool defer = m_measurementConfigFrozen || m_controller->isStopping();
+    const bool defer = stageOnly || m_measurementConfigFrozen || m_controller->isStopping();
     if (!defer && !activateMeasurementConfig(requested, &draftError))
         return rejectConfig(draftError);
 
     m_requestedMeasurementConfig = requested;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     m_measurementConfigPending = defer;
-    if (!defer) publishMeasurementConfig(requested);
+    if (!stageOnly)
+        emit acquisitionPlanRequested(AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
+            requested.ring.enabledChannelCount, requested.startupFilterCount,
+            requested.disableCountBoundary, requested.ring.timeoutResetSec));
     m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
     applyDisplayMask();
@@ -1083,31 +1093,17 @@ bool RingConfigDialog::activateMeasurementConfig(const MeasurementConfig &reques
     return true;
 }
 
-void RingConfigDialog::publishMeasurementConfig(const MeasurementConfig &requested)
+bool RingConfigDialog::prepareImaging(const AcquisitionSourceContract* source, int addressableSlots,
+                                     frontend_filter::Config& frontend, AcquisitionRoundPlan& plan, QString *error)
 {
-    emit roundPolicyChanged(requested.startupFilterCount, requested.disableCountBoundary);
-    emit frontendFilterChanged(requested.frontend);
-    const auto &ring = requested.ring;
-    emit roundTimeoutChanged(ring.timeoutResetSec);
-    emit ringRoundTriggersChanged(ringLogicalTriggersPerRound(
-        ring.alinesPerFrame, ring.enabledChannelCount));
-}
-
-bool RingConfigDialog::prepareMeasurement(QString *error)
-{
-    if (!m_requestedMeasurementConfig) {
-        if (applyConfig(error)) return true;
-        const auto ring = config();
-        const auto frontend = frontendFilterConfig();
-        if (ringLogicalTriggersPerRound(ring.alinesPerFrame, ring.enabledChannelCount) > 0 &&
-            frontend_filter::validate(frontend) == frontend_filter::Validation::Ok) {
-            const MeasurementConfig common{ring, {}, {}, {}, startupFilterTriggerCount(),
-                                         disableCountBoundary(), frontend};
-            publishMeasurementConfig(common);
-        }
+    if (error) error->clear();
+    if (!m_controller || m_controller->isStopping()) {
+        if (error) *error = QStringLiteral("成像服务仍在停止");
         return false;
     }
-
+    // During acquisition use the accepted request, never an unapplied draft.
+    // Outside acquisition a fresh explicit check is the existing Apply path.
+    if ((!source || !m_requestedMeasurementConfig) && !acceptDraft(error, true)) return false;
     auto requested = *m_requestedMeasurementConfig;
     requested.ring.daqHz = m_daqHz;
     requested.ring.sampDepth = m_sampDepth;
@@ -1116,25 +1112,33 @@ bool RingConfigDialog::prepareMeasurement(QString *error)
     if (m_motorStartLinked)
         requested.ring.sectorStartDeg = ring_sector::kNineOClockDeg;
 
-    // The source must receive its validated geometry even when an imaging-only
-    // artifact can no longer be loaded.
-    publishMeasurementConfig(requested);
-    const auto &active = m_controller->ringConfig();
-    // Equal channel counts do not imply equal physical source slots.
-    if (m_controller->isStopping()) {
-        if (error) *error = QStringLiteral("旧成像服务释放中，新参数留待下次启动");
+    const auto geometry = AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
+        requested.ring.enabledChannelCount, requested.startupFilterCount,
+        requested.disableCountBoundary, requested.ring.timeoutResetSec);
+    if (source && (!source->rounds.accepts(geometry) ||
+                   requested.ring.sampDepth != source->source.samplesPerTrig() ||
+                   requested.ring.daqHz != 1e9 / source->source.sampleIntervalNs)) {
+        if (error) *error = QStringLiteral("成像配置与本次测量的分圈或采样不一致");
         return false;
     }
-    if (m_measurementConfigPending || !m_controller->isRingMode() ||
-        ChannelNaming::selectionMask(active.enabledChannels) != m_acceptedChannels ||
-        active.daqHz != requested.ring.daqHz ||
-        active.sampDepth != requested.ring.sampDepth ||
-        active.sectorStartDeg != requested.ring.sectorStartDeg) {
-        if (!activateMeasurementConfig(requested, error)) return false;
+    const auto mask = ChannelNaming::selectionMask(requested.ring.enabledChannels);
+    if (addressableSlots > 0) {
+        const auto missing = mask & ~ChannelNaming::addressableMask(addressableSlots);
+        if (missing) {
+            if (error) *error = QStringLiteral("监听缺少所选通道：%1").arg(ChannelNaming::maskNames(missing));
+            return false;
+        }
     }
-
-    m_requestedMeasurementConfig = requested;
+    const auto& active = m_controller->ringConfig();
+    const bool sameInstance = m_controller->isRunning() && m_controller->isRingMode() &&
+        m_preparedImagingConfig && *m_preparedImagingConfig == requested &&
+        ChannelNaming::selectionMask(active.enabledChannels) == mask &&
+        active.sampDepth == requested.ring.sampDepth && active.daqHz == requested.ring.daqHz;
+    if (!sameInstance && !activateMeasurementConfig(requested, error)) return false;
+    m_preparedImagingConfig = requested;
     m_measurementConfigPending = false;
+    frontend = requested.frontend;
+    plan = geometry;
     return true;
 }
 

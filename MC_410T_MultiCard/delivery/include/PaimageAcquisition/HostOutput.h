@@ -62,21 +62,19 @@ public:
         // not reach Display/Ring after the session advanced.
         if(frontendSessionSink_)frontendSessionSink_(s);
     }
-    // Measurement stop/disarm: pending frontend work is invalidated so no old
-    // frame is dispatched after the measurement stopped.
-    void endSession(bool stopAccepted=true){
+    // A failed STOP does not end the source session or the frontend session.
+    // Already admitted raw work remains in its FIFO ahead of the capture fence.
+    void endSession(bool stopAccepted=true, const char* reason="measurement"){
         std::lock_guard<std::mutex> lock(normalizationMutex_);
-        if (stopAccepted) {
-            finishCapture("measurement");
-            captureSession_=0;
-        } else {
-            // Receiver resumed: a STOP attempt may have interrupted admission,
-            // but is not a fence. Keep the old request and tail routes alive.
+        if (!stopAccepted) {
             for (auto& slot: auditCards_) if (slot.scope) {
                 ++slot.interruptions;
                 slot.scope->warn({captureSession_,normalizerSnapshot().roundGeneration},"stop_failed");
             }
+            return;
         }
+        finishCapture(reason);
+        captureSession_=0;
         lastFrontendGateClosedRound_ = {};
         if(frontendSessionSink_)frontendSessionSink_(0);
     }

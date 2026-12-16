@@ -4,6 +4,9 @@
 #include <QString>
 
 #include "PaimageAcquisition/SettingsPath.h"
+#include "AcqConfig.h"
+#include <algorithm>
+#include <cmath>
 
 // 物理轮次启动策略（startupFilterTriggerCount / disableCountBoundary）的
 // 单一持久化源。RingConfigDialog 的“设为默认/恢复默认”与 MainWindow 在
@@ -55,6 +58,25 @@ inline Policy loadDefault()
 {
     QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
     return load(settings);
+}
+
+// Raw START can read the existing saved plan without constructing a dialog,
+// validating GPU settings, reading a calibration, or starting any service.
+inline AcquisitionRoundPlan loadRingPlan()
+{
+    QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
+    const auto policy = load(settings);
+    settings.beginGroup(groupName());
+    int count = 0;
+    for (int i = 0; i < 8; ++i)
+        if (settings.value(QStringLiteral("ch%1").arg(i), true).toBool()) ++count;
+    const int lines = std::clamp(settings.value(QStringLiteral("totalAlines"), 8000).toInt(), 2, 1000000);
+    const double stored = settings.value(QStringLiteral("timeoutResetSec"), 0.0).toDouble();
+    // Match the existing one-decimal spin box's units and range.
+    const double timeout = std::isfinite(stored)
+        ? std::round(std::clamp(stored, 0.0, 3600.0) * 10.0) / 10.0 : 0.0;
+    return AcquisitionRoundPlan::ring(lines, count,
+        (std::min)(policy.startupFilterTriggerCount, quint64{1000000}), policy.disableCountBoundary, timeout);
 }
 
 } // namespace RoundPolicySettings

@@ -135,6 +135,9 @@ public:
     // measurement-session boundary and no service restart is involved, and the
     // UI thread never waits for the worker.
     bool setFilterConfig(const frontend_filter::Config& config);
+    void installFilterBank(const frontend_filter::Config& config,
+                           const std::shared_ptr<const frontend_filter::Bank>& bank,
+                           std::uint64_t revision);
     frontend_filter::Config filterConfig() const;
 
     // The stage must be running before any producer can submit (Task 3.7).
@@ -214,6 +217,7 @@ private:
     mutable std::mutex filterMutex_;
     std::shared_ptr<const frontend_filter::Bank> filterBank_;
     frontend_filter::Config filterConfig_;
+    std::uint64_t filterRevision_ = 0; // guarded by filterMutex_ with its Bank
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{true};

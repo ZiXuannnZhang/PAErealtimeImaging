@@ -34,6 +34,8 @@
 #include "DataTypes.h"
 #include "CardStatusFormatting.h"
 #include "AcqConfig.h"
+#include "FrontendFilter.h"
+#include <optional>
 #include "Constants.h"
 #include "ImagingParams.h"
 #include "MotorScanLinkage.h"
@@ -401,6 +403,12 @@ private:
     quint64 m_firstRingMeasurementSession = 0;
     void prepareRingMeasurement(quint64 session);
     std::atomic<bool> m_measurementRingImagingAvailable{true};
+    std::optional<AcquisitionRoundPlan> m_requestedAcquisitionPlan; // GUI thread
+    AcquisitionRoundPlan m_ringImagePlan;                     // GUI thread, prepared revision
+    frontend_filter::Config m_ringImageFrontend;              // GUI thread
+    quint64 m_imageRevisionSerial = 0, m_preparedImageRevision = 0; // GUI thread
+    quint64 m_ringInputRevision = 0, m_assemblerMeasurementSession = 0; // assembler lock
+    int m_ringInputSamples = 0;                               // assembler lock
     paimage::RoundIdentity m_ringReadyFromRound; // guarded by m_ringAssemblerMutex
     quint64 m_ringAdmissionSession = 0;        // guarded by m_ringAssemblerMutex
     bool m_ringSkippedForReadiness = false;    // guarded by m_ringAssemblerMutex
@@ -419,7 +427,10 @@ private:
     void feedImagingPulse();           // 单次成像馈送
     void startRingFeedWorker();        // 环形模式：独立工作线程消费触发队列→组包器
     void stopRingFeedWorker();
-    ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame);
+    ImagingSubmitResult ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener = false);
+    bool matchesRingAdmission(const TriggerGroup& frame) const; // m_ringAssemblerMutex held
+    AcquisitionRoundPlan requestedAcquisitionPlan() const;
+    bool prepareRingImaging(QString& error);
     void freezeMeasurementConfig(bool frozen);
     bool m_measurementConfigFrozen = false;
     void configureRingAssembler();     // 按控制器环形配置初始化组包器
@@ -437,6 +448,7 @@ private:
     void submitRingVideoFrame(paimage::RoundIdentity round, const QImage& image532,
                               const QImage& image1064, bool roundComplete);
     void finalizeRingVideo(const QString& reason);
+    void suspendRingVideoInput();
     RingVideoConfig m_ringVideoConfig;
     std::shared_ptr<RingVideoRecorder::SourceEdges> m_videoEdges;
     QLabel* m_videoStatus=nullptr;

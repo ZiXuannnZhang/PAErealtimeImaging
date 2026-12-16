@@ -699,6 +699,17 @@ void NetworkController::requestCloseSavers() {
     for (auto& s : m_savers) s->requestClose();
 }
 
+void NetworkController::stageAcquisitionRoundPlan(const AcquisitionRoundPlan& plan) {
+    if (m_measurementRunning || m_paimageStartPending || m_pendingAcquisitionPlan ||
+        plan.logicalTriggers <= 0 || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0.0)
+        return;
+    m_nextAcquisitionPlan = plan;
+    setLogicalTriggersPerRound(static_cast<std::uint64_t>(plan.logicalTriggers));
+    setPhysicalRoundTimeout(plan.timeoutSec);
+    setStartupFilterTriggerCount(plan.startupControls);
+    setDisableCountBoundary(plan.disableCount);
+}
+
 void NetworkController::setLogicalTriggersPerRound(std::uint64_t count) {
     if (count == 0 || count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
         return;
@@ -727,15 +738,20 @@ void NetworkController::setDisableCountBoundary(bool disable) {
         m_paimage->output().setDisableCountBoundary(disable);
 }
 
-bool NetworkController::setFrontendFilterConfig(const frontend_filter::Config& config) {
+bool NetworkController::setFrontendFilterConfig(const frontend_filter::Config& config,
+                                                   std::uint64_t imagingRevision) {
     if (frontend_filter::validate(config) != frontend_filter::Validation::Ok)
         return false;
+    auto bank = m_frontendFilterBank;
+    if (!bank || m_frontendFilterConfig != config) {
+        try { bank = std::make_shared<const frontend_filter::Bank>(config); }
+        catch (...) { return false; } // Do not partially install across the cards.
+    }
     m_frontendFilterConfig = config;
-    // 每卡一个 FrontendPreprocessor 实例，各自持有独立的系数缓存与配置副本：
-    // 由各 stage 自行设计并缓存 SOS，本处只做参数分发，不在热路径上重设计。
-    // stage 尚未创建时（监听启动前）只更新副本，创建时写入新 stage。
+    m_frontendFilterBank = std::move(bank);
+    m_frontendImagingRevision = imagingRevision;
     for (auto& stage : m_frontendStages) {
-        if (stage) stage->setFilterConfig(config);
+        if (stage) stage->installFilterBank(config, m_frontendFilterBank, imagingRevision);
     }
     return true;
 }

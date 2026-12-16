@@ -1,0 +1,406 @@
+    // Shared fixture: compile this same entry against the pinned baseline with
+    // PAE_RAW_REPLAY_BASELINE, then compare the paired UTF-free byte streams
+    // and the independently asserted order/directory/audit receipts.
+    static void rawSessionReplay(const QStringList& args) {
+        const auto setting = [&](const QString& flag, const QString& fallback = {}) {
+            const int index = args.indexOf(flag);
+            return index >= 0 && index + 1 < args.size() ? args.at(index+1) : fallback;
+        };
+        const int controls = setting("--controls", "1").toInt();
+        const bool timeoutOnly = args.contains("--timeout");
+        const bool two = args.contains("--two-cards");
+        const bool missing = args.contains("--missing-packet");
+        const bool switchImage = args.contains("--switch-image");
+        const bool rapid = args.contains("--rapid");
+        const int count = two ? 2 : 1;
+        const int logical = switchImage ? 16 : 8;
+        const int alines = logical * count;
+        const double timeoutSec = switchImage ? 7.0 : 0.4;
+        constexpr int samples = 1000, duration = 4*samples, payload = 1440, delay = 1000;
+        check(controls >= 0 && controls <= 3 && (!missing || two), "valid raw replay flags");
+        QTemporaryDir temp;
+        const QString rootName=setting("--output",temp.path());
+        check(!rootName.isEmpty() && QDir().mkpath(rootName), "replay output");
+        const QDir root(rootName);
+        check(root.entryList(QDir::AllEntries | QDir::NoDotAndDotDot).empty(), "new dedicated replay output only");
+        DiagnosticRecorder::Options diag;
+        diag.rootDirectory = root.filePath("diagnostics");
+        auto* recorder = DiagnosticRecorder::initialize(diag);
+        check(recorder && !recorder->runDirectory().isEmpty(),"production diagnostics available");
+        const auto shutdownDiagnostics=std::shared_ptr<void>(nullptr,[](void*){DiagnosticRecorder::shutdown();});
+        QSettings prefs(paimageSettingsPath(), QSettings::IniFormat);
+        prefs.clear();
+        RoundPolicySettings::save(prefs,{quint64(controls),timeoutOnly});
+        prefs.beginGroup("RingConfigDialog/Defaults");
+        prefs.setValue("totalAlines",alines); prefs.setValue("timeoutResetSec",timeoutSec);
+        prefs.setValue("block",4); prefs.setValue("fovMm",4); prefs.setValue("gridMm",0.1);
+        prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage);
+        prefs.setValue("ringVideoResolution",640);
+        for(int c=0;c<8;++c) prefs.setValue(QString("ch%1").arg(c),c<count);
+        prefs.endGroup(); prefs.sync();
+        LoopbackCard first("127.0.0.2");
+        std::unique_ptr<LoopbackCard> second;
+        if(two) second=std::make_unique<LoopbackCard>("127.0.0.3");
+        LoopbackCard* cards[]={&first,second.get()};
+        MainWindow w;
+        w.m_localBindIP="127.0.0.1"; w.m_bitsPerChannel=32; w.m_sampleIntervalNs=4;
+        w.m_cmbImagingMode->setCurrentIndex(1);
+        widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(duration));
+        widget<QLineEdit>(w,"edtADelay")->setText(QString::number(delay));
+        widget<QLineEdit>(w,"edtBDelay")->setText(QString::number(delay));
+        widget<QLineEdit>(w,"edtSaveDir")->setText(root.filePath("data"));
+        widget<QLineEdit>(w,"edtTriggersPerFile")->setText("100");
+        widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
+        w.startListeningWithIPs(two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
+                                     QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
+        check(w.m_isListening,"raw oracle listen");
+        auto& net=*w.m_netController;
+        widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
+        waitFor([&]{return net.autoSaveEnabled() && net.isSaving();},"automatic paired writer ready");
+        const auto autoRequest=net.autoSaveRequestId();
+        check(autoRequest>0,"automatic request identity");
+        const auto startRaw=[&] {
+            w.onStartMeasureClicked();
+            for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
+            for(int c=0;c<count;++c) cards[c]->send(8000,std::vector<unsigned char>(60));
+            waitFor([&]{return w.m_isMeasuring;},"raw CONFIG then START");
+            for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::startCommand());
+            const auto s=net.physicalRoundSnapshot();
+            check(s.measurementSession && s.roundGeneration==0 && s.configuredLogicalTriggersPerRound==quint64(logical) &&
+                  s.startupFilterTriggerCount==quint64(controls) && s.disableCountBoundary==timeoutOnly,
+                  "frozen source plan and fresh identity");
+#ifndef PAE_RAW_REPLAY_BASELINE
+            check(net.activeAcquisitionSource() && net.activeAcquisitionSource()->rounds.totalAlines==alines &&
+                  net.activeAcquisitionSource()->rounds.channelCount==count &&
+                  net.activeAcquisitionSource()->source.samplesPerTrig()==samples &&
+                  net.activeAcquisitionSource()->source.nCards==count &&
+                  net.activeAcquisitionSource()->source.targetIPs.size()==std::size_t(count),
+                  "acquisition-owned A/C/L/K, exact targets and sample shape");
+            if (!switchImage || !w.m_ringConfigDialog)
+                check(!w.m_ringConfigDialog && !w.m_imagingController->hasActiveService(),
+                      "raw START must not build a dialog or start the service");
+            else
+                check(!w.m_imagingController->hasActiveService(),"raw restart did not reopen imaging");
+#endif
+            return s.measurementSession;
+        };
+        struct Column { int tag; bool missing; };
+        struct Round {quint64 session, round; QString dir; int fileSequence; std::array<std::vector<Column>,2> column;};
+        std::vector<Round> expected;
+        const auto enter=[&](quint64 session, int round) {
+            waitFor([&]{return !net.lookupAutoSaveRoundDirectory(session,round).isEmpty();},"round bound before raw delivery");
+            const QString directory=net.lookupAutoSaveRoundDirectory(session,round);
+            check(QFileInfo(directory).absolutePath()==root.absolutePath(),"round owns a direct output directory");
+            const auto reused=std::count_if(expected.cbegin(),expected.cend(),[&](const auto& r){return r.dir==directory;});
+            if (expected.empty() || expected.front().session==session)
+                check(!reused && QFileInfo(directory).fileName().toInt()==round+1,
+                      "source boundaries use sequential round folders without aliases");
+            expected.push_back({session,quint64(round),directory,int(reused),{}});
+        };
+        int tag=0;
+        // Separate the trigger header from the amplitude again on decode: the
+        // exact integer waveform identifies trigger, card, sample and lane.
+        const auto value=[](int tag,int card,int lane,int sample) {
+            const int v=16*tag+5*card+(sample%4)+1;
+            return lane ? -v : v;
+        };
+        const auto packets=[&](int card,int number,int tag,bool omit,int lo=0,int hi=999) {
+            for(int off=0;off<samples*8;off+=payload) {
+                if(off/payload<lo || off/payload>=hi || (omit && off/payload==2)) continue;
+                const int len=(std::min)(payload,samples*8-off);
+                std::vector<unsigned char> packet(len+4);
+                packet[0]=off/payload; packet[2]=number&255; packet[3]=(number>>8)&255;
+                for(int i=0;i<len;i+=8) {
+                    const auto sample=(off+i)/8;
+                    const std::int32_t a=value(tag,card,0,sample), b=value(tag,card,1,sample);
+                    std::memcpy(packet.data()+4+i,&b,4); std::memcpy(packet.data()+8+i,&a,4);
+                }
+                cards[card]->send(8001+card,packet);
+            }
+        };
+        const auto emitTrigger=[&](int number,bool scan,bool gap=false,bool delayed=false,bool duplicate=false) {
+            const int id=++tag;
+            if(delayed) packets(1,number,id,false,0,1);
+            packets(0,number,id,false);
+            if(two) {
+                if(delayed) pump(15); // slow card completes after card 0's Count edge
+                packets(1,number,id,gap,delayed?1:0);
+            }
+            if(scan) for(int c=0;c<count;++c) expected.back().column[c].push_back({id,c==1 && gap});
+            if(duplicate) {pump(8); packets(0,number,id,false); if(two) packets(1,number,id,false);}
+            pump(8);
+        };
+        const auto prefix=[&](int& trigger){for(int i=0;i<controls;++i) emitTrigger(trigger++,false);};
+        const auto stopRaw=[&](bool waitAfter) {
+            pump(25); // allow the last accepted receiver callbacks to publish
+            const auto before=net.physicalRoundSnapshot();
+            w.onStartMeasureClicked();
+            for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::stopCommand());
+            check(!w.m_isMeasuring && net.isSaving() && net.autoSaveRequestId()==autoRequest,
+                  "local STOP leaves the writer request alive");
+            for(int c=0;c<count;++c) packets(c,60000,123,false); // post-fence data must not become a file
+            if(waitAfter) pump(int((timeoutSec+0.12)*1000));
+            const auto after=net.physicalRoundSnapshot();
+#ifndef PAE_RAW_REPLAY_BASELINE
+            check(before.measurementSession==after.measurementSession && before.roundGeneration==after.roundGeneration &&
+                  before.timeoutBoundaryResets==after.timeoutBoundaryResets &&
+                  !net.activeAcquisitionSource(), "successful STOP cannot create an idle Timeout boundary");
+#endif
+            return QJsonObject{{"session",QString::number(before.measurementSession)},
+                {"beforeRound",QString::number(before.roundGeneration)},{"afterRound",QString::number(after.roundGeneration)},
+                {"timeoutDelta",QString::number(after.timeoutBoundaryResets-before.timeoutBoundaryResets)}};
+        };
+        const auto session=startRaw();
+        int next=65524;
+        enter(session,0);
+        quint64 oldAccepted=0, oldRevision=0;
+        int sentFirst=0;
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if (switchImage) {
+            w.m_chkRealtimeImaging->setChecked(true);
+            waitFor([&]{return w.m_imagingServiceReady.load();},"initial real imaging service ready");
+            oldRevision=w.m_preparedImageRevision;
+        }
+#endif
+        prefix(next);
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if(switchImage) {
+            for(;sentFirst<8;++sentFirst) emitTrigger(next++,true);
+            waitFor([&]{return w.m_imagingBypass->snapshot().blocksSubmitted>=2 &&
+                w.m_ringVideoRecorder && w.m_ringVideoRecorder->openInstance({session,0});},
+                "initial image revision and its recorder received data");
+            oldAccepted=w.m_imagingBypass->snapshot().accepted;
+            w.m_chkRealtimeImaging->setChecked(false);
+            waitFor([&]{return !w.m_imagingController->hasActiveService();},"old image revision stops only imaging");
+            const auto before=net.physicalRoundSnapshot();
+            w.ensureRingConfigDialog();
+            auto& dialog=*w.m_ringConfigDialog;
+            auto* total=widget<QSpinBox>(dialog,"ringTotalAlines");
+            total->setValue(alines/2);
+            QString err;
+            check(dialog.applyConfig(&err) && dialog.hasPendingMeasurementConfig(),"incompatible L staged, not applied");
+            w.m_chkRealtimeImaging->setChecked(true);
+            check(!w.m_chkRealtimeImaging->isChecked() && w.m_isMeasuring &&
+                  net.physicalRoundSnapshot().configuredLogicalTriggersPerRound==quint64(logical),
+                  "changed L must reject only imaging, not reset current raw");
+            total->setValue(alines);
+            for(int c=0;c<8;++c)
+                widget<QCheckBox>(dialog,qPrintable(QString("ringChannel%1").arg(c)))
+                    ->setChecked(two ? c==2 || c==3 : c==1);
+            widget<QDoubleSpinBox>(dialog,"ringFrontendLpCutoffMHz")->setValue(42);
+            check(dialog.applyConfig(&err),"accepted same-C selection");
+            w.m_chkRealtimeImaging->setChecked(true);
+            waitFor([&]{return w.m_imagingServiceReady.load();},"real replacement imaging service ready");
+            const auto now=net.physicalRoundSnapshot();
+            const std::lock_guard<std::mutex> gate(w.m_ringAssemblerMutex);
+            check(now.measurementSession==before.measurementSession && now.roundGeneration==before.roundGeneration &&
+                  now.currentLogicalDistinctCount==before.currentLogicalDistinctCount &&
+                  !w.m_ringReadyFromRound.valid() && net.isSaving() &&
+                  w.m_preparedImageRevision>oldRevision && net.frontendFilterConfig().lpCutoffMhz==42,
+                  "new filter revision is armed without admitting the old-round suffix");
+        }
+#endif
+        const int firstCount=timeoutOnly?logical+2:logical;
+        for(int i=sentFirst;i<firstCount;++i)
+            emitTrigger(next++,true,missing && i==3,two && i==firstCount-1,i==1);
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if(switchImage) check(w.m_imagingBypass->snapshot().accepted==oldAccepted,
+                              "no old-round suffix in replacement service");
+#endif
+        if(timeoutOnly)
+            waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},"source idle boundary");
+        enter(session,1);
+        prefix(next);
+        for(int i=0;i<logical;++i) {
+            emitTrigger(next++,true,false,two && i==logical-1);
+#ifndef PAE_RAW_REPLAY_BASELINE
+            if(switchImage && i==7) {
+                waitFor([&]{return w.m_roundUi.snapshot().reconProgress.received>=1 &&
+                    w.m_imagingBypass->snapshot().blocksSubmitted>=4 &&
+                    w.m_ringVideoRecorder && w.m_ringVideoRecorder->openInstance({session,1});},
+                    "real next-round service and recorder receive replacement selection");
+                auto stale=std::make_shared<TriggerGroup>();
+                stale->normalizationApplied=true; stale->physicalDecision=paimage::PhysicalTriggerDecision::LogicalScan;
+                stale->measurementSession=session; stale->roundGeneration=1;
+                stale->frontendFilterRevision=oldRevision; stale->sampleCount=samples;
+                check(w.ringFeedSink(stale,true)==ImagingSubmitResult::ServiceNotReady,
+                      "old filter revision rejected even with current source identity");
+                const auto instance=w.m_ringVideoRecorder->openInstance({session,1});
+                const auto before=net.physicalRoundSnapshot();
+                net.failNextPaimageStopForTest();
+                w.onStartMeasureClicked();
+                check(w.m_isMeasuring && net.isSaving() && net.activeAcquisitionSource() &&
+                      net.physicalRoundSnapshot().measurementSession==session &&
+                      net.physicalRoundSnapshot().roundGeneration==before.roundGeneration &&
+                      w.m_ringVideoRecorder->openInstance({session,1})==instance,
+                      "STOP send failure restores the same raw and recorder instance");
+            }
+#endif
+        }
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if(switchImage) {
+            waitFor([&]{
+                const auto state=w.m_roundUi.snapshot();
+                return state.previewRound==paimage::RoundIdentity{session,1} &&
+                    state.reconProgress.accumulated==logical/4 &&
+                    state.reconProgressState==paimage::RingReconProgressState::Complete &&
+                    w.m_imagingDisplayWindow && w.m_imagingDisplayWindow->isVisible() &&
+                    widget<QLabel>(*w.m_imagingDisplayWindow,"ringImagingStatus")->text()==
+                        QStringLiteral("本轮重建完成 · 4 / 4 块");},
+                    "real next-round GPU receipt and popup complete after STOP failure");
+            check(w.m_imagingBypass->snapshot().accepted==oldAccepted+quint64(logical),
+                  "matched exact selected slot admits only the new round");
+            w.m_chkRealtimeImaging->setChecked(false);
+            waitFor([&]{return !w.m_imagingController->hasActiveService();},"independent imaging unsubscribe");
+            check(w.m_isMeasuring && net.isSaving(),"imaging OFF leaves raw and writer untouched");
+        }
+#endif
+        if(timeoutOnly)
+            waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==2;},"second source idle boundary");
+        enter(session,2);
+        prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
+        QJsonArray stops; stops.append(stopRaw(!rapid && !switchImage));
+        const auto newSession=startRaw();
+        check(newSession>session,"quick raw restart increments source session");
+        enter(newSession,0);
+        check(QFileInfo(expected.back().dir).fileName().toInt() ==
+                  3 + stops.at(0).toObject().value("timeoutDelta").toString().toInt(),
+              "restart binds the existing reservation rather than allocating at START");
+        next=100;
+        prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
+        stops.append(stopRaw(!switchImage));
+        w.onStartListenClicked();
+        waitFor([&]{return !w.m_isListening && !w.m_netController;},"listener closed and writer drained");
+        if(switchImage) {
+            auto videos=[&]{QDirIterator it(root.path(), {"*.mp4"}, QDir::Files,QDirIterator::Subdirectories);
+                int n=0; while(it.hasNext()){it.next(); if(it.fileInfo().size()>0) ++n;} return n;};
+            waitFor([&]{return videos()==4;},"old partial and replacement round each own a video pair");
+        }
+
+        QJsonArray proof;
+        QSet<QString> accounted;
+        const auto receiptPath=QDir(recorder->runDirectory()).filePath("events.jsonl");
+        const auto receipts=[&] {
+            QJsonArray out;
+            QFile file(receiptPath);
+            if(!file.open(QIODevice::ReadOnly)) return out;
+            while(!file.atEnd()) {
+                const auto row=QJsonDocument::fromJson(file.readLine()).object();
+                if(row.value("message").toString()=="raw_save_audit" ||
+                   row.value("message").toString()=="save_request_settled")
+                    out.append(row);
+            }
+            return out;
+        };
+        int receiptCount=0;
+        waitFor([&] {
+            check(recorder->flush(),"diagnostic write receipt");
+            receiptCount=0;
+            for(const auto& item:receipts())
+                if(item.toObject().value("message").toString()=="save_request_settled") ++receiptCount;
+            return receiptCount>=count;
+        }, "actual writer settlement receipts persisted");
+        const auto audit=receipts();
+        if (switchImage) {
+            bool completedOnNewMask=false, oldVideo=false, newVideo=false;
+            QFile file(receiptPath);
+            check(file.open(QIODevice::ReadOnly),"image settlements written to diagnostic log");
+            while(!file.atEnd()) {
+                const auto row=QJsonDocument::fromJson(file.readLine()).object();
+                const auto fields=row.value("fields").toObject();
+                if(row.value("message").toString()=="ring_fbp_progress" &&
+                   fields.value("round_generation").toString()=="1" && fields.value("coverage_verified").toBool() &&
+                   fields.value("accumulated").toInt()==4) {
+                    const auto lines=fields.value("rows_by_channel").toArray();
+                    completedOnNewMask=lines.size()==2 && lines[0].toArray().at(0).toInt()==2 &&
+                        lines[1].toArray().at(0).toInt()==3;
+                }
+                if(row.value("message").toString().startsWith("ring_video_") &&
+                   fields.value("measurementSession").toString()==QString::number(session)) {
+                    const auto round=fields.value("roundGeneration").toString();
+                    if(round=="0") oldVideo=!fields.value("terminal").toBool(true);
+                    if(round=="1") newVideo=fields.value("terminal").toBool(false);
+                }
+            }
+            check(completedOnNewMask && oldVideo && newVideo,"GPU settlement matches new slots; old video cannot inherit terminal");
+        }
+        QString writerRequest;
+        std::array<int,2> totals{};
+        for(std::size_t i=0;i<expected.size();++i) {
+            const auto& round=expected[i];
+            const QString name=QFileInfo(round.dir).fileName();
+            for(int c=0;c<count;++c) {
+                const auto& cols=round.column[c];
+                totals[c]+=int(cols.size());
+                int incomplete=0; for(const auto& col:cols) incomplete+=col.missing;
+                QJsonObject receipt;
+                for(const auto& item:audit) {
+                    const auto row=item.toObject();
+                    const auto f=row.value("fields").toObject();
+                    if(row.value("message").toString()=="raw_save_audit" && f.value("phase").toString()=="round" &&
+                       f.value("traceSession").toString()==QString::number(round.session) &&
+                       f.value("round").toString()==QString::number(round.round) && f.value("card").toInt(-1)==c) {
+                        check(receipt.isEmpty(),"exactly one round audit per source card");
+                        receipt=f;
+                    }
+                }
+                check(!receipt.isEmpty() && receipt.value("admitted").toString().toInt()==int(cols.size()) &&
+                      receipt.value("pairedConfirmed").toString().toInt()==int(cols.size()) &&
+                      !receipt.value("ioFault").toBool(true) &&
+                      receipt.value("sourceIncomplete").toString().toInt()==incomplete,
+                      "matching source receipt reports paired writes and input loss separately");
+                if(writerRequest.isEmpty()) writerRequest=receipt.value("requestId").toString();
+                check(!writerRequest.isEmpty() && receipt.value("requestId").toString()==writerRequest &&
+                      !receipt.value("captureId").toString().isEmpty(),"round source capture/writer request");
+                for(int lane=0;lane<2;++lane) {
+                    const QString fileName=QString("Card%1_Ch%2_oracle_%3.dat").arg(c+1).arg(lane ? "B" : "A")
+                        .arg(round.fileSequence,3,10,QChar('0'));
+                    const QString relative=name+"/"+fileName;
+                    QFile bytes(root.filePath(relative));
+                    check(bytes.open(QIODevice::ReadOnly),"expected source card and lane file");
+                    const QByteArray got=bytes.readAll();
+                    QByteArray want(int(cols.size())*samples*2,'\0');
+                    for(std::size_t t=0;t<cols.size();++t)
+                        for(int n=0;n<samples;++n) {
+                            const bool erased=cols[t].missing && (n*8/payload)==2;
+                            const qfloat16 sample(float(erased ? 0 : value(cols[t].tag,c,lane,n)));
+                            std::memcpy(want.data()+(t*samples+n)*2,&sample,2);
+                        }
+                    if(got!=want) std::cerr << "byte mismatch " << relative.toStdString() <<
+                        " actual=" << got.size() << " expected=" << want.size() << '\n';
+                    check(got==want,"both lanes match every expected half-float bit in source trigger order");
+                    accounted.insert(relative);
+                    QJsonArray ids;for(const auto& col:cols) ids.append(col.tag);
+                    proof.append(QJsonObject{{"sessionOrder",round.session==session ? 0 : 1},
+                        {"round",QString::number(round.round)},{"card",c},{"lane",lane},{"dir",name},
+                        {"fileSequence",round.fileSequence},{"ids",ids},{"confirmed",int(cols.size())},{"sourceIncomplete",incomplete},
+                        {"sha256",QString::fromLatin1(QCryptographicHash::hash(got,QCryptographicHash::Sha256).toHex())}});
+                }
+            }
+        }
+        for(int c=0;c<count;++c) {
+            int n=0;
+            for(const auto& item:audit) {
+                const auto row=item.toObject();
+                const auto f=row.value("fields").toObject();
+                if(row.value("message").toString()!="save_request_settled" ||
+                   f.value("requestId").toString()!=writerRequest || f.value("card").toInt(-1)!=c) continue;
+                check(f.value("confirmed").toString().toInt()==totals[c] &&
+                      f.value("discarded").toString()=="0" && f.value("failed").toString()=="0" &&
+                      !f.value("ioFault").toBool(true),"final pair receipt settles only its own bytes");
+                ++n;
+            }
+            check(n==1,"single final request receipt per card");
+        }
+        QDirIterator files(root.path(),{"*.dat"},QDir::Files,QDirIterator::Subdirectories);
+        while(files.hasNext()) check(accounted.remove(root.relativeFilePath(files.next())),
+            "unexpected lane, directory, late fragment, or post-STOP write");
+        check(accounted.isEmpty(),"no missing actual output");
+        writeMarker(root,"oracle.json",{{"files",proof},{"stops",stops},{"controlSlots",controls},
+            {"logicalPreset",logical},{"cards",count},{"timeoutOnly",timeoutOnly},
+            {"autoRequest",QString::number(autoRequest)},{"writerRequest",writerRequest},
+            {"program",QString::fromLatin1(PAIMAGE_GIT_SHA)}});
+        QFile::remove(paimageSettingsPath());
+        std::cout<<"PASS raw oracle "<<root.path().toStdString()<<": "<<proof.size()<<" exact lane files; "
+                 <<totals[0]<<"/"<<totals[1]<<" confirmed pairs, preset "<<logical<<", K="<<controls<<'\n';
+    }

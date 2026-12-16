@@ -483,10 +483,10 @@ struct RingVideoRecorder::State {
     std::condition_variable cv;
     Completion completion;
     std::optional<Inbox> front,next;
-    Round sealedThrough, lastBoundary, missed;
+    Round sealedThrough, lastBoundary, missed, stoppedInputThrough;
     Clock::time_point boundaryAt{};
     QString boundaryReason;
-    quint64 session=0, serial=0;
+    quint64 session=0, serial=0, stoppedSessionThrough=0;
     bool stopping=false, disabled=false, simulateMissingMf=false, draining=false;
     std::atomic<bool> exited{false}, timedOut{false};
 #ifdef RING_VIDEO_RECORDER_TEST
@@ -537,10 +537,26 @@ struct RingVideoRecorder::State {
         cv.notify_one();
     }
 
+    void closeInput(Inbox& box, Clock::time_point now, const QString& reason) {
+        if (!box.end && box.closingReason.isEmpty()) {
+            box.life.close(now);
+            box.closingReason = reason;
+        }
+    }
+
+    void fenceSession(quint64 ended, Clock::time_point now, const QString& reason) {
+        if (!ended) return;
+        stoppedSessionThrough = std::max(stoppedSessionThrough, ended);
+        for (auto* slot : {&front, &next})
+            if (*slot && (*slot)->info.round.measurementSession <= ended)
+                closeInput(**slot, now, reason);
+    }
+
     void miss(Round round,bool terminal) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (session && session!=round.measurementSession) return;
-        if (auto* box=lookup(round);box && !box->end) {
+        auto* box = lookup(round);
+        if (!box && session && session!=round.measurementSession) return;
+        if (box && !box->end) {
             ++box->dropped;
             if (terminal) close(*box,Clock::now(),QStringLiteral("terminal_unavailable"));
         } else if (terminal) sealedThrough=std::max(sealedThrough,round);
@@ -562,10 +578,15 @@ struct RingVideoRecorder::State {
         std::optional<Images> replaced;
         std::unique_lock<std::mutex> lock(mutex);
         const auto when=info.start;
-        if (stopping || disabled || exited || (session && session!=info.round.measurementSession))
-            return false;
+        if (stopping || disabled || exited) return false;
         auto* box=lookup(info.round);
-        if (existingOnly && (!box || box->info.instance!=existingOnly)) return false;
+        if (existingOnly) {
+            if (!terminal || !box || box->info.instance != existingOnly) return false;
+        } else if ((session && session != info.round.measurementSession) ||
+                   info.round.measurementSession <= stoppedSessionThrough ||
+                   (stoppedInputThrough.valid() && info.round <= stoppedInputThrough)) {
+            return false;
+        }
         if (box) {
             expire(*box,when);
             if (box->end) return false;
@@ -791,9 +812,28 @@ RingVideoRecorder::BoundarySink RingVideoRecorder::boundarySink() const {
 }
 
 void RingVideoRecorder::beginMeasurement(quint64 session) {
-    m_state->seal(QStringLiteral("session_changed"));
     std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (m_state->session && m_state->session < session)
+        m_state->fenceSession(m_state->session, Clock::now(), QStringLiteral("session_changed"));
     m_state->session=session;
+    m_state->cv.notify_one();
+}
+
+void RingVideoRecorder::endMeasurement(quint64 session) {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    m_state->fenceSession(session, Clock::now(), QStringLiteral("measurement_stopped"));
+    m_state->cv.notify_one();
+}
+
+void RingVideoRecorder::suspendImaging(paimage::RoundIdentity through) {
+    if (!through.valid()) return;
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    m_state->stoppedInputThrough = std::max(m_state->stoppedInputThrough, through);
+    const auto now = Clock::now();
+    for (auto* slot : {&m_state->front, &m_state->next})
+        if (*slot && (*slot)->info.round <= through)
+            m_state->closeInput(**slot, now, QStringLiteral("imaging_stopped"));
+    m_state->cv.notify_one();
 }
 
 void RingVideoRecorder::missFrame(Round round,bool terminal) {
@@ -802,8 +842,7 @@ void RingVideoRecorder::missFrame(Round round,bool terminal) {
 
 quint64 RingVideoRecorder::openInstance(Round round) const {
     std::lock_guard<std::mutex> lock(m_state->mutex);
-    if (m_state->stopping || m_state->disabled ||
-        (m_state->session && m_state->session!=round.measurementSession)) return 0;
+    if (m_state->stopping || m_state->disabled) return 0;
     const auto* box=m_state->lookup(round);
     return box && !box->end && Clock::now()<box->life.expires() ? box->info.instance : 0;
 }

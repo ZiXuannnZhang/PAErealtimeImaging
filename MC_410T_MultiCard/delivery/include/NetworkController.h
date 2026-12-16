@@ -153,6 +153,12 @@ public:
     // 方案A：请求全部保存器在队列排空后刷盘关闭当前会话文件（会话边界主动落盘）
     void     requestCloseSavers();
     // 更新生产输出边界使用的逻辑轮次计数（环形模式由 Ring 配置覆盖）。
+    // GUI/controller thread: stage the acquisition-owned values for a fresh
+    // raw session. The source ignores edits to this plan once START is queued.
+    void stageAcquisitionRoundPlan(const AcquisitionRoundPlan& plan);
+    const std::optional<AcquisitionSourceContract>& activeAcquisitionSource() const {
+        return m_activeAcquisitionSource;
+    }
     void setLogicalTriggersPerRound(std::uint64_t count);
     // Canonical physical-round idle timeout. Ring mode supplies
     // RingReconCudaConfig.timeoutResetSec; this setter is also valid before
@@ -168,7 +174,8 @@ public:
     // 返回 false 表示参数被校验拒绝，全部 stage 的既有配置保持原值不变。
     // 成功时立即生效于各 stage 下一个出队帧，不等待轮次/会话边界，也不需要重启
     // 采集或重建服务。每卡一个实例，各自持有独立的系数缓存与配置副本。
-    bool setFrontendFilterConfig(const frontend_filter::Config& config);
+    bool setFrontendFilterConfig(const frontend_filter::Config& config,
+                                 std::uint64_t imagingRevision = 0);
     frontend_filter::Config frontendFilterConfig() const { return m_frontendFilterConfig; }
     paimage::PhysicalRoundNormalizer::Snapshot physicalRoundSnapshot() const;
     // 重新配置（采集时间改变时传入，无需重建线程）
@@ -182,6 +189,9 @@ public:
                            QString trigger = QStringLiteral("api"));
     bool sendStartMeasure();
     bool sendStopMeasure();
+#ifdef MAINWINDOW_START_TEST_SEAM
+    void failNextPaimageStopForTest() { if (m_paimage) m_paimage->failNextStopForTest(); }
+#endif
     // 测量门控：true=开始测量（处理并显示数据），false=停止测量（丢弃数据）
     // 仅保留给旧测试/兼容调用方；生产 Start/Stop 必须走 session transaction。
     void setMeasureEnabled(bool enable);
@@ -242,6 +252,8 @@ signals:
     void measurementStarted(const QString& measurementSessionId);
     void measurementStartFailed(const QString& measurementSessionId,
                                 const QString& reason);
+    // PAimage local input fence only, never a hardware or writer receipt.
+    void measurementInputFenced(quint64 measurementSession);
     void measurementStopped(const QString& measurementSessionId,
                             bool commandSucceeded);
     void measurementStopFailed(const QString& measurementSessionId,
@@ -437,6 +449,9 @@ private:
     bool m_measurementRunning = false;
     enum class MeasurementState { Disarmed, Preparing, Armed, Running, Stopping, Fault };
     MeasurementState m_measurementState = MeasurementState::Disarmed;
+    AcquisitionRoundPlan m_nextAcquisitionPlan;
+    std::optional<AcquisitionRoundPlan> m_pendingAcquisitionPlan;
+    std::optional<AcquisitionSourceContract> m_activeAcquisitionSource;
     QString m_measurementFaultReason;
     std::atomic<quint64> m_feedbackSequence{0};
     std::atomic<quint64> m_feedbackTimeoutCount{0};
@@ -448,7 +463,9 @@ private:
     FrontendPreprocessor::RingSink                 m_ringFeedSink;   // 环形实时馈送回调
     // Frontend 滤波配置副本：stage 创建前即有效，创建时写入新 stage，
     // 之后的变更逐卡下发（见 setFrontendFilterConfig）。
-    frontend_filter::Config                        m_frontendFilterConfig;
+    frontend_filter::Config m_frontendFilterConfig;
+    std::shared_ptr<const frontend_filter::Bank> m_frontendFilterBank;
+    std::uint64_t m_frontendImagingRevision = 0;
     std::vector<std::unique_ptr<DisplayBuffer>>    m_displayBuffers;
     // Explicit shutdown joins these workers; declaration order also keeps the
     // display and Ring dependencies alive through stage member destruction.

@@ -84,6 +84,8 @@ public:
     };
     BoundarySink boundarySink() const; // weak, callable directly on source thread
     void beginMeasurement(quint64 session);
+    void endMeasurement(quint64 session);  // successful local input fence only
+    void suspendImaging(paimage::RoundIdentity through);
     void missFrame(paimage::RoundIdentity round, bool terminal);
     // Terminal publication may lag a newer preview. A matched recording owns
     // its original directory, independent of the currently displayed round.

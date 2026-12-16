@@ -453,7 +453,12 @@ MainWindow::MainWindow(QWidget *parent)
             m_ringPresentation.completeSnapshot(round);
         }
 
-        bool display = m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1 && m_imagingEnabled &&
+        bool currentSource = true;
+        if (m_isListening) {
+            const std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+            currentSource = m_ringAdmissionSession == measurementSession;
+        }
+        bool display = currentSource && m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1 && m_imagingEnabled &&
             !m_ringSnapshotAdmissionBlocked.load(std::memory_order_acquire) &&
             (!m_isListening || (m_firstRingMeasurementSession && measurementSession >= m_firstRingMeasurementSession)) &&
             submitIndex > m_lastPresentedRingSubmit && m_timeoutPresentation.accepts(measurementSession, roundGeneration);
@@ -522,23 +527,15 @@ MainWindow::MainWindow(QWidget *parent)
             if (image1.isNull() || image2.isNull()) return;
             QMetaObject::invokeMethod(qApp, [=]() mutable {
                 (void)lease; // Hold admission through queued GUI publication, including a stale drop.
-                if (!owner || !win || !ctrl || ctrl->serviceLifecycleToken() != lifecycle ||
+                if (!owner) return;
+                // A terminal already owned by a recorder may arrive after its
+                // raw or imaging input fence. It cannot open another inbox,
+                // repaint the preview, or extend the closing deadline.
+                if (videoInstance && owner->m_ringVideoRecorder && owner->m_ringVideoConfig.enabled &&
+                    !owner->m_closing)
+                    owner->m_ringVideoRecorder->deliverTerminal(round,videoInstance,image1,image2);
+                if (!display || !win || !ctrl || ctrl->serviceLifecycleToken() != lifecycle ||
                     ctrl->ringDisplayNx() != nx || !owner->m_imagingEnabled) return;
-                // A newer preview can overtake R's already-qualified terminal
-                // while it renders. Deliver to R's original, still-open inbox
-                // before any UI-only monotonic/timeout filter. This cannot
-                // create a recording, reopen a tombstone, or repaint R.
-                if (videoInstance && videoEpoch==owner->m_videoEpoch && owner->m_ringVideoRecorder &&
-                    owner->m_ringVideoConfig.enabled && !owner->m_closing && owner->m_isMeasuring &&
-                    owner->m_netController && owner->m_netController->isSaving() &&
-                    !owner->m_ringSnapshotAdmissionBlocked.load()) {
-                    bool current=false;
-                    { const std::lock_guard<std::mutex> lock(owner->m_ringAssemblerMutex);
-                      current=owner->m_ringAdmissionSession==round.measurementSession; }
-                    if (current)
-                        owner->m_ringVideoRecorder->deliverTerminal(round,videoInstance,image1,image2);
-                }
-                if (!display) return;
                 const auto ui = owner->m_roundUi.snapshot();
                 if (owner->m_ringSnapshotAdmissionBlocked.load() || ui.epoch != presentationEpoch ||
                     !owner->m_timeoutPresentation.accepts(measurementSession, roundGeneration)) return;
@@ -557,7 +554,8 @@ MainWindow::MainWindow(QWidget *parent)
                     const std::lock_guard<std::mutex> lock(owner->m_ringAssemblerMutex);
                     if (owner->m_ringSnapshotAdmissionBlocked.load() ||
                         owner->m_roundUi.snapshot().epoch != presentationEpoch ||
-                        (owner->m_ringAdmissionSession && owner->m_ringAdmissionSession != round.measurementSession) ||
+                        ((owner->m_isListening || owner->m_ringAdmissionSession) &&
+                         owner->m_ringAdmissionSession != round.measurementSession) ||
                         (owner->m_lastPresentedRingRound.valid() && round < owner->m_lastPresentedRingRound) ||
                         submitIndex <= owner->m_lastPresentedRingSubmit ||
                         !owner->m_timeoutPresentation.accepts(measurementSession, roundGeneration)) return;
@@ -730,6 +728,13 @@ MainWindow::MainWindow(QWidget *parent)
         if (!frame || !m_ringAssembler || !m_ringAssemblerConfigured) return false;
         std::lock_guard<std::mutex> assemblerLock(m_ringAssemblerMutex);
         if (!m_ringAssemblerConfigured) return false;
+        if (frame->frontendFilterRevision != 0) {
+            if (!matchesRingAdmission(*frame)) return false;
+            if (m_assemblerMeasurementSession != frame->measurementSession) {
+                m_ringAssembler->beginMeasurementSession(frame->measurementSession);
+                m_assemblerMeasurementSession = frame->measurementSession;
+            }
+        }
         if (!frame->hasPhysicalRoundIdentity()) {
             if (!m_ringInvalidIdentityReported.exchange(true,
                                                         std::memory_order_acq_rel)) {
@@ -776,13 +781,14 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
 
+        const bool wasChecked = m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
             m_chkRealtimeImaging->setEnabled(!m_closing);
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
-            finalizeRingVideo(QStringLiteral("imaging_stopped"));
+            if (wasChecked) suspendRingVideoInput();
             m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
             setRingImagingStatusText(QStringLiteral("成像已停止"));
@@ -821,6 +827,11 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_imagingController && m_imagingController->isRingMode()) {
             configureRingAssembler();
             startRingFeedWorker();
+            // An automatic direction/origin service restart can reuse the
+            // prepared immutable input revision, but only after this Ready.
+            std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+            m_ringInputRevision = m_preparedImageRevision;
+            m_ringInputSamples = m_imagingController->ringConfig().sampDepth;
         }
         if (m_imagingBypass) m_imagingBypass->setServiceReady(true);
         m_imagingServiceReady.store(true, std::memory_order_release);
@@ -2186,33 +2197,17 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     m_netController->setDiagnosticContext(
         m_diagnosticListenId,
         targetSourceKind);
-    // 物理轮次启动策略（Session B）：读取“设为默认”保存值。即使本次启动后用户
-    // 尚未打开 RingConfigDialog，保存的 policy 也在 PAimage backend 创建前经
-    // controller 成员生效（createPaimageBackend 时写入 Backend::Settings）；
-    // 无保存历史时 helper 回退出厂 1 / false，与 Session A 编译期默认一致。
-    {
-        const RoundPolicySettings::Policy roundPolicy = RoundPolicySettings::loadDefault();
-        m_netController->setStartupFilterTriggerCount(roundPolicy.startupFilterTriggerCount);
-        m_netController->setDisableCountBoundary(roundPolicy.disableCountBoundary);
-    }
-    // 前端滤波（逐 A-line 零相位）：读取“设为默认”保存值。即使本次启动后用户
-    // 尚未打开 RingConfigDialog，保存的滤波参数也在 frontend stage 创建前经
-    // controller 成员生效（新建 stage 时写入其独立系数缓存）；无保存历史时回退
-    // 出厂 true/0.4/2 + true/60.0/2。本接线只覆盖 Frontend Preprocessing 配置，
-    // 与重建配置的下发相互独立。
-    m_netController->setFrontendFilterConfig(
-        RingConfigDialog::loadFrontendFilterDefaults());
-    // Preserve the ring dialog's canonical timeout even if the ImagingSvc
-    // is currently stopped. The PAimage normalizer is created with this
-    // value when the listener starts.
-    if (m_imagingController && m_imagingController->isRingMode())
-        m_netController->setPhysicalRoundTimeout(
-            m_imagingController->ringConfig().timeoutResetSec);
+    const auto rawPlan = requestedAcquisitionPlan();
+    m_netController->stageAcquisitionRoundPlan(rawPlan);
+    if (m_preparedImageRevision && m_chkRealtimeImaging->isChecked())
+        m_netController->setFrontendFilterConfig(m_ringImageFrontend, m_preparedImageRevision);
+    else
+        m_netController->setFrontendFilterConfig(RingConfigDialog::loadFrontendFilterDefaults());
     recordAcquisitionSnapshot(onlineIPs, QStringLiteral("listen_starting"));
     // 环形实时馈送回调：DataProcessor 每触发直连入队（须在 start() 之前设置）
     m_netController->setRingFeedSink(
         [this](const TriggerGroupConstPtr& frame) {
-            return ringFeedSink(frame);
+            return ringFeedSink(frame, true);
         });
     // This edge reports the existing acquisition gate; it does not certify
     // that ImagingSvc consumed all blocks or that a final image was delivered.
@@ -2484,10 +2479,13 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         logMessage(QString("❌ 测量会话启动失败并已回滚：%1（%2）")
                    .arg(sessionId, reason));
     });
+    connect(m_netController, &NetworkController::measurementInputFenced, this, [this](quint64 session) {
+        if (m_ringVideoRecorder) m_ringVideoRecorder->endMeasurement(session);
+        updateVideoStatus();
+    });
     connect(m_netController, &NetworkController::measurementStopped,
             this, [this](const QString& sessionId, bool) {
         m_isMeasuring = false;
-        finalizeRingVideo(QStringLiteral("measurement_stopped"));
         freezeMeasurementConfig(false);
         setBtnText(ui->btnStartMeasure, "开始测量");
         ui->btnStartMeasure->setProperty("state", QVariant());
@@ -2497,8 +2495,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
             this, [this](const QString& sessionId, const QString& reason) {
-        finalizeRingVideo(QStringLiteral("measurement_stop_failed"));
-        logMessage(QString("⚠️ 测量停止失败，已 disarm 处理器但硬件状态需复核：%1（%2）")
+        logMessage(QString("⚠️ STOP 发送失败，保留本次测量与保存状态：%1（%2）")
                    .arg(sessionId, reason));
     });
 
@@ -2521,26 +2518,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     // 数据格式参数：与线性实例相同来源（注册表，默认 250 MSa/s 满速率 32bit Q16.16）
     cfg.bitsPerChannel = m_bitsPerChannel;
     cfg.sampleIntervalNs = m_sampleIntervalNs;
-    // 每圈设计触发数：环形模式下由「单圈总A-line数 / 启用通道数」推导。
-    // 必须在这里写进 AcqConfig——startPaimage 用 m_config = config 整体覆盖，
-    // 若仍带上注册表默认4000，任何先前下发的环形推导值都会被抹掉，前端刷新
-    // 闸门（logicalTriggerIndex >= 阈值即不再推前端）就停在写死的 4000，
-    // 表现为触发数过 4000 后时域/频域显示与实时成像不再刷新而保存照常。
-    cfg.logicalTriggersPerRound = m_logicalTriggersPerRound;
-    if (m_imagingController && m_imagingController->isRingMode()) {
-        const RingReconCudaConfig &ringCfg = m_imagingController->ringConfig();
-        const int derived = ringLogicalTriggersPerRound(ringCfg.alinesPerFrame,
-                                                        ringCfg.enabledChannelCount);
-        if (derived > 0) {
-            cfg.logicalTriggersPerRound = derived;
-        } else {
-            logMessage(QStringLiteral("⚠️ 环形几何无法推导每圈设计触发数"
-                                      "（单圈总A-line数=%1 通道数=%2），闸门回退到默认 %3")
-                       .arg(ringCfg.alinesPerFrame)
-                       .arg(ringCfg.enabledChannelCount)
-                       .arg(m_logicalTriggersPerRound));
-        }
-    }
+    cfg.logicalTriggersPerRound = rawPlan.logicalTriggers;
     {
         QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
         cfg.diagnosticLevel = ui->chkDiagnosticMode->isChecked() ? 1 : 0;
@@ -2652,16 +2630,7 @@ void MainWindow::onStartMeasureClicked()
 {
     if (!m_isMeasuring) {
         if (!m_netController || m_measurementConfigFrozen) return;
-        if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
-            ensureRingConfigDialog();
-            m_ringConfigDialog->setAcquisitionParams(
-                m_sampleIntervalNs, ui->edtDataTime->text().toInt());
-            QString error;
-            m_measurementRingImagingAvailable = m_ringConfigDialog->prepareMeasurement(&error);
-            if (!m_measurementRingImagingAvailable.load()) {
-                logMessage(QStringLiteral("本次继续采集原始数据，环形重建配置不可用：%1").arg(error));
-            }
-        }
+        m_netController->stageAcquisitionRoundPlan(requestedAcquisitionPlan());
         recordDiagnosticAction(QStringLiteral("measure_button"),
                                {{QStringLiteral("phase"), QStringLiteral("start")}});
         // 功能整合：开始测量前先下发配置参数，再发送开始测量命令
@@ -2979,30 +2948,30 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
         // 实时成像期间锁定成像参数与采集控制，避免运行中修改参数引发重启竞态/尺寸不匹配
         setImagingParamControlsEnabled(false);
         if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
-            ensureRingConfigDialog();
-            if (!m_measurementConfigFrozen)
-                m_ringConfigDialog->setAcquisitionParams(
-                    m_sampleIntervalNs, ui->edtDataTime->text().toInt());
-            const bool valid = m_measurementConfigFrozen
-                ? m_measurementRingImagingAvailable.load() : m_ringConfigDialog->applyConfig();
-            if (!valid) {
-                // 校验拒绝只撤销本次 UI 请求；不能走停止回调，影响已有服务。
-                QSignalBlocker blocker(m_chkRealtimeImaging);
-                m_chkRealtimeImaging->setChecked(false);
-                m_chkRealtimeImaging->setEnabled(true);
-                setImagingParamControlsEnabled(true);
+            QString error;
+            if (!prepareRingImaging(error)) {
+                // Reject only the imaging subscription. Never touch raw
+                // CONFIG/START, the measurement binding or the save queues.
+                {
+                    const QSignalBlocker blocker(m_chkRealtimeImaging);
+                    m_chkRealtimeImaging->setChecked(false);
+                    m_chkRealtimeImaging->setEnabled(true);
+                }
+                setImagingParamControlsEnabled(!m_imagingController->hasActiveService());
                 recordDiagnosticAction(QStringLiteral("imaging_start_rejected"),
-                    {{"reason", QStringLiteral("ring_config_invalid")}});
+                    {{"reason", QStringLiteral("ring_config_invalid")}, {"detail", error}});
+                if (m_measurementConfigFrozen) {
+                    if (!m_imagingController->hasActiveService())
+                        m_measurementRingImagingAvailable.store(false, std::memory_order_release);
+                    setRingImagingStatusText(error);
+                    logMessage(error);
+                } else {
+                    QMessageBox::warning(this, QStringLiteral("参数错误"), error);
+                }
                 return;
             }
-            // 请求成像即打开旁路门控；服务连接完成前帧明确记为 ServiceNotReady。
             configureRingAssembler();
             startRingFeedWorker();
-            const auto active = ChannelNaming::selectionMask(m_imagingController->ringConfig().enabledChannels);
-            if (m_measurementConfigFrozen && m_ringConfigDialog->acceptedChannelMask() != active)
-                logMessage(QStringLiteral("本次测量使用 %1；已申请的 %2 下次测量生效")
-                    .arg(ChannelNaming::maskNames(active),
-                         ChannelNaming::maskNames(m_ringConfigDialog->acceptedChannelMask())));
         }
         const bool alreadyRunning = m_imagingController->isRunning();
         if (m_imagingController->startSvc()) {
@@ -3011,13 +2980,14 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 // 此时 svcReady 不会再发出，直接恢复馈送与 UI 状态，
                 // 避免环形模式无成像弹窗/线性模式定时器不启动
                 m_imagingEnabled = true;
-                m_imagingServiceReady.store(true, std::memory_order_release);
                 if (m_imagingController->isRingMode()) {
                     configureRingAssembler();
                     startRingFeedWorker();
+                    if (m_imagingBypass) m_imagingBypass->setServiceReady(true);
                 } else {
                     m_imagingTimer->start();
                 }
+                m_imagingServiceReady.store(true, std::memory_order_release);
                 if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
                 onImagingStarted();
                 updateRingImagingStatus();   // 环形模式：服务就绪后先显示“成像中，等待重建数据…”
@@ -3038,8 +3008,9 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             setImagingParamControlsEnabled(!m_imagingController->hasActiveService());
         }
     } else {
-        // 停止成像
-        finalizeRingVideo(QStringLiteral("imaging_stopped"));
+        // Imaging unsubscribe only. An already-open recording may take its
+        // own terminal payload within the bounded closing window.
+        suspendRingVideoInput();
         m_chkRealtimeImaging->setEnabled(false);
         stopRingFeedWorker();
         // 取消勾选时清除参数变更的自动重启意图，避免停止过程中服务又自动重启、
@@ -3065,6 +3036,65 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
 // =====================================================================
 // 采集参数仍须等原始测量/服务收尾，不与“成像参数”编辑入口共用锁。
 // =====================================================================
+AcquisitionRoundPlan MainWindow::requestedAcquisitionPlan() const
+{
+    if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
+        auto plan = m_requestedAcquisitionPlan ? *m_requestedAcquisitionPlan : RoundPolicySettings::loadRingPlan();
+        if (plan.hasGeometry()) return plan;
+        // Preserve the existing standalone acquisition fallback without
+        // treating it as a validated imaging geometry.
+        plan.totalAlines = plan.channelCount = 0;
+        plan.logicalTriggers = m_logicalTriggersPerRound;
+        return plan;
+    }
+    const auto policy = RoundPolicySettings::loadDefault();
+    return {0, 0, m_logicalTriggersPerRound, policy.startupFilterTriggerCount,
+            policy.disableCountBoundary, 0.0};
+}
+
+bool MainWindow::prepareRingImaging(QString& error)
+{
+    ensureRingConfigDialog();
+    const auto* source = m_netController && m_netController->activeAcquisitionSource()
+        ? &*m_netController->activeAcquisitionSource() : nullptr;
+    m_ringConfigDialog->setAcquisitionParams(
+        source ? source->source.sampleIntervalNs : m_sampleIntervalNs,
+        source ? source->source.acqTimeNs : ui->edtDataTime->text().toInt());
+    frontend_filter::Config filter;
+    AcquisitionRoundPlan geometry;
+    if (!m_ringConfigDialog->prepareImaging(source, m_netController ? m_netController->activePaimageSlots() : 0,
+                                          filter, geometry, &error)) return false;
+    const auto revision = ++m_imageRevisionSerial;
+    // All cards receive the new bank before admission can open. An old
+    // frontend task carries its own revision and cannot enter this subscription.
+    m_imagingServiceReady.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        m_ringReadyFromRound = {};
+        m_ringInputRevision = 0;
+    }
+    if (m_netController && !m_netController->setFrontendFilterConfig(filter, revision)) {
+        error = QStringLiteral("成像滤波配置不可用");
+        return false;
+    }
+    m_ringImageFrontend = filter;
+    m_ringImagePlan = geometry;
+    m_preparedImageRevision = revision;
+    {
+        std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        m_ringInputRevision = revision;
+        m_ringInputSamples = m_imagingController->ringConfig().sampDepth;
+    }
+    m_ringRoundDirection.request(m_imagingController->ringConfig().sectorCcw);
+    m_measurementRingImagingAvailable.store(true, std::memory_order_release);
+    recordDiagnosticAction(QStringLiteral("imaging_revision_prepared"),
+        {{"revision",QString::number(revision)},{"channels",ringInputChannels()},
+         {"samples",m_imagingController->ringConfig().sampDepth},
+         {"measurementSession",QString::number(source ? source->measurementSession : 0)}});
+    if (m_measurementConfigFrozen) m_ringConfigDialog->setMeasurementConfigFrozen(true);
+    return true;
+}
+
 void MainWindow::freezeMeasurementConfig(bool frozen)
 {
     m_measurementConfigFrozen = frozen;
@@ -4494,28 +4524,12 @@ void MainWindow::ensureRingConfigDialog()
         m_motorScanMonitor->setParamsFile(path);
         logMessage(QStringLiteral("电机联动参数文件已切换：%1").arg(path));
     });
-    // Session B：RingConfigDialog 应用/确定（含成像启动下发）成功后，把当前
-    // 物理轮次启动策略转发给当前 NetworkController 的 Session A production API。
-    connect(m_ringConfigDialog, &RingConfigDialog::roundPolicyChanged,
-            this, [this](quint64 startupFilterCount, bool disableCountBoundary) {
-        if (!m_netController) return;
-        m_netController->setStartupFilterTriggerCount(startupFilterCount);
-        m_netController->setDisableCountBoundary(disableCountBoundary);
-    });
-    // 前端滤波参数：与重建配置的下发相互独立，只进 Frontend Preprocessing 配置。
-    connect(m_ringConfigDialog, &RingConfigDialog::frontendFilterChanged,
-            this, [this](const frontend_filter::Config& config) {
-        if (!m_netController) return;
-        m_netController->setFrontendFilterConfig(config);
-    });
-    // 采集侧使用同一份已应用的组包几何和超时设置，独立于实时成像启动。
-    connect(m_ringConfigDialog, &RingConfigDialog::ringRoundTriggersChanged,
-            this, [this](quint64 logicalTriggersPerRound) {
-        if (!m_netController) return;
-        m_netController->setLogicalTriggersPerRound(logicalTriggersPerRound);
-    });
-    connect(m_ringConfigDialog, &RingConfigDialog::roundTimeoutChanged, this, [this](double seconds) {
-        if (m_netController) m_netController->setPhysicalRoundTimeout(seconds);
+    // The dialog may stage the next acquisition plan while editing. Only the
+    // raw start transaction installs it. Frontend filter revisions instead
+    // follow the imaging request, not these acquisition settings.
+    connect(m_ringConfigDialog, &RingConfigDialog::acquisitionPlanRequested,
+            this, [this](const AcquisitionRoundPlan& plan) {
+        m_requestedAcquisitionPlan = plan;
     });
     connect(m_ringConfigDialog, &RingConfigDialog::videoRecordConfigChanged,
             this, [this](const RingVideoConfig& config) {
@@ -4566,7 +4580,11 @@ void MainWindow::onImagingConfigClicked()
     if (imagingConfigLocked()) return;
     if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
         ensureRingConfigDialog();
-        m_ringConfigDialog->setAcquisitionParams(m_sampleIntervalNs, ui->edtDataTime->text().toInt());
+        const auto* source = m_netController && m_netController->activeAcquisitionSource()
+            ? &*m_netController->activeAcquisitionSource() : nullptr;
+        m_ringConfigDialog->setAcquisitionParams(
+            source ? source->source.sampleIntervalNs : m_sampleIntervalNs,
+            source ? source->source.acqTimeNs : ui->edtDataTime->text().toInt());
         m_ringConfigDialog->exec();
         return;
     }
@@ -5135,7 +5153,6 @@ void MainWindow::onImagingStarted()
 
 void MainWindow::onImagingStopped()
 {
-    finalizeRingVideo(QStringLiteral("imaging_stopped"));
     // 保存当前像素图色条范围（切回频率颜色图前）并持久化
     if (m_colorMap) {
         m_pixelColorRange = m_colorMap->dataRange();
@@ -5247,7 +5264,7 @@ void MainWindow::onImagingImageReady(const QImage &image, int seq)
 
 void MainWindow::onImagingError(const QString &error)
 {
-    finalizeRingVideo(QStringLiteral("imaging_stopped"));
+    suspendRingVideoInput();
     m_imagingServiceReady.store(false, std::memory_order_release);
     m_restartRingOnSvcStop = false;
     m_ringSnapshotAdmissionBlocked.store(true, std::memory_order_release);
@@ -5522,6 +5539,7 @@ void MainWindow::stopRingFeedWorker()
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         m_ringReadyFromRound = {};
+        m_ringInputRevision = 0;
     }
     if (!m_imagingBypass) return;
     const auto beginNs = paimage::SocketReceiver::now();
@@ -5535,10 +5553,24 @@ void MainWindow::stopRingFeedWorker()
          {"clearReason", QStringLiteral("disabled")}});
 }
 
-ImagingSubmitResult MainWindow::ringFeedSink(const TriggerGroupConstPtr& frame)
+bool MainWindow::matchesRingAdmission(const TriggerGroup& frame) const
+{
+    const paimage::RoundIdentity round{frame.measurementSession, frame.roundGeneration};
+    return m_ringInputRevision && frame.frontendFilterRevision == m_ringInputRevision &&
+           frame.sampleCount == m_ringInputSamples && m_ringAdmissionSession &&
+           round.measurementSession == m_ringAdmissionSession && m_ringReadyFromRound.valid() &&
+           m_ringReadyFromRound <= round && m_imagingServiceReady.load(std::memory_order_acquire) &&
+           m_measurementRingImagingAvailable.load(std::memory_order_acquire);
+}
+
+ImagingSubmitResult MainWindow::ringFeedSink(const TriggerGroupConstPtr& frame, bool fromListener)
 {
     if (!m_imagingBypass) return ImagingSubmitResult::Disabled;
-    if (frame && frame->normalizationApplied) {
+    if (fromListener) {
+        if (!frame || !frame->hasPhysicalRoundIdentity()) return ImagingSubmitResult::InvalidFrame;
+        std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
+        if (!matchesRingAdmission(*frame)) return ImagingSubmitResult::ServiceNotReady;
+    } else if (frame && frame->normalizationApplied) {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         const paimage::RoundIdentity round{frame->measurementSession, frame->roundGeneration};
         if (m_ringAdmissionSession && round.measurementSession == m_ringAdmissionSession &&
@@ -5564,6 +5596,7 @@ void MainWindow::configureRingAssembler()
         cfg.alinesPerFrame / cfg.enabledChannelCount == 2 * cfg.alinesPerChannelPerFrame &&
         cfg.alinesPerFrame % (cfg.enabledChannelCount * cfg.alinesPerChannelPerBlock) == 0;
     if (!roundConfigValid) {
+        m_ringAssemblerConfigured = false;
         recordDiagnosticAction(QStringLiteral("imaging_assembler_invalid_config"),
             {{"enabledChannelCount", cfg.enabledChannelCount},
              {"alinesPerFrame", cfg.alinesPerFrame},
@@ -5600,9 +5633,9 @@ void MainWindow::configureRingAssembler()
                                  step, cfg.alinesPerChannelPerFrame,
                                  cfg.triggerWlOdd, cfg.timeoutResetSec,
                                  cfg.sectorCcw);
-      if (physicalRound.measurementSession != 0)
-          m_ringAssembler->beginMeasurementSession(
-              physicalRound.measurementSession); }
+      m_assemblerMeasurementSession = physicalRound.measurementSession;
+      if (m_assemblerMeasurementSession)
+          m_ringAssembler->beginMeasurementSession(m_assemblerMeasurementSession); }
     m_ringAssemblerConfigured = true;
     m_roundUi.reset();   // 新组包会话：每轮计数与快照准入空间清零
     m_ringInvalidIdentityReported.store(false, std::memory_order_release);
@@ -6035,6 +6068,20 @@ void MainWindow::prepareRingMeasurement(quint64 session)
     if (m_ringVideoRecorder) m_ringVideoRecorder->beginMeasurement(session);
     if (!m_firstRingMeasurementSession) m_firstRingMeasurementSession = session;
     if (m_imagingBypass) m_imagingBypass->beginSession(session);
+    if (m_netController && m_netController->activeAcquisitionSource() &&
+        m_preparedImageRevision && m_chkRealtimeImaging->isChecked()) {
+        const auto& source = *m_netController->activeAcquisitionSource();
+        const auto& image = m_imagingController->ringConfig();
+        const auto mask = ChannelNaming::selectionMask(image.enabledChannels);
+        const auto available = ChannelNaming::addressableMask(source.source.nCards);
+        const bool compatible = source.measurementSession == session &&
+            source.rounds.accepts(m_ringImagePlan) && (mask & ~available) == 0 &&
+            image.sampDepth == source.source.samplesPerTrig() &&
+            image.daqHz == 1e9 / source.source.sampleIntervalNs;
+        m_measurementRingImagingAvailable.store(compatible, std::memory_order_release);
+        if (!compatible)
+            logMessage(QStringLiteral("成像配置与本次测量不一致，未接收重建数据"));
+    }
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
         m_ringAdmissionSession = session;
@@ -6042,7 +6089,8 @@ void MainWindow::prepareRingMeasurement(quint64 session)
         m_ringSkippedForReadiness = false;
         m_ringPresentation.reset();
         m_roundUi.reset();
-        if (m_ringAssembler) m_ringAssembler->beginMeasurementSession(session);
+        // The imaging worker resets lazily before its first admitted frame.
+        // Raw START has no image-size allocation or GPU work here.
     }
     m_ringInvalidIdentityReported.store(false, std::memory_order_release);
     if (!m_closing) updateRingImagingStatus();
@@ -6147,6 +6195,28 @@ void MainWindow::submitRingVideoFrame(paimage::RoundIdentity round, const QImage
                                {{QStringLiteral("result"), QStringLiteral("submit_video_exception")}});
         logMessage(QStringLiteral("实时成像视频无法接收图像"));
     }
+}
+
+void MainWindow::suspendRingVideoInput()
+{
+    ++m_videoEpoch;
+    if (!m_ringVideoRecorder) return;
+    paimage::RoundIdentity through;
+    if (m_isMeasuring && m_netController) {
+        const auto s = m_netController->physicalRoundSnapshot();
+        if (s.currentPhysicalDistinctCount)
+            through = {s.measurementSession, s.roundGeneration};
+        else if (s.roundGeneration)
+            through = {s.measurementSession, s.roundGeneration - 1};
+    }
+    if (through.valid()) {
+        m_ringVideoRecorder->suspendImaging(through);
+        m_videoWaitThrough = through;
+    }
+    m_ringVideoDirectory.clear();
+    m_ringVideoDirectoryRound = {};
+    m_ringVideoDirectoryRequest = 0;
+    updateVideoStatus();
 }
 
 void MainWindow::finalizeRingVideo(const QString& reason)

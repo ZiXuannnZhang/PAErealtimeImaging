@@ -1218,6 +1218,64 @@ int main(int argc, char** argv)
               summary.admitted==401 && summary.confirmed==401 && a.savedCount()==1,
               "queue loss sticky, recovered writes and other card preserved");
     }
+    // STOP failure keeps the same frontend/session. Successful local STOP
+    // neither waits for this slow writer nor lets stale idle synthesize a
+    // boundary. Replayed new-session bytes must not leak into the old pair.
+    {
+        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        DataProcessor p(0,nullptr,nullptr,cfg);
+        std::atomic<bool> held{false}, release{false};
+        std::atomic<int> ends{0};
+        RawSaveReceipt receipt;
+        std::vector<std::uint64_t> frontend;
+        int timeouts=0;
+        saver.setOpenRaceForTest([&](auto,auto){if(!held.exchange(true)) until([&]{return release.load();});});
+        HostOutput out(32,50,{&p},{&saver},nullptr,nullptr,20,[&](const PhysicalRoundEvent& e){
+            if(e.kind==PhysicalRoundEvent::Kind::TimeoutBoundary) ++timeouts;
+        },0.05,0,true);
+        out.setFrontendSessionSink([&](auto session){frontend.push_back(session);});
+        out.start();
+        const auto started=out.startSaving(root.path(),50,"stop-slow",{},{},{},[&](const RawSaveReceipt& r){
+            if (std::string(r.event)!="measurement") return;
+            if (r.round.measurementSession==8800) receipt=r;
+            ++ends;
+        });
+        check(until([&]{return out.savingApplied(started);}),"slow STOP writer configured");
+        out.beginSession(8800);
+        out.card(makeFrame(8800,0,1,1000000000,1));
+        check(until([&]{return held.load();}),"slow STOP writer latched");
+        out.endSession(false);
+        check(frontend==std::vector<std::uint64_t>{8800} && ends==0 &&
+              out.normalizerSnapshot().measurementSession==8800,
+              "failed STOP preserves frontend and does not seal the writer");
+        out.card(makeFrame(8800,0,2,1010000000,2));
+        out.card(makeFrame(8800,0,3,1020000000,3));
+        out.endSession();
+        check(ends==0 && frontend==std::vector<std::uint64_t>{8800,0} &&
+              !out.pollPhysicalRoundTimeout(1200000000) && timeouts==0,
+              "raw input fence returns before disk and no post-fence Timeout");
+        out.beginSession(8801);
+        out.card(makeFrame(8801,0,1,1300000000,4));
+        release=true;
+        out.endSession();
+        check(until([&]{return ends==2;}),"slow STOP both session receipts settle");
+        check(receipt.round.measurementSession==8800 && receipt.totals.admitted==3 &&
+              receipt.totals.confirmed==3 && receipt.totals.interrupted==1 &&
+              receipt.totals.gap() && saver.isSaving(),"live writer reports failed STOP separately from successful pairs");
+        for (const auto lane : {"A","B"}) {
+            QFile old(root.filePath(QString("Card1_Ch%1_stop-slow_000.dat").arg(lane)));
+            check(old.open(QIODevice::ReadOnly),"old slow STOP lane exists");
+            const auto expected=std::array<unsigned char,3>{0x3c,0x40,0x42};
+            const auto bytes=old.readAll();
+            check(bytes.size()==96,"old slow STOP lane contains 3 whole columns");
+            for(int v=0;v<3;++v) for(int i=0;i<16 && bytes.size()==96;++i)
+                check(bytes.at((v*16+i)*2)==0 && static_cast<unsigned char>(bytes.at((v*16+i)*2+1))==expected[v],
+                      "slow writer retains exact pre-fence trigger order");
+            check(allHalfValues(root.filePath(QString("Card1_Ch%1_stop-slow_001.dat").arg(lane)),0x4400,16),
+                  "quick restart lane belongs only to the new session");
+        }
+        out.stop();
+    }
     if (g_failures == 0) {
         std::cout << "count_boundary_save_binding_test: C1-C10 ALL PASS\n";
         return 0;

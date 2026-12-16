@@ -70,6 +70,9 @@ struct TriggerGroup {
     // sees a sync-path group, and the flag is unreachable while
     // disableCountBoundary is false.
     bool frontendDisplayOnly = false;
+    // Set only on the frontend clone by the coefficients it actually used.
+    // Raw saving/publishing never consumes this imaging subscription stamp.
+    std::uint64_t frontendFilterRevision = 0;
 
     // Ring evidence only. -1: no configured anchor (relative order only);
     // -2: a control was expected but no matching card/round anchor is known.
@@ -159,6 +162,7 @@ struct TriggerGroup {
         isFinalLogicalTrigger = false;
         sourceTimedOut = false;
         frontendDisplayOnly = false;
+        frontendFilterRevision = 0;
         freqA.clear(); freqB.clear();
         phaseA_display.clear(); phaseB_display.clear();
         freqA_display.clear();  freqB_display.clear();

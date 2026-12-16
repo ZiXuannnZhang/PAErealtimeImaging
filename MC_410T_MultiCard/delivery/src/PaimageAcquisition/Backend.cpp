@@ -15,6 +15,9 @@ Backend::Backend(Settings settings,std::vector<DataProcessor*> p,std::vector<Fil
      receiver_(settings_.acquisition,endpoints(settings_),{settings_.feedbackPort,{}},settings_.targets,trace,timing,loopLog,
         [this](Frame f){output_.card(f);},[this](auto t,const auto& f,bool startup){output_.sync(t,f,startup);}),
     control_(settings_.acquisition.cards,[this](const Command& cmd,const auto& cards){
+#ifdef MAINWINDOW_START_TEST_SEAM
+        if (cmd == stopCommand() && std::exchange(failNextStop_, false)) return false;
+#endif
         return socket_.send(cmd,cards,[this](const Command& bytes,const ControlSocket::SendResult& sent){
             if(bytes[4]==3&&bytes[57]==1)
                 receiver_.afterStartSend(sent.card,sent.bytes==int(bytes.size())&&sent.error==0);
@@ -55,15 +58,20 @@ void Backend::stop(){
 }
 bool Backend::configure(int ns,int a,int b){return control_.configure(configCommand(ns,a,b),SocketReceiver::now());}
 bool Backend::startMeasurement(std::uint64_t session){
-    bool fenceOk=true;
-    const bool sent=control_.start([&]{session_=session;receiver_.prepareStart(session);output_.beginSession(session);},
-                                   [&](bool ok){fenceOk=receiver_.completeStart(ok);});
+    bool fenceOk=true, prepared=false;
+    const bool sent=control_.start([&]{
+        prepared=true;
+        session_=session;
+        receiver_.prepareStart(session);
+        output_.beginSession(session);
+    }, [&](bool ok){fenceOk=receiver_.completeStart(ok);});
+    if (prepared && !(sent&&fenceOk)) output_.endSession(true, "start_failed");
     return sent&&fenceOk;
 }
 bool Backend::stopMeasurement(){
     const bool sent=control_.stop([&]{receiver_.prepareStop();},[&](bool ok){receiver_.completeStop(ok);});
-    // measurement stop/disarm：让 pending frontend work 清理/失效，
-    // 保证停止后不会继续把旧 frame 分发到 Display/Ring。
+    // The receiver completed its decision first. Successful STOP closes raw
+    // admission only; the writer settles the already admitted queue separately.
     output_.endSession(sent);
     return sent;
 }

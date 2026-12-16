@@ -85,7 +85,7 @@ bool NetworkController::createPaimageBackend(QString& error){
              {"lastCompletedStartupFilteredCount",QString::number(event.lastCompletedStartupFilteredCount)},
              {"physicalRoundTimeoutResetSec",event.timeoutResetSec},
             {"physicalRoundTimeoutEnabled",event.physicalRoundTimeoutEnabled},
-            {"physicalRoundTimeoutSource","RingReconCudaConfig.timeoutResetSec"},
+            {"physicalRoundTimeoutSource","AcquisitionRoundPlan.timeoutSec"},
             {"assemblyTimeoutIsNotRoundBoundary",true},
             {"idleDurationNs",QString::number(event.idleDurationNs)},
             {"configuredTimeoutNs",QString::number(event.configuredTimeoutNs)},
@@ -161,13 +161,13 @@ bool NetworkController::createPaimageBackend(QString& error){
             {"listenId",m_diagnosticListenId},{"configId",m_currentConfigId},{"samples",m_config.samplesPerTrig()},
             {"bits",m_config.bitsPerChannel},{"cards",m_config.nCards},{"dataPort",8001},{"feedbackPort",8000},
              {"configuredLogicalTriggersPerRound",m_config.logicalTriggersPerRound},
-             {"logicalRoundConfigSource","AcquisitionParams/LogicalTriggersPerRound; ring mode overrides from RingReconCudaConfig"},
+             {"logicalRoundConfigSource","AcquisitionRoundPlan.logicalTriggers (A/C); AcquisitionParams fallback without valid ring geometry"},
              {"physicalRoundFilterPolicy","configurable-startup-operational"},
              {"startupFilterTriggerCount",QString::number(m_startupFilterTriggerCount)},
              {"disableCountBoundary",m_disableCountBoundary},
              {"physicalRoundTimeoutResetSec",m_physicalRoundTimeoutSec},
             {"physicalRoundTimeoutEnabled",m_physicalRoundTimeoutSec>0.0},
-            {"physicalRoundTimeoutSource","RingReconCudaConfig.timeoutResetSec"},
+            {"physicalRoundTimeoutSource","AcquisitionRoundPlan.timeoutSec"},
             {"assemblyTimeoutIsNotRoundBoundary",true},
             {"targets",targets},{"startupPolicy",m_config.startupIdleMs>0?"legacy":"bypass"},
             {"socketTimestampMode",paimage::socketTimestampModeName(timestampMode)},
@@ -329,6 +329,8 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
     m_cardsReady.assign(config.nCards,false);m_cardDiagnostics.assign(config.nCards,CardDiagnosticState{});
     m_lastPktsReceived.assign(config.nCards,0);m_lastPktsDropped.assign(config.nCards,0);m_lastTrigsComplete.assign(config.nCards,0);
     m_measurementSessionToken=0;m_measurementRunning=false;m_paimageStartPending=false;
+    m_pendingAcquisitionPlan.reset();
+    m_activeAcquisitionSource.reset();
     m_measurementState=MeasurementState::Disarmed;m_configPhase=ConfigPhase::Idle;
     m_processors.clear();m_savers.clear();m_displayBuffers.clear();m_frontendStages.clear();
     m_publisher=std::make_unique<FramePublisher>(this);m_publisher->configure(config.enablePublisher,config.nCards,config.samplesPerTrig());
@@ -346,7 +348,10 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
         frontend->setRingSink(m_ringFeedSink);
         // Frontend 滤波配置在监听启动前已可下发；新建 stage 同步继承该配置副本，
         // 使启动时即与 UI/持久化一致。
-        frontend->setFilterConfig(m_frontendFilterConfig);
+        if (m_frontendFilterBank)
+            frontend->installFilterBank(m_frontendFilterConfig, m_frontendFilterBank, m_frontendImagingRevision);
+        else
+            frontend->setFilterConfig(m_frontendFilterConfig);
         frontend->start();
         // DataProcessor 热路径只做 frontend enqueue；deep copy / display
         // preparation / Ring 分发全部在 stage worker 内完成。
@@ -416,7 +421,7 @@ void NetworkController::recordPaimageSnapshot(){
          {"lastCompletedStartupFilteredCount",QString::number(roundStats.lastCompletedStartupFilteredCount)},
          {"physicalRoundTimeoutResetSec",roundStats.timeoutResetSec},
          {"physicalRoundTimeoutEnabled",roundStats.timeoutResetNs>0},
-         {"physicalRoundTimeoutSource","RingReconCudaConfig.timeoutResetSec"},
+         {"physicalRoundTimeoutSource","AcquisitionRoundPlan.timeoutSec"},
          {"assemblyTimeoutIsNotRoundBoundary",true},
          {"lastDistinctTriggerTimeNs",QString::number(roundStats.lastDistinctTriggerTimeNs)},
          {"lastDistinctTriggerSeq",roundStats.hasLastDistinctTrigger
@@ -549,6 +554,8 @@ void NetworkController::finishPaimageStop() {
     m_displayBuffers.clear();
     m_publisher.reset();
     m_measurementRunning = false;
+    m_pendingAcquisitionPlan.reset();
+    m_activeAcquisitionSource.reset();
     m_paimageSavingRequested = false;
     m_paimageConfigDrain = false;
     m_paimageStopPending = false;
@@ -770,6 +777,7 @@ void NetworkController::pollPaimage(){
         else{m_configPhase=ConfigPhase::Failed;for(int c=0;c<m_config.nCards;++c)if(!m_paimage->acknowledgements()[c])emit configAckFailed(c);
             if (m_paimageStartPending) {
                 m_paimageStartPending = false;
+                m_pendingAcquisitionPlan.reset();
                 emit measurementStartFailed(std::exchange(m_pendingMeasurementSessionId, {}), "PAimage CONFIG failed");
             }
         }
@@ -781,35 +789,78 @@ void NetworkController::pollPaimage(){
 }
 bool NetworkController::startPaimageMeasurement(){
     if (!m_running || !m_paimage || m_measurementRunning || m_paimageStartPending) return false;
+    if (!m_pendingAcquisitionPlan) {
+        auto plan = m_nextAcquisitionPlan;
+        // The compatibility configuration API can set L directly; keep the
+        // numeric value but don't attest an unrelated A/C decomposition.
+        if (plan.logicalTriggers != m_config.logicalTriggersPerRound) {
+            plan.totalAlines = plan.channelCount = 0;
+            plan.logicalTriggers = m_config.logicalTriggersPerRound;
+        }
+        plan.startupControls = m_startupFilterTriggerCount;
+        plan.disableCount = m_disableCountBoundary;
+        plan.timeoutSec = m_physicalRoundTimeoutSec;
+        m_pendingAcquisitionPlan = plan;
+    }
     if (m_paimageConfigDrain || m_paimage->configuring()) {
         m_paimageStartPending = true;
-        m_pendingMeasurementSessionId = newMeasurementSessionId();
+        if (m_pendingMeasurementSessionId.isEmpty())
+            m_pendingMeasurementSessionId = newMeasurementSessionId();
         return true;
     }
-    if (m_configPhase != ConfigPhase::Confirmed || !m_paimage->configured())
+    const auto plan = *std::exchange(m_pendingAcquisitionPlan, std::nullopt);
+    if (m_configPhase != ConfigPhase::Confirmed || !m_paimage->configured()) {
+        m_pendingMeasurementSessionId.clear();
         return false;
+    }
     const auto id = m_pendingMeasurementSessionId.isEmpty()
         ? newMeasurementSessionId() : std::exchange(m_pendingMeasurementSessionId, {});
+    auto source = m_config;
+    source.logicalTriggersPerRound = plan.logicalTriggers;
+    m_activeAcquisitionSource = AcquisitionSourceContract{m_measurementSessionToken, std::move(source), plan};
     auto& output = m_paimage->output();
-    output.setConfiguredLogicalTriggersPerRound(m_config.logicalTriggersPerRound);
-    output.setPhysicalRoundTimeout(m_physicalRoundTimeoutSec);
-    output.setStartupFilterTriggerCount(m_startupFilterTriggerCount);
-    output.setDisableCountBoundary(m_disableCountBoundary);
+    output.setConfiguredLogicalTriggersPerRound(plan.logicalTriggers);
+    output.setPhysicalRoundTimeout(plan.timeoutSec);
+    output.setStartupFilterTriggerCount(plan.startupControls);
+    output.setDisableCountBoundary(plan.disableCount);
     emit measurementPreparing(m_measurementSessionToken);
     const bool ok = m_paimage->startMeasurement(m_measurementSessionToken);
     recordDiagnosticEvent("paimage.measure",ok?"measurement_started":"measurement_start_failed",DiagnosticRecorder::Severity::Info,
         {{"measurementSessionId",id},{"traceSession",QString::number(m_measurementSessionToken)},
-         {"captureId",output.captureId()},{"configId",m_currentConfigId},{"backendId","paimage-derived"}});
-    if(ok){m_measurementSessionId=id;m_measurementRunning=true;m_measurementState=MeasurementState::Running;emit measurementStarted(id);}
-    else emit measurementStartFailed(id,"PAimage START failed or CONFIG unconfirmed");return ok;
+         {"captureId",output.captureId()},{"configId",m_currentConfigId},{"backendId","paimage-derived"},
+         {"plannedAlines",plan.hasGeometry()?plan.totalAlines:0},
+         {"plannedChannels",plan.hasGeometry()?plan.channelCount:0},
+         {"configuredLogicalTriggersPerRound",plan.logicalTriggers},
+         {"startupFilterTriggerCount",QString::number(plan.startupControls)},
+         {"disableCountBoundary",plan.disableCount},{"timeoutSec",plan.timeoutSec},
+         {"samples",m_config.samplesPerTrig()},{"bits",m_config.bitsPerChannel}});
+    if (ok) {
+        m_measurementSessionId = id;
+        m_measurementRunning = true;
+        m_measurementState = MeasurementState::Running;
+        emit measurementStarted(id);
+    } else {
+        m_activeAcquisitionSource.reset();
+        emit measurementStartFailed(id,"PAimage START failed or CONFIG unconfirmed");
+    }
+    return ok;
 }
 bool NetworkController::stopPaimageMeasurement(){
-    m_paimageStartPending=false;m_pendingMeasurementSessionId.clear();
+    if (!m_measurementRunning || !m_paimage || !m_activeAcquisitionSource) return false;
     if (m_paimageSavingRequested)
         emit statusMessage(QStringLiteral("会话 %1：STOP 处理中，原始保存待排水确认").arg(m_measurementSessionToken));
     const bool ok=m_paimage->stopMeasurement();
     recordDiagnosticEvent("paimage.measure",ok?"measurement_stopped":"measurement_stop_failed",DiagnosticRecorder::Severity::Info,
         {{"measurementSessionId",m_measurementSessionId},{"traceSession",QString::number(m_measurementSessionToken)},{"configId",m_currentConfigId},{"commandSucceeded",ok}});
-    if(ok){m_measurementRunning=false;m_measurementState=MeasurementState::Disarmed;emit measurementStopped(m_measurementSessionId,true);}
-    else emit measurementStopFailed(m_measurementSessionId,"PAimage STOP send failed");return ok;
+    if (ok) {
+        const auto session = m_activeAcquisitionSource->measurementSession;
+        m_activeAcquisitionSource.reset();
+        m_measurementRunning = false;
+        m_measurementState = MeasurementState::Disarmed;
+        emit measurementInputFenced(session);
+        emit measurementStopped(m_measurementSessionId, true);
+    } else {
+        emit measurementStopFailed(m_measurementSessionId,"PAimage STOP send failed");
+    }
+    return ok;
 }

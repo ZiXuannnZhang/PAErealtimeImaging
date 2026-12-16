@@ -69,8 +69,8 @@ void checkVideoSettings(RingConfigDialog& dialog, ImagingController& controller)
     RingVideoConfig received;
     const auto videoConnection = QObject::connect(&dialog, &RingConfigDialog::videoRecordConfigChanged,
         [&](const RingVideoConfig& config) { ++applications; received = config; });
-    const auto measurementConnection = QObject::connect(&dialog, &RingConfigDialog::ringRoundTriggersChanged,
-        [&](quint64) { ++measurements; });
+    const auto measurementConnection = QObject::connect(&dialog, &RingConfigDialog::acquisitionPlanRequested,
+        [&](const AcquisitionRoundPlan&) { ++measurements; });
     const auto lifecycle = controller.serviceLifecycleToken();
     const auto scanSize = controller.ringConfig().alinesPerFrame;
     click(dialog, "应用");
@@ -209,32 +209,36 @@ int main(int argc,char** argv) {
         fbpRestart.show();fbpRestart.findChild<QTabWidget*>()->setCurrentIndex(1);app.processEvents();
         fbpRestart.grab().save(QCoreApplication::applicationDirPath()+"/ring-fbp-ui.png");
 
-        quint64 triggers = 0;
-        bool countDisabled = false;
+        AcquisitionRoundPlan next;
         int displays = 0;
-        QObject::connect(&fbpRestart, &RingConfigDialog::ringRoundTriggersChanged,
-                         [&](quint64 value) { triggers = value; });
-        QObject::connect(&fbpRestart, &RingConfigDialog::roundPolicyChanged,
-                         [&](quint64, bool disabled) { countDisabled = disabled; });
+        QObject::connect(&fbpRestart, &RingConfigDialog::acquisitionPlanRequested,
+                         [&](const AcquisitionRoundPlan& plan) { next = plan; });
         QObject::connect(&fbpRestart, &RingConfigDialog::displayMaskChanged,
                          [&](bool, double) { ++displays; });
-        check(fbpRestart.prepareMeasurement(&err), "initial measurement configuration");
-        const auto initialTriggers = triggers;
+        check(fbpRestart.applyConfig(&err) && next.hasGeometry(),"initial acquisition plan staged");
+        const auto frozen = next;
         const auto initialTotal = controller.ringConfig().alinesPerFrame;
         fbpRestart.setMeasurementConfigFrozen(true);
         click(fbpRestart, QStringLiteral("应用显示掩膜"));
-        check(displays == 2 && triggers == initialTriggers, "display changed acquisition");
+        check(displays == 2 && frozen.accepts(next), "display changed acquisition");
         widget<QSpinBox>(fbpRestart, "ringTotalAlines")->setValue(initialTotal * 2);
         widget<QCheckBox>(fbpRestart, "ringDisableCountBoundary")->setChecked(true);
-        check(fbpRestart.applyConfig(&err), "valid next measurement configuration was rejected");
-        check(triggers == initialTriggers && !countDisabled &&
+        check(fbpRestart.applyConfig(&err),"valid next acquisition configuration rejected");
+        check(next.logicalTriggers == frozen.logicalTriggers * 2 && next.disableCount &&
               controller.ringConfig().alinesPerFrame == initialTotal,
-              "active measurement used edited geometry or round policy");
-        fbpRestart.setMeasurementConfigFrozen(false);
-        check(fbpRestart.prepareMeasurement(&err), "staged measurement configuration was rejected");
-        check(triggers == initialTriggers * 2 && countDisabled &&
-              controller.ringConfig().alinesPerFrame == initialTotal * 2,
-              "next measurement did not activate the same geometry and round policy");
+              "only the next acquisition plan may differ");
+        AcqConfig raw;
+        raw.acqTimeNs=4000; raw.sampleIntervalNs=4;
+        frontend_filter::Config filter;
+        AcquisitionRoundPlan imagingPlan;
+        const AcquisitionSourceContract current{5,raw,frozen};
+        check(!fbpRestart.prepareImaging(&current,4,filter,imagingPlan,&err) &&
+              controller.ringConfig().alinesPerFrame == initialTotal,
+              "an imaging request must reject changed geometry inside a frozen raw session");
+        const AcquisitionSourceContract future{6,raw,next};
+        check(fbpRestart.prepareImaging(&future,4,filter,imagingPlan,&err) &&
+              imagingPlan.accepts(next) && controller.ringConfig().alinesPerFrame == initialTotal * 2,
+              "a later matching raw session may accept the new imaging geometry");
         QFile::remove(paimageSettingsPath());
         std::cout<<"PASS UI advanced/parent cancel, apply, defaults, restart, invalid draft isolation\n";
         return 0;
