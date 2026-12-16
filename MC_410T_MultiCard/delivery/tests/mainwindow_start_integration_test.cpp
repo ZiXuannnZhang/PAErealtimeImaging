@@ -759,6 +759,9 @@ public:
                 settings.setValue("RingConfigDialog/Defaults/totalAlines", 8);
                 settings.setValue("RingConfigDialog/Defaults/fovMm", 4.0);
                 settings.setValue("RingConfigDialog/Defaults/gridMm", 0.1);
+                RoundPolicySettings::save(settings, {0,false});
+                settings.setValue("RingConfigDialog/Defaults/rawPlanConfirmation",
+                    RoundPolicySettings::rawPlanReceipt(AcquisitionRoundPlan::ring(8,1,0,false,0)));
                 for (int ch = 0; ch < 8; ++ch)
                     settings.setValue(QString("RingConfigDialog/Defaults/ch%1").arg(ch), ch == 0);
             }
