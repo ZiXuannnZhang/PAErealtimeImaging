@@ -330,10 +330,11 @@ void RingConfigDialog::buildUi()
 
     // ══ 物理轮次启动策略（Session B）══
     // 两个参数完全独立；持久化接入现有 RingConfigDialog/Defaults “设为默认/恢复默认”链，
-    // Apply/OK 只登记下一次原始测量预设。
+    // Separate explicit acquisition operation; ordinary Apply stays imaging-only.
     auto *grpRound = new QGroupBox("物理轮次启动策略");
     auto *fRound = new QFormLayout(grpRound);
     m_spnStartupFilterTriggers = new QSpinBox;
+    m_spnStartupFilterTriggers->setObjectName(QStringLiteral("ringStartupControls"));
     m_spnStartupFilterTriggers->setRange(0, 1000000);
     m_spnStartupFilterTriggers->setValue(1);
     m_spnStartupFilterTriggers->setToolTip(
@@ -350,6 +351,11 @@ void RingConfigDialog::buildUi()
         "勾选：达到配置逻辑触发数不产生固定计数边界，物理轮次继续，直到超时重置。\n"
         "超时仍是轮次边界；与“启动过滤触发数”完全独立。");
     fRound->addRow("", m_chkDisableCountBoundary);
+    auto *rawPlan = new QPushButton(QStringLiteral("应用为下次采集预设"));
+    rawPlan->setObjectName(QStringLiteral("ringConfirmAcquisitionPlan"));
+    rawPlan->setToolTip(QStringLiteral("确认总 A-line、通道数、控制过滤及分圈策略。普通「应用」只应用成像设置。"));
+    connect(rawPlan, &QPushButton::clicked, this, &RingConfigDialog::confirmAcquisitionPlan);
+    fRound->addRow("", rawPlan);
     scanLayout->addWidget(grpRound);
     scanLayout->addStretch();
     auto *scanScroll = new QScrollArea;
@@ -705,12 +711,54 @@ void RingConfigDialog::restoreDefaults()
     syncFrontendFilterControls();
 }
 
+AcquisitionRoundPlan RingConfigDialog::draftAcquisitionPlan() const
+{
+    const auto mask = draftChannelMask();
+    int count = 0;
+    for (int i = 0; i < 8; ++i) if (mask & (1u << i)) ++count;
+    return AcquisitionRoundPlan::ring(m_spnTotalAlines->value(), count, startupFilterTriggerCount(),
+                                      disableCountBoundary(), m_spnTimeoutReset->value());
+}
+
+static QString acquisitionPlanSummary(const AcquisitionRoundPlan& plan)
+{
+    return QStringLiteral("总 A-line %1，%2 通道，每圈预设 %3 次有效触发。\n"
+                          "启动过滤 %4，计数分圈%5，超时 %6 秒。")
+        .arg(plan.totalAlines).arg(plan.channelCount).arg(plan.logicalTriggers).arg(plan.startupControls)
+        .arg(plan.disableCount ? QStringLiteral("关闭") : QStringLiteral("开启")).arg(plan.timeoutSec,0,'f',1);
+}
+
+void RingConfigDialog::confirmAcquisitionPlan()
+{
+    const auto plan = draftAcquisitionPlan();
+    if (!plan.hasGeometry()) {
+        QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
+        return;
+    }
+    if (QMessageBox::question(this, QStringLiteral("确认下次采集预设"),
+        acquisitionPlanSummary(plan) + QStringLiteral("\n\n请确认设备触发方案已对齐。仅下次开始测量时生效，不改变本次采集。"),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
+        emit acquisitionPlanRequested(plan);
+}
+
 void RingConfigDialog::saveDefaults()
 {
     QString draftError;
     if (!validateDraft(&draftError)) {
         QMessageBox::warning(this,"参数错误",draftError); return;
     }
+    const auto plan = draftAcquisitionPlan();
+    if (!plan.hasGeometry()) {
+        QMessageBox::warning(this, QStringLiteral("采集预设无效"), QStringLiteral("预设总 A-line 必须可被所选通道数整除。"));
+        return;
+    }
+    bool savedPlan = false;
+    const auto prior = RoundPolicySettings::loadRingPlan(&savedPlan);
+    if ((!savedPlan || !prior.accepts(plan)) &&
+        QMessageBox::question(this, QStringLiteral("确认采集默认预设"),
+            acquisitionPlanSummary(plan) + QStringLiteral("\n\n同时写入下次启动程序使用的原始采集预设？本进程的采集预设保持不变。"),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
     s.beginGroup("RingConfigDialog/Defaults");
     s.setValue("block", m_spnBlock->value());
@@ -866,7 +914,7 @@ void RingConfigDialog::setMeasurementConfigFrozen(bool frozen)
         const auto active = m_controller && m_controller->isRingMode()
             ? ChannelNaming::selectionMask(m_controller->ringConfig().enabledChannels) : 0u;
         m_channelNotice->setText(QStringLiteral(
-            "当前成像配置：%1。测量分圈设置留待下次测量；兼容的成像设置在重新勾选后从下一轮扫描使用。")
+            "当前成像配置：%1。原始分圈需单独确认下次采集预设。成像设置重新勾选后从下一轮扫描使用。")
             .arg(active ? ChannelNaming::maskNames(active) : QStringLiteral("无可用通道")));
     }
     m_channelNotice->setVisible(frozen);
@@ -1071,10 +1119,6 @@ bool RingConfigDialog::acceptDraft(QString *error, bool stageOnly)
     m_requestedMeasurementConfig = requested;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     m_measurementConfigPending = defer;
-    if (!stageOnly)
-        emit acquisitionPlanRequested(AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
-            requested.ring.enabledChannelCount, requested.startupFilterCount,
-            requested.disableCountBoundary, requested.ring.timeoutResetSec));
     m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
     applyDisplayMask();

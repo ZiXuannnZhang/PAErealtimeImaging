@@ -403,7 +403,7 @@ private:
     quint64 m_firstRingMeasurementSession = 0;
     void prepareRingMeasurement(quint64 session);
     std::atomic<bool> m_measurementRingImagingAvailable{true};
-    std::optional<AcquisitionRoundPlan> m_requestedAcquisitionPlan; // GUI thread
+    AcquisitionRoundPlan m_confirmedAcquisitionPlan;          // GUI thread, independent of imaging mode
     AcquisitionRoundPlan m_ringImagePlan;                     // GUI thread, prepared revision
     frontend_filter::Config m_ringImageFrontend;              // GUI thread
     quint64 m_imageRevisionSerial = 0, m_preparedImageRevision = 0; // GUI thread

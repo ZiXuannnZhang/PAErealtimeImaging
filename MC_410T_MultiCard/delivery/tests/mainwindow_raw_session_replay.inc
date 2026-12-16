@@ -51,6 +51,15 @@
         widget<QLineEdit>(w,"edtSaveDir")->setText(root.filePath("data"));
         widget<QLineEdit>(w,"edtTriggersPerFile")->setText("100");
         widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if (switchImage) {
+            const auto before=w.requestedAcquisitionPlan();
+            w.m_cmbImagingMode->setCurrentIndex(0);
+            check(before.accepts(w.requestedAcquisitionPlan()),
+                  "imaging mode does not change next source cadence");
+            w.m_cmbImagingMode->setCurrentIndex(1);
+        }
+#endif
         w.startListeningWithIPs(two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
                                      QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"raw oracle listen");
@@ -59,18 +68,19 @@
         waitFor([&]{return net.autoSaveEnabled() && net.isSaving();},"automatic paired writer ready");
         const auto autoRequest=net.autoSaveRequestId();
         check(autoRequest>0,"automatic request identity");
-        const auto startRaw=[&] {
+        const auto startRaw=[&](int plannedAlines,int plannedControls,bool planTimeoutOnly) {
+            const int plannedL=plannedAlines/count;
             w.onStartMeasureClicked();
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
             for(int c=0;c<count;++c) cards[c]->send(8000,std::vector<unsigned char>(60));
             waitFor([&]{return w.m_isMeasuring;},"raw CONFIG then START");
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::startCommand());
             const auto s=net.physicalRoundSnapshot();
-            check(s.measurementSession && s.roundGeneration==0 && s.configuredLogicalTriggersPerRound==quint64(logical) &&
-                  s.startupFilterTriggerCount==quint64(controls) && s.disableCountBoundary==timeoutOnly,
+            check(s.measurementSession && s.roundGeneration==0 && s.configuredLogicalTriggersPerRound==quint64(plannedL) &&
+                  s.startupFilterTriggerCount==quint64(plannedControls) && s.disableCountBoundary==planTimeoutOnly,
                   "frozen source plan and fresh identity");
 #ifndef PAE_RAW_REPLAY_BASELINE
-            check(net.activeAcquisitionSource() && net.activeAcquisitionSource()->rounds.totalAlines==alines &&
+            check(net.activeAcquisitionSource() && net.activeAcquisitionSource()->rounds.totalAlines==plannedAlines &&
                   net.activeAcquisitionSource()->rounds.channelCount==count &&
                   net.activeAcquisitionSource()->source.samplesPerTrig()==samples &&
                   net.activeAcquisitionSource()->source.nCards==count &&
@@ -150,7 +160,7 @@
                 {"beforeRound",QString::number(before.roundGeneration)},{"afterRound",QString::number(after.roundGeneration)},
                 {"timeoutDelta",QString::number(after.timeoutBoundaryResets-before.timeoutBoundaryResets)}};
         };
-        const auto session=startRaw();
+        const auto session=startRaw(alines,controls,timeoutOnly);
         int next=65524;
         enter(session,0);
         quint64 oldAccepted=0, oldRevision=0;
@@ -253,6 +263,16 @@
             w.m_chkRealtimeImaging->setChecked(false);
             waitFor([&]{return !w.m_imagingController->hasActiveService();},"independent imaging unsubscribe");
             check(w.m_isMeasuring && net.isSaving(),"imaging OFF leaves raw and writer untouched");
+            auto& dialog=*w.m_ringConfigDialog;
+            widget<QSpinBox>(dialog,"ringTotalAlines")->setValue(alines/2);
+            widget<QSpinBox>(dialog,"ringStartupControls")->setValue(3);
+            widget<QCheckBox>(dialog,"ringDisableCountBoundary")->setChecked(!timeoutOnly);
+            QString error;
+            check(dialog.applyConfig(&error) &&
+                  w.requestedAcquisitionPlan().logicalTriggers==logical &&
+                  w.requestedAcquisitionPlan().startupControls==quint64(controls) &&
+                  w.requestedAcquisitionPlan().disableCount==timeoutOnly,
+                  "pure image Apply cannot change the next source cadence");
         }
 #endif
         if(timeoutOnly)
@@ -260,15 +280,47 @@
         enter(session,2);
         prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
         QJsonArray stops; stops.append(stopRaw(!rapid && !switchImage));
-        const auto newSession=startRaw();
-        check(newSession>session,"quick raw restart increments source session");
+        const auto newSession=startRaw(alines,controls,timeoutOnly);
+        check(newSession>session,"quick raw restart keeps the previously confirmed cadence");
         enter(newSession,0);
         check(QFileInfo(expected.back().dir).fileName().toInt() ==
                   3 + stops.at(0).toObject().value("timeoutDelta").toString().toInt(),
               "restart binds the existing reservation rather than allocating at START");
         next=100;
-        prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
+        prefix(next);
+        emitTrigger(next++,true);
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if (switchImage) {
+            auto& dialog=*w.m_ringConfigDialog;
+            QTimer::singleShot(0,&dialog,[&dialog] {
+                for(auto* top : QApplication::topLevelWidgets())
+                    if(auto* modal=qobject_cast<QMessageBox*>(top);modal &&
+                       modal->windowTitle()==QStringLiteral("确认下次采集预设"))
+                        modal->button(QMessageBox::Yes)->click();
+            });
+            widget<QPushButton>(dialog,"ringConfirmAcquisitionPlan")->click();
+            check(w.requestedAcquisitionPlan().logicalTriggers==logical/2 &&
+                  w.requestedAcquisitionPlan().startupControls==3 &&
+                  w.requestedAcquisitionPlan().disableCount!=timeoutOnly &&
+                  net.physicalRoundSnapshot().measurementSession==newSession &&
+                  net.physicalRoundSnapshot().configuredLogicalTriggersPerRound==quint64(logical) &&
+                  net.physicalRoundSnapshot().startupFilterTriggerCount==quint64(controls) &&
+                  net.physicalRoundSnapshot().disableCountBoundary==timeoutOnly,
+                  "explicit confirmation changes next only, not the active source");
+        }
+#endif
+        for(int i=0;i<2;++i) emitTrigger(next++,true);
         stops.append(stopRaw(!switchImage));
+#ifndef PAE_RAW_REPLAY_BASELINE
+        if (switchImage) {
+            const auto revised=startRaw(alines/2,3,!timeoutOnly);
+            check(revised>newSession,"confirmed source plan activates in a later distinct session");
+            enter(revised,0); next=200;
+            for(int i=0;i<3;++i) emitTrigger(next++,false);
+            for(int i=0;i<3;++i) emitTrigger(next++,true);
+            stops.append(stopRaw(false));
+        }
+#endif
         w.onStartListenClicked();
         waitFor([&]{return !w.m_isListening && !w.m_netController;},"listener closed and writer drained");
         if(switchImage) {
@@ -371,7 +423,7 @@
                     check(got==want,"both lanes match every expected half-float bit in source trigger order");
                     accounted.insert(relative);
                     QJsonArray ids;for(const auto& col:cols) ids.append(col.tag);
-                    proof.append(QJsonObject{{"sessionOrder",round.session==session ? 0 : 1},
+                    proof.append(QJsonObject{{"sessionOrder",round.session==session ? 0 : round.session==newSession ? 1 : 2},
                         {"round",QString::number(round.round)},{"card",c},{"lane",lane},{"dir",name},
                         {"fileSequence",round.fileSequence},{"ids",ids},{"confirmed",int(cols.size())},{"sourceIncomplete",incomplete},
                         {"sha256",QString::fromLatin1(QCryptographicHash::hash(got,QCryptographicHash::Sha256).toHex())}});

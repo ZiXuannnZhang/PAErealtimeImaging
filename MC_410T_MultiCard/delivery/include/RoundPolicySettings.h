@@ -62,11 +62,12 @@ inline Policy loadDefault()
 
 // Raw START can read the existing saved plan without constructing a dialog,
 // validating GPU settings, reading a calibration, or starting any service.
-inline AcquisitionRoundPlan loadRingPlan()
+inline AcquisitionRoundPlan loadRingPlan(bool* explicitlySaved = nullptr)
 {
     QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
     const auto policy = load(settings);
     settings.beginGroup(groupName());
+    if (explicitlySaved) *explicitlySaved = settings.contains(QStringLiteral("totalAlines"));
     int count = 0;
     for (int i = 0; i < 8; ++i)
         if (settings.value(QStringLiteral("ch%1").arg(i), true).toBool()) ++count;

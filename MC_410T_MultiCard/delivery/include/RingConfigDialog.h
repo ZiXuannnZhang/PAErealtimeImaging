@@ -120,7 +120,7 @@ private:
     QDoubleSpinBox  *m_spnSectorStart;
     QDoubleSpinBox  *m_spnTimeoutReset;   // 超时重置（秒，0=关闭）
     // 物理轮次启动策略（Session B）：持久化于 RingConfigDialog/Defaults，
-    // 经 RoundPolicySettings 读写；Apply/OK 只登记下一次原始测量预设
+    // 经 RoundPolicySettings 读写；独立确认按钮才修改下一次原始测量预设
     QSpinBox        *m_spnStartupFilterTriggers;  // 启动过滤触发数（distinct physical trigger，0=不过滤）
     QCheckBox       *m_chkDisableCountBoundary;   // 禁用计数重置（勾选后仅超时为轮次边界）
     // 前端滤波（逐 A-line 零相位）：持久化于 RingConfigDialog/Defaults（键
@@ -165,6 +165,8 @@ private:
         frontend_filter::Config frontend;
         bool operator==(const MeasurementConfig& other) const;
     };
+    AcquisitionRoundPlan draftAcquisitionPlan() const;
+    void confirmAcquisitionPlan();
     bool acceptDraft(QString *error, bool stageOnly);
     bool activateMeasurementConfig(const MeasurementConfig &config, QString *error);
     void applyDisplayMask();

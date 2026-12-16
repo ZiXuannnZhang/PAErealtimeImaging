@@ -1,6 +1,7 @@
 #include "RingConfigDialog.h"
 #include "ImagingController.h"
 #include "RingTimevarLowpassSettings.h"
+#include "RoundPolicySettings.h"
 #include "PaimageAcquisition/SettingsPath.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -22,7 +23,16 @@
 
 void check(bool b,const char* msg){if(!b)throw std::runtime_error(msg);}
 template<class T>T* widget(QObject& d,const char* name){auto *w=d.findChild<T*>(name);check(w,name);return w;}
+void respondToPreset(const QString& title,QMessageBox::StandardButton choice){
+    QTimer::singleShot(0,[=]{
+        for(auto* w:QApplication::topLevelWidgets())
+            if(auto* box=qobject_cast<QMessageBox*>(w);box && box->windowTitle()==title)
+                if(auto* button=box->button(choice)) button->click();
+    });
+}
 void click(RingConfigDialog& d,const QString& name) {
+    if(name==QStringLiteral("设为默认"))
+        respondToPreset(QStringLiteral("确认采集默认预设"),QMessageBox::Yes);
     for(auto* b:d.findChildren<QPushButton*>())if(b->text()==name){b->click();return;}
     throw std::runtime_error("button not found");
 }
@@ -215,7 +225,12 @@ int main(int argc,char** argv) {
                          [&](const AcquisitionRoundPlan& plan) { next = plan; });
         QObject::connect(&fbpRestart, &RingConfigDialog::displayMaskChanged,
                          [&](bool, double) { ++displays; });
-        check(fbpRestart.applyConfig(&err) && next.hasGeometry(),"initial acquisition plan staged");
+        check(fbpRestart.applyConfig(&err) && !next.hasGeometry(),
+              "ordinary imaging Apply did not silently stage acquisition");
+        auto* rawButton=widget<QPushButton>(fbpRestart,"ringConfirmAcquisitionPlan");
+        respondToPreset(QStringLiteral("确认下次采集预设"),QMessageBox::Yes);
+        rawButton->click();
+        check(next.hasGeometry(),"explicit raw operation stages a plan");
         const auto frozen = next;
         const auto initialTotal = controller.ringConfig().alinesPerFrame;
         fbpRestart.setMeasurementConfigFrozen(true);
@@ -224,9 +239,22 @@ int main(int argc,char** argv) {
         widget<QSpinBox>(fbpRestart, "ringTotalAlines")->setValue(initialTotal * 2);
         widget<QCheckBox>(fbpRestart, "ringDisableCountBoundary")->setChecked(true);
         check(fbpRestart.applyConfig(&err),"valid next acquisition configuration rejected");
+        check(frozen.accepts(next) && controller.ringConfig().alinesPerFrame == initialTotal,
+              "ordinary imaging Apply changes neither active nor upcoming source plan");
+        respondToPreset(QStringLiteral("确认下次采集预设"),QMessageBox::Cancel);
+        rawButton->click();
+        check(frozen.accepts(next),"cancelled source plan did not stage acquisition");
+        const auto stored=RoundPolicySettings::loadRingPlan();
+        respondToPreset(QStringLiteral("确认采集默认预设"),QMessageBox::Cancel);
+        for(auto* b:fbpRestart.findChildren<QPushButton*>())
+            if(b->text()==QStringLiteral("设为默认")) {b->click();break;}
+        check(stored.accepts(RoundPolicySettings::loadRingPlan()) && frozen.accepts(next),
+              "cancelled defaults cannot replace persistent or active raw config");
+        respondToPreset(QStringLiteral("确认下次采集预设"),QMessageBox::Yes);
+        rawButton->click();
         check(next.logicalTriggers == frozen.logicalTriggers * 2 && next.disableCount &&
               controller.ringConfig().alinesPerFrame == initialTotal,
-              "only the next acquisition plan may differ");
+              "confirmed raw preset changes only the next measurement");
         AcqConfig raw;
         raw.acqTimeNs=4000; raw.sampleIntervalNs=4;
         frontend_filter::Config filter;

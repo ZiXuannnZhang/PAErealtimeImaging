@@ -3038,18 +3038,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
 // =====================================================================
 AcquisitionRoundPlan MainWindow::requestedAcquisitionPlan() const
 {
-    if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
-        auto plan = m_requestedAcquisitionPlan ? *m_requestedAcquisitionPlan : RoundPolicySettings::loadRingPlan();
-        if (plan.hasGeometry()) return plan;
-        // Preserve the existing standalone acquisition fallback without
-        // treating it as a validated imaging geometry.
-        plan.totalAlines = plan.channelCount = 0;
-        plan.logicalTriggers = m_logicalTriggersPerRound;
-        return plan;
-    }
-    const auto policy = RoundPolicySettings::loadDefault();
-    return {0, 0, m_logicalTriggersPerRound, policy.startupFilterTriggerCount,
-            policy.disableCountBoundary, 0.0};
+    return m_confirmedAcquisitionPlan;
 }
 
 bool MainWindow::prepareRingImaging(QString& error)
@@ -3826,6 +3815,15 @@ void MainWindow::loadSettings()
         AcqConfig::kDefaultLogicalTriggersPerRound).toInt();
     if (m_logicalTriggersPerRound <= 0)
         m_logicalTriggersPerRound = AcqConfig::kDefaultLogicalTriggersPerRound;
+    // Existing explicitly saved geometry is the acquisition preset. An
+    // imaging-mode switch or unsaved dialog defaults cannot replace it.
+    bool savedRingPlan = false;
+    m_confirmedAcquisitionPlan = RoundPolicySettings::loadRingPlan(&savedRingPlan);
+    if (!savedRingPlan || !m_confirmedAcquisitionPlan.hasGeometry()) {
+        m_confirmedAcquisitionPlan.totalAlines = m_confirmedAcquisitionPlan.channelCount = 0;
+        m_confirmedAcquisitionPlan.logicalTriggers = m_logicalTriggersPerRound;
+        if (!savedRingPlan) m_confirmedAcquisitionPlan.timeoutSec = 0.0;
+    }
     const double registrySampleIntervalNs =
         settings.value("AcquisitionParams/SampleIntervalNs", FPGA_ADC_INTERVAL_NS).toDouble();
     m_sampleIntervalNs = FPGA_ADC_INTERVAL_NS;   // 全链路唯一采样率来源
@@ -4524,12 +4522,15 @@ void MainWindow::ensureRingConfigDialog()
         m_motorScanMonitor->setParamsFile(path);
         logMessage(QStringLiteral("电机联动参数文件已切换：%1").arg(path));
     });
-    // The dialog may stage the next acquisition plan while editing. Only the
-    // raw start transaction installs it. Frontend filter revisions instead
-    // follow the imaging request, not these acquisition settings.
+    // Only the explicit acquisition operation can replace the next raw plan.
+    // Ordinary image Apply, mode changes and default persistence do not.
     connect(m_ringConfigDialog, &RingConfigDialog::acquisitionPlanRequested,
             this, [this](const AcquisitionRoundPlan& plan) {
-        m_requestedAcquisitionPlan = plan;
+        m_confirmedAcquisitionPlan = plan;
+        logMessage(QStringLiteral("已确认下次采集预设：%1 次有效触发/圈，启动过滤 %2，计数边界%3，超时 %4 s")
+            .arg(plan.logicalTriggers).arg(plan.startupControls)
+            .arg(plan.disableCount ? QStringLiteral("关闭") : QStringLiteral("开启"))
+            .arg(plan.timeoutSec,0,'f',1));
     });
     connect(m_ringConfigDialog, &RingConfigDialog::videoRecordConfigChanged,
             this, [this](const RingVideoConfig& config) {
