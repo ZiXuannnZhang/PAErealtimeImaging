@@ -2,6 +2,8 @@
 
 #include <QDialog>
 #include <optional>
+#include <functional>
+#include <vector>
 #include "Constants.h"
 #include "AcqConfig.h"
 #include "FrontendFilter.h"
@@ -150,8 +152,9 @@ private:
     QCheckBox *m_chkFbpInvert;
     QLineEdit *m_edtFbpDensities;
     QLineEdit *m_edtFbpCalibration;
-    RingFbpSettings m_fbpAccepted;
-    void setFbpDraft(const RingFbpSettings&);
+    // Widgets are fixed children of m_configTabs for the dialog lifetime.
+    std::vector<std::function<void()>> m_restoreAcceptedWidgets;
+    void captureAcceptedWidgets();
     void setTimevarDraft(const RingTimevarLowpassConfig&);
     void editTimevarAdvanced();
     bool validateDraft(QString* error) const;

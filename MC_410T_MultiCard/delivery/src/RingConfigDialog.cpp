@@ -150,11 +150,11 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     restoreDefaults();
     m_acceptedChannels = draftChannelMask();
     m_timevarAccepted = timevarConfig();
-    m_fbpAccepted=fbpSettings();
     m_videoRecordAccepted = videoRecordConfig();
     m_requestedMeasurementConfig = captureDraft();
     m_displayMaskAccepted = m_chkDisplayMask->isChecked();
     m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
+    captureAcceptedWidgets();
 
     // 记忆上次关闭前的大小
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
@@ -934,15 +934,34 @@ void RingConfigDialog::setMeasurementConfigFrozen(bool frozen)
     m_channelNotice->setVisible(frozen);
 }
 
+void RingConfigDialog::captureAcceptedWidgets()
+{
+    // Retain editable widget values, not derived CUDA fields: for example,
+    // a disabled channel's own radius cannot be recovered from the aliased
+    // radius in the accepted config. All these editors live with the tabs.
+    m_restoreAcceptedWidgets.clear();
+    for (auto* w : m_configTabs->findChildren<QCheckBox*>())
+        m_restoreAcceptedWidgets.push_back([w,value=w->isChecked()] { w->setChecked(value); });
+    for (auto* w : m_configTabs->findChildren<QComboBox*>())
+        m_restoreAcceptedWidgets.push_back([w,value=w->currentIndex()] { w->setCurrentIndex(value); });
+    for (auto* w : m_configTabs->findChildren<QSpinBox*>())
+        m_restoreAcceptedWidgets.push_back([w,value=w->value()] { w->setValue(value); });
+    for (auto* w : m_configTabs->findChildren<QDoubleSpinBox*>())
+        m_restoreAcceptedWidgets.push_back([w,value=w->value()] { w->setValue(value); });
+    for (auto* w : m_configTabs->findChildren<QLineEdit*>())
+        if (!qobject_cast<QAbstractSpinBox*>(w->parentWidget()))
+            m_restoreAcceptedWidgets.push_back([w,value=w->text()] { w->setText(value); });
+}
+
 void RingConfigDialog::reject()
 {
-    // Saving defaults alone is not Apply. Never reopen with cancelled
-    // checkboxes that disagree with the accepted measurement selection.
-    for (int i = 0; i < 8; ++i)
-        m_chkCh[i]->setChecked(m_acceptedChannels & (1u << i));
-    setFbpDraft(m_fbpAccepted);
+    // Reopening and applying one unrelated field must not resurrect a
+    // canceled draft. Keep exact advanced filter values and independently
+    // applied display-mask preferences.
+    for (const auto& restore : m_restoreAcceptedWidgets) restore();
     setTimevarDraft(m_timevarAccepted);
-    setVideoRecordDraft(m_videoRecordAccepted);
+    m_chkDisplayMask->setChecked(m_displayMaskAccepted);
+    m_spnDisplayMaskRadiusMm->setValue(m_displayMaskRadiusAccepted);
     QDialog::reject();
 }
 void RingConfigDialog::editTimevarAdvanced()
@@ -1094,8 +1113,8 @@ bool RingConfigDialog::applyConfig(QString *error)
     m_hasExplicitImagingApply = true;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
     m_measurementConfigPending = defer;
-    m_fbpAccepted = requested.fbp;
     m_timevarAccepted = requested.timevar;
+    captureAcceptedWidgets();
     m_displayMaskAccepted = m_chkDisplayMask->isChecked();
     m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
     applyDisplayMask();
@@ -1315,9 +1334,4 @@ RingFbpSettings RingConfigDialog::fbpSettings() const {
     for(int i=0;i<8;++i){bool ok=false;double v=i<vals.size()?vals[i].toDouble(&ok):1100;s.densities[i]=(i>=vals.size()||ok)?v:-1;}
     if(vals.isEmpty()||vals.size()>8||vals.size()<config().soundSpeedRadiiCount+1)s.densities[0]=-1;
     return s;
-}
-void RingConfigDialog::setFbpDraft(const RingFbpSettings&s){
-    m_cmbAlgorithm->setCurrentIndex(s.enabled?1:0);m_chkFbpMedian->setChecked(s.median);m_chkFbpInvert->setChecked(s.invert);
-    QStringList densities;for(double d:s.densities)densities.append(QString::number(d,'g',12));
-    m_edtFbpDensities->setText(densities.join(','));m_edtFbpCalibration->setText(s.calibrationFile);
 }

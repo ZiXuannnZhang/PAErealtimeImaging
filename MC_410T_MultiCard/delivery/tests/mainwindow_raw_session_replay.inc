@@ -311,6 +311,11 @@
             w.m_chkRealtimeImaging->setChecked(false);
             waitFor([&]{return !w.m_imagingController->hasActiveService();},"independent imaging unsubscribe");
             check(w.m_isMeasuring && net.isSaving(),"imaging OFF leaves raw and writer untouched");
+            w.m_cmbImagingMode->setCurrentIndex(0);
+            check(w.m_isMeasuring && net.isSaving() && net.autoSaveRequestId()==autoRequest &&
+                  widget<QCheckBox>(w,"chkAutoSave")->isChecked() && widget<QCheckBox>(w,"chkAutoSave")->isEnabled(),
+                  "image view change cannot stop or hide an active raw save request");
+            w.m_cmbImagingMode->setCurrentIndex(1);
             auto& dialog=*w.m_ringConfigDialog;
             widget<QSpinBox>(dialog,"ringTotalAlines")->setValue(alines/2);
             widget<QSpinBox>(dialog,"ringStartupControls")->setValue(3);

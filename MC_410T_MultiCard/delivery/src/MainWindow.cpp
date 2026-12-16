@@ -2482,6 +2482,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
         ui->btnStartMeasure->style()->polish(ui->btnStartMeasure);
         m_highDataRateWarningShown = false;
+        refreshAcquisitionPresetControls();
         logMessage(QString("测量会话已启动：%1").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStartFailed,
@@ -2502,6 +2503,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         ui->btnStartMeasure->setProperty("state", QVariant());
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
         ui->btnStartMeasure->style()->polish(ui->btnStartMeasure);
+        refreshAcquisitionPresetControls();
         logMessage(QString("STOP 已发送，本机已停止接收：%1（非硬件停机或原始写盘确认）").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
@@ -2642,9 +2644,8 @@ void MainWindow::onStartMeasureClicked()
 {
     if (!m_isMeasuring) {
         if (!m_netController || m_measurementConfigFrozen) return;
-        if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1 &&
-            !m_confirmedAcquisitionPlan.hasGeometry()) {
-            const auto message = QStringLiteral("未开始测量：%1。请取消勾选实时成像，在成像参数中「应用为下次采集预设」。")
+        if (!m_ringAcquisitionPresetIssue.isEmpty()) {
+            const auto message = QStringLiteral("未开始测量：%1。请取消勾选实时成像，打开环形成像参数，选择「应用为下次采集预设」。")
                 .arg(m_ringAcquisitionPresetIssue);
             statusBar()->showMessage(message, 12000);
             logMessage(message);
@@ -2666,12 +2667,7 @@ void MainWindow::onStartMeasureClicked()
     } else {
         recordDiagnosticAction(QStringLiteral("measure_button"),
                                {{QStringLiteral("phase"), QStringLiteral("stop")}});
-        if (m_netController) {
-            if (m_netController->sendStopMeasure())
-                logMessage("停止测量请求已提交，等待 PAimage STOP 发送结果");
-            else
-                logMessage("停止测量请求失败，仍保留当前测量状态供复核");
-        }
+        if (m_netController) m_netController->sendStopMeasure();
     }
 }
 
@@ -2895,6 +2891,14 @@ void MainWindow::initAutoSaveSavers()
 void MainWindow::onAutoSaveToggled(bool checked)
 {
     if (checked) {
+        const auto* source = m_netController && m_netController->activeAcquisitionSource()
+            ? &*m_netController->activeAcquisitionSource() : nullptr;
+        if (!(source ? source->rounds.hasGeometry() : m_confirmedAcquisitionPlan.hasGeometry())) {
+            const QSignalBlocker blocker(ui->chkAutoSave);
+            ui->chkAutoSave->setChecked(false);
+            logMessage(QStringLiteral("未启用分圈自动保存：请确认采集预设，或使用手动保存"));
+            return;
+        }
         const QString in = ui->edtSaveDir->text().trimmed();
         const QFileInfo fi(in);
         const QString base = fi.absolutePath();   // 忽略输入路径最后一层
@@ -2941,6 +2945,7 @@ void MainWindow::onAutoSaveToggled(bool checked)
         ui->edtFileSuffix->setEnabled(true);
         logMessage("自动保存已关闭");
     }
+    refreshAcquisitionPresetControls();
 }
 
 // =====================================================================
@@ -3061,6 +3066,19 @@ AcquisitionRoundPlan MainWindow::requestedAcquisitionPlan() const
     return m_confirmedAcquisitionPlan;
 }
 
+void MainWindow::refreshAcquisitionPresetControls()
+{
+    const auto* source = m_netController && m_netController->activeAcquisitionSource()
+        ? &*m_netController->activeAcquisitionSource() : nullptr;
+    const bool hasRoundPlan = source ? source->rounds.hasGeometry() : m_confirmedAcquisitionPlan.hasGeometry();
+    ui->chkAutoSave->setEnabled(m_autoSaveEnabled || hasRoundPlan);
+    const auto& next=m_confirmedAcquisitionPlan;
+    ui->btnStartMeasure->setToolTip(!m_ringAcquisitionPresetIssue.isEmpty() ? m_ringAcquisitionPresetIssue
+        : QStringLiteral("下次采集：%1，每圈 %2 次有效触发，首段过滤 %3")
+            .arg(next.hasGeometry() ? QStringLiteral("已确认的采集预设") : QStringLiteral("既有线性采集预设"))
+            .arg(next.logicalTriggers).arg(next.startupControls));
+}
+
 bool MainWindow::prepareRingImaging(QString& error)
 {
     ensureRingConfigDialog();
@@ -3171,20 +3189,12 @@ void MainWindow::onImagingModeChanged(int index)
             for (int j = 0; j < 2; ++j)
                 if (m_stackedWidgets[i][j])
                     m_stackedWidgets[i][j]->setCurrentIndex(ui->cmbDisplayType->currentIndex());
-        // 自动保存仅环形模式有效（依赖圈末/超时重置）；切回线性时关闭
-        if (ui->chkAutoSave->isChecked()) {
-            QSignalBlocker blocker(ui->chkAutoSave);
-            ui->chkAutoSave->setChecked(false);
-            onAutoSaveToggled(false);
-        }
-        ui->chkAutoSave->setEnabled(false);
         logMessage("切换到线性扫描成像模式（重建图像在独立窗口显示）");
     } else {
         for (int i = 0; i < CARDS_PER_DISPLAY_GROUP; ++i)
             for (int j = 0; j < 2; ++j)
                 if (m_stackedWidgets[i][j])
                     m_stackedWidgets[i][j]->setCurrentIndex(DM_FREQ);
-        ui->chkAutoSave->setEnabled(true);
         logMessage("切换到环形扫描成像模式（重建图像在独立窗口显示）");
     }
     if (!m_loadingSettings) {
@@ -3830,11 +3840,13 @@ void MainWindow::loadSettings()
     // 修改：reg add "HKCU\Software\MC410T\MC410T_Receiver\AcquisitionParams" /v BitsPerChannel /t REG_DWORD /d 32 /f
     m_bitsPerChannel = settings.value("AcquisitionParams/BitsPerChannel", 32).toInt();
     if (m_bitsPerChannel != 16 && m_bitsPerChannel != 32) m_bitsPerChannel = 32;
-    m_logicalTriggersPerRound = settings.value(
-        "AcquisitionParams/LogicalTriggersPerRound",
-        AcqConfig::kDefaultLogicalTriggersPerRound).toInt();
-    if (m_logicalTriggersPerRound <= 0)
-        m_logicalTriggersPerRound = AcqConfig::kDefaultLogicalTriggersPerRound;
+    bool verifiedLegacyThreshold = false, knownLegacyMode = false;
+    m_logicalTriggersPerRound = settings.value("AcquisitionParams/LogicalTriggersPerRound")
+        .toInt(&verifiedLegacyThreshold);
+    verifiedLegacyThreshold &= m_logicalTriggersPerRound > 0;
+    if (!verifiedLegacyThreshold) m_logicalTriggersPerRound = AcqConfig::kDefaultLogicalTriggersPerRound;
+    const int legacyMode = settings.value("DisplayParams/ImagingMode").toInt(&knownLegacyMode);
+    const bool knownLegacyLinear = knownLegacyMode && legacyMode == 0 && verifiedLegacyThreshold;
     using PresetStatus = RoundPolicySettings::RingPresetStatus;
     PresetStatus presetStatus{};
     const auto ringPreset = RoundPolicySettings::loadRingPlan(presetStatus);
@@ -3847,7 +3859,9 @@ void MainWindow::loadSettings()
         const auto legacy = RoundPolicySettings::loadDefault();
         m_confirmedAcquisitionPlan = {0, 0, m_logicalTriggersPerRound,
                                       legacy.startupFilterTriggerCount, legacy.disableCountBoundary, 0.0};
-        switch (presetStatus) {
+        if (knownLegacyLinear) {
+            m_ringAcquisitionPresetIssue.clear();
+        } else switch (presetStatus) {
         case PresetStatus::Invalid:
             m_ringAcquisitionPresetIssue = QStringLiteral("环形采集预设不完整或无效"); break;
         case PresetStatus::Unconfirmed:
@@ -3882,9 +3896,10 @@ void MainWindow::loadSettings()
     int displayType = settings.value("DisplayParams/Type", 1).toInt();
     if (displayType != DM_PHASE) displayType = DM_FREQ;   // 显示类型仅保留差分相位/瞬时频率
     ui->cmbDisplayType->setCurrentIndex(displayType);
-    int imagingMode = settings.value("DisplayParams/ImagingMode", 0).toInt();
-    if (imagingMode != 1) imagingMode = 0;                 // 0=线性扫描，1=环形扫描
-    ui->cmbImagingMode->setCurrentIndex(imagingMode);
+    const int initialView = knownLegacyMode && legacyMode==1 ? 1 : 0;
+    const int imagingMode = settings.value("DisplayParams/ImagingViewMode",initialView).toInt();
+    ui->cmbImagingMode->setCurrentIndex(imagingMode==1 ? 1 : 0);
+    refreshAcquisitionPresetControls();
     // 解除信号阻塞
     ui->spnRefreshRate->blockSignals(false);
     ui->cmbDisplayType->blockSignals(false);
@@ -3995,15 +4010,17 @@ void MainWindow::saveSettings()
     settings.setValue("SaveParams/FileSuffix",      ui->edtFileSuffix->text());
     settings.setValue("DisplayParams/Enabled",      ui->chkEnableDisplay->isChecked());
     settings.setValue("DisplayParams/Type",         ui->cmbDisplayType->currentIndex());
-    settings.setValue("DisplayParams/ImagingMode",  ui->cmbImagingMode->currentIndex());
+    // Keep the old App's startup mode as read-only provenance for legacy
+    // numeric acquisition; a preference edit must not manufacture it.
+    settings.setValue("DisplayParams/ImagingViewMode", ui->cmbImagingMode->currentIndex());
     settings.setValue("DisplayParams/RefreshRate",  ui->spnRefreshRate->value());
     settings.setValue("DisplayParams/PkStart",      ui->edtPkStart->text());
     settings.setValue("DisplayParams/PkEnd",        ui->edtPkEnd->text());
     settings.setValue("DisplayParams/AutoRescaleAxes",    m_autoRescaleAxes);
     // 数据格式参数
     settings.setValue("AcquisitionParams/BitsPerChannel",   m_bitsPerChannel);
-    settings.setValue("AcquisitionParams/LogicalTriggersPerRound",
-                      m_logicalTriggersPerRound);
+    // The raw numeric legacy threshold has no editor here. Preserve the
+    // original key (including absence) instead of persisting our factory fallback.
     // 采样间隔固定写回 "4.0"（REG_SZ，与线性实例一致；不删除键，仅统一数值）
     settings.setValue("AcquisitionParams/SampleIntervalNs",
                       QString::number(m_sampleIntervalNs, 'f', 1));
@@ -4560,6 +4577,7 @@ void MainWindow::ensureRingConfigDialog()
             this, [this](const AcquisitionRoundPlan& plan) {
         m_confirmedAcquisitionPlan = plan;
         m_ringAcquisitionPresetIssue.clear();
+        refreshAcquisitionPresetControls();
         logMessage(QStringLiteral("已确认下次采集预设：%1 次有效触发/圈，启动过滤 %2，计数边界%3，超时 %4 s")
             .arg(plan.logicalTriggers).arg(plan.startupControls)
             .arg(plan.disableCount ? QStringLiteral("关闭") : QStringLiteral("开启"))

@@ -1116,11 +1116,13 @@ public:
             calibration.insert("daqHz", 250e6);
             writeMarker(QDir(save.path()), "fbp-calibration.json", calibration);
 
-            QStringList fallback;
+            QStringList fallback, configurationErrors;
             QObject::connect(&controller, &ImagingController::svcStatus, &window,
                 [&](const QString& message, float) {
                     if (message.contains(calibrationFile)) fallback.push_back(message);
                 });
+            QObject::connect(&controller, &ImagingController::svcError, &window,
+                [&](const QString& message) { configurationErrors.push_back(message); });
             const auto stage = [&](const QString& requestedPath) {
                 dialog.setAcquisitionParams(4, durationNs);
                 dialog.setMeasurementConfigFrozen(true);
@@ -1376,13 +1378,14 @@ public:
         const auto group=RoundPolicySettings::groupName()+"/";
         const auto shape=AcquisitionRoundPlan::ring(16,2,3,true,0.4);
         LoopbackCard card;
-        for (int variant : {0,1,2,3,4,5}) {
+        for (int variant : {0,1,2,3,4,5,6}) {
             QSettings persisted(paimageSettingsPath(),QSettings::IniFormat);
             persisted.clear();
             persisted.setValue("AcquisitionParams/LogicalTriggersPerRound",37);
-            persisted.setValue("DisplayParams/ImagingMode",1);
+            persisted.setValue("DisplayParams/ImagingMode",variant==6 ? 0 : 1);
+            if (variant==6) persisted.setValue("DisplayParams/ImagingViewMode",1);
             RoundPolicySettings::save(persisted,{3,true});
-            if (variant) {
+            if (variant && variant!=6) {
                 persisted.setValue(group+"totalAlines",16);
                 persisted.setValue(group+"timeoutResetSec",0.4);
                 for(int c=0;c<(variant==1 ? 2 : 8);++c)
@@ -1395,10 +1398,10 @@ public:
             }
             persisted.sync();
             const Status expected[]{Status::Absent,Status::Invalid,Status::Invalid,Status::Unconfirmed,
-                                    Status::Confirmed,Status::Unconfirmed};
+                                    Status::Confirmed,Status::Unconfirmed,Status::Absent};
             Status result{};
             const auto read=RoundPolicySettings::loadRingPlan(persisted,result);
-            check(result==expected[variant] && (variant<3 || read.hasGeometry()),
+            check(result==expected[variant] && (variant<3 || variant==6 || read.hasGeometry()),
                   "old, incomplete, malformed and stale Ring profiles have distinct provenance");
             MainWindow w;
             w.m_localBindIP="127.0.0.1"; w.m_sampleIntervalNs=4; w.m_bitsPerChannel=32;
@@ -1423,7 +1426,10 @@ public:
                 check(!w.m_isMeasuring,"local input fenced independently");
             };
             if (variant==4) {
+                w.m_cmbImagingMode->setCurrentIndex(0);
                 start(8,3);
+            } else if (variant==6) {
+                start(37,3); // verified legacy raw cadence even with a Ring view
             } else {
                 w.onStartMeasureClicked();
                 pump(35);
@@ -1433,7 +1439,13 @@ public:
                       "unknown Ring preset must not send CONFIG or START or freeze the raw source");
                 if (variant==0) {
                     w.m_cmbImagingMode->setCurrentIndex(0);
-                    start(37,3); // deliberately chosen legacy linear, without a Ring receipt
+                    w.onStartMeasureClicked();
+                    pump(35);
+                    persisted.sync();
+                    check(!card.commandAvailable() && !w.m_isMeasuring &&
+                          persisted.value("DisplayParams/ImagingMode").toInt()==1 &&
+                          persisted.value("DisplayParams/ImagingViewMode").toInt()==0,
+                          "view mode cannot authorize an unknown source, now or after restart");
                     w.m_cmbImagingMode->setCurrentIndex(1);
                     w.ensureRingConfigDialog();
                     auto& dlg=*w.m_ringConfigDialog;
@@ -1503,6 +1515,14 @@ public:
             widget<QSpinBox>(dialog,"ringDelayCh0Wl1")->setValue(250);
             widget<QDoubleSpinBox>(dialog,"ringRadiusCh0")->setValue(8.4);
             widget<QDoubleSpinBox>(dialog,"ringFrontendLpCutoffMHz")->setValue(42);
+            dialog.reject();
+            dialog.show();
+            check(widget<QSpinBox>(dialog,"ringTotalAlines")->value()==4000 &&
+                  widget<QSpinBox>(dialog,"ringAlinesPerBlock")->value()==10 &&
+                  widget<QSpinBox>(dialog,"ringDelayCh0Wl1")->value()==358 &&
+                  qFuzzyCompare(widget<QDoubleSpinBox>(dialog,"ringRadiusCh0")->value(),6.57) &&
+                  widget<QDoubleSpinBox>(dialog,"ringFrontendLpCutoffMHz")->value()==60,
+                  "a reopened dialog cannot accidentally apply a canceled full draft");
             dialog.reject();
             QString motorError;
             check(dialog.applyMotorScanDirection(true,&motorError),
