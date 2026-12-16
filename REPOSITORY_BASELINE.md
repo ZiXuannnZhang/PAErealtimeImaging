@@ -2,6 +2,8 @@
 
 > Updated 2026-12-03 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
 
+> Local field-regression candidate, 2026-12-16 (UTC+8): `codex/ring-preview-status-20261214-fix` descends from `b01e6e523d1a331c91313a44ffdfe6d91b7806ac` via `f6e7e15` and `7be62b6dcb7aec369d2bacca8b7b543f9fabd64b`. Source/test tree `MC_410T_MultiCard`: `424f03f490b79cf65c840fdfcb639816790cf38b`. A test-only correction in `3473d12` updates the source/test tree to `bc08e9777caad5a329b5c61cfff9ce5cc8e47eb5` without changing product code. Local review only; no push, merge, canonical branch update, deployment or hardware acceptance. The earlier build's aggregate rejection counters do not identify the particular cause. See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the distinction between field evidence and synthetic reproduction.
+
 > Branch-only note, 2026-12-16 (UTC+8). By explicit request, continue `codex/ring-preview-status-20261214` linearly from `be82b62c4c8e8289d39dd4c4d376070b50caddf1`. This candidate neither updates nor merges `main`. See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the source/test SHA and tree. Hardware acceptance and deployment remain separate gates.
 
 ## Canonical integration
