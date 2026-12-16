@@ -1624,8 +1624,19 @@ public:
                   controller.ringConfig().sectorCcw==0,
                   "canceled A/block/geometry/delay/filter never activate, accepted motor direction is separate");
         QElapsedTimer cadence; cadence.start();
+        qint64 shortTailDelayMs = 0;
         for (int t=0; t<=logical; ++t) {
-            while (cadence.elapsed()<25*t) { QApplication::processEvents(); QThread::msleep(1); }
+            if (logical < 2000 && t == logical-9) {
+                // A short prefix is not a source terminal. Give its last
+                // ordinary block a deterministic gap above the service's
+                // 250 ms progress period, still below the 2 s raw timeout.
+                // The full 2,000-trigger pressure run keeps true 40 Hz.
+                shortTailDelayMs = 330;
+            }
+            while (cadence.elapsed()<25*t+shortTailDelayMs) {
+                QApplication::processEvents();
+                QThread::msleep(1);
+            }
             for (int offset=0; offset<duration*2; offset+=1440) {
                 const int length=std::min(1440,duration*2-offset);
                 std::vector<unsigned char> packet(length+4);
@@ -2208,6 +2219,8 @@ public:
             check(!dialog.applyMotorScanDirection(true, &motorError)
                 && motorError.contains(QStringLiteral("正在编辑")), "motor update consumed a visible filter draft");
             dialog.reject();
+            check(dialog.applyMotorScanDirection(false,&motorError) && controller.ringConfig().sectorCcw==1,
+                  "restore CW before exercising a latched change to a new CCW parameter file");
 
             // Exercise the real browser without bypassing the physical-round gate.
             { QSaveFile file(selectedMotorFile); check(file.open(QIODevice::WriteOnly), "selected motor file open");
