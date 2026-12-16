@@ -892,6 +892,7 @@ void RingConfigDialog::reject()
     // canceled draft. Keep exact advanced filter values and independently
     // applied display-mask preferences.
     for (const auto& restore : m_restoreAcceptedWidgets) restore();
+    if (m_restoreAppliedRounds) m_restoreAppliedRounds();
     setTimevarDraft(m_timevarAccepted);
     m_chkDisplayMask->setChecked(m_displayMaskAccepted);
     m_spnDisplayMaskRadiusMm->setValue(m_displayMaskRadiusAccepted);
@@ -1023,7 +1024,7 @@ RingConfigDialog::MeasurementConfig RingConfigDialog::captureDraft() const
 bool RingConfigDialog::applyConfig(QString *error)
 {
     if (error) error->clear();
-    if (!m_controller || !m_btnApply->isEnabled()) {
+    if (!m_btnApply->isEnabled()) {
         if (error) *error = QStringLiteral("请先取消勾选实时成像");
         return false;
     }
@@ -1032,15 +1033,35 @@ bool RingConfigDialog::applyConfig(QString *error)
         else QMessageBox::warning(this, QStringLiteral("参数错误"), message);
         return false;
     };
-    QString draftError;
-    if (!validateDraft(&draftError)) return rejectConfig(draftError);
+    // Apply takes two projections. No service, GPU or block validation is
+    // required to publish a valid raw cadence. Cancel restores these controls
+    // even if the independently accepted imaging request is still the old one.
     auto requested = captureDraft();
+    const auto plan = AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
+        requested.ring.enabledChannelCount, requested.startupFilterCount,
+        requested.disableCountBoundary, m_spnTimeoutReset->value());
+    if (!plan.hasGeometry() || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0)
+        return rejectConfig(QStringLiteral("单圈 A-line 数与通道数不匹配或超时值无效"));
+    m_restoreAppliedRounds = [this, plan, mask=draftChannelMask()] {
+        m_spnTotalAlines->setValue(plan.totalAlines);
+        for (int i=0; i<8; ++i) m_chkCh[i]->setChecked(mask & (1u<<i));
+        m_spnStartupFilterTriggers->setValue(int(plan.startupControls));
+        m_chkDisableCountBoundary->setChecked(plan.disableCount);
+        m_spnTimeoutReset->setValue(plan.timeoutSec);
+    };
+    emit acquisitionRoundsApplied(plan);
+    const auto imageError = [&](const QString& reason) {
+        return rejectConfig(QStringLiteral("分轮设置已应用，成像设置未应用：") + reason);
+    };
+    QString draftError;
+    if (!m_controller) return imageError(QStringLiteral("成像服务未初始化"));
+    if (!validateDraft(&draftError)) return imageError(draftError);
     // An unchecked UI is editable even with a closing/retained service.
     // An Apply then changes only the accepted request, not live resources.
     const bool defer = m_controller->hasActiveService() ||
                        m_controller->isStopping();
     if (!defer && !activateMeasurementConfig(requested, &draftError))
-        return rejectConfig(draftError);
+        return imageError(draftError);
 
     m_requestedMeasurementConfig = requested;
     if (!defer) m_preparedImagingConfig = requested;

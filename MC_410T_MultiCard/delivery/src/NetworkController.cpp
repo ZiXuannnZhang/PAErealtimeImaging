@@ -700,10 +700,12 @@ void NetworkController::requestCloseSavers() {
 }
 
 void NetworkController::stageAcquisitionRoundPlan(const AcquisitionRoundPlan& plan) {
-    if (m_measurementRunning || m_paimageStartPending || m_pendingAcquisitionPlan ||
-        plan.logicalTriggers <= 0 || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0.0)
+    if (plan.logicalTriggers <= 0 || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0.0)
         return;
     m_nextAcquisitionPlan = plan;
+    // Never mutate the source or the copy waiting for CONFIG acknowledgement.
+    if (m_measurementRunning || m_paimageStartPending || m_pendingAcquisitionPlan ||
+        m_activeAcquisitionSource) return;
     setLogicalTriggersPerRound(static_cast<std::uint64_t>(plan.logicalTriggers));
     setPhysicalRoundTimeout(plan.timeoutSec);
     setStartupFilterTriggerCount(plan.startupControls);

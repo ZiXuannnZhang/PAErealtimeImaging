@@ -73,6 +73,7 @@ public:
     void setMotorScanParamsFile(const QString &path);
 
 signals:
+    void acquisitionRoundsApplied(const AcquisitionRoundPlan& plan);
     void motorScanParamsFileSelected(const QString &path);
     // applyConfig 成功后发出显示掩膜参数（工作一）。仅显示层：不写
     // RingReconCudaConfig / 不进 ring JSON / ImagingSvc；MainWindow 持有最新值
@@ -121,7 +122,7 @@ private:
     QDoubleSpinBox  *m_spnSectorStart;
     QDoubleSpinBox  *m_spnTimeoutReset;   // 超时重置（秒，0=关闭）
     // 物理轮次启动策略（Session B）：持久化于 RingConfigDialog/Defaults，
-    // 经 RoundPolicySettings 读写；独立确认按钮才修改下一次原始测量预设
+    // 经 RoundPolicySettings 读写；普通应用/确定后用于下次采集，活动采集不变
     QSpinBox        *m_spnStartupFilterTriggers;  // 启动过滤触发数（distinct physical trigger，0=不过滤）
     QCheckBox       *m_chkDisableCountBoundary;   // 禁用计数重置（勾选后仅超时为轮次边界）
     // 前端滤波（逐 A-line 零相位）：持久化于 RingConfigDialog/Defaults（键
@@ -153,6 +154,7 @@ private:
     // Widgets are fixed children of m_configTabs for the dialog lifetime.
     std::vector<std::function<void()>> m_restoreAcceptedWidgets;
     void captureAcceptedWidgets();
+    std::function<void()> m_restoreAppliedRounds;
     void setTimevarDraft(const RingTimevarLowpassConfig&);
     void editTimevarAdvanced();
     bool validateDraft(QString* error) const;

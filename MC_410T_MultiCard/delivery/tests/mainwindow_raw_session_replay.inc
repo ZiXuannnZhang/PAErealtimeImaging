@@ -13,6 +13,9 @@
         const bool switchImage = args.contains("--switch-image");
         const bool shorterImage = args.contains("--short-image");
         const bool rapid = args.contains("--rapid");
+        const QString applyAt = setting("--apply-at");
+        const bool applyNow = applyAt == "pre" || applyAt == "listen" || applyAt == "image-fail";
+        const bool applyNext = applyAt == "pending" || applyAt == "running";
         const int count = two ? 2 : 1;
         const int logical = switchImage ? 16 : 8;
         const int alines = logical * count;
@@ -32,7 +35,7 @@
         const auto shutdownDiagnostics=std::shared_ptr<void>(nullptr,[](void*){DiagnosticRecorder::shutdown();});
         QSettings prefs(paimageSettingsPath(), QSettings::IniFormat);
         prefs.clear();
-        RoundPolicySettings::save(prefs,{quint64(controls),timeoutOnly});
+        RoundPolicySettings::save(prefs,{quint64(controls),applyNow ? !timeoutOnly : timeoutOnly});
         prefs.beginGroup("RingConfigDialog/Defaults");
         prefs.setValue("totalAlines",alines); prefs.setValue("timeoutResetSec",timeoutSec);
         prefs.setValue("block",4); prefs.setValue("fovMm",4); prefs.setValue("gridMm",0.1);
@@ -65,18 +68,41 @@
             w.m_cmbImagingMode->setCurrentIndex(1);
         }
 #endif
+        const auto applyPolicy=[&](bool disable) {
+            w.ensureRingConfigDialog();
+            auto& dialog=*w.m_ringConfigDialog;
+            widget<QCheckBox>(dialog,"ringDisableCountBoundary")->setChecked(disable);
+            QString error;
+            if (applyAt=="image-fail") {
+                widget<QSpinBox>(dialog,"ringAlinesPerBlock")->setValue(3);
+                check(!dialog.applyConfig(&error) && error.contains(QStringLiteral("分轮设置已应用")),
+                      "rejected image cannot block valid raw policy");
+                QMetaObject::invokeMethod(&dialog,"reject",Qt::DirectConnection);
+                check(dialog.disableCountBoundary()==disable,"Cancel retains submitted raw fields");
+            } else {
+                check(dialog.applyConfig(&error),"ordinary Apply accepted");
+            }
+            check(w.m_acquisitionRoundPlan.disableCount==disable &&
+                  w.m_acquisitionRoundPlan.logicalTriggers==logical &&
+                  w.m_acquisitionRoundPlan.acceptedRevision>0,"latest accepted policy stored");
+        };
+        if (applyAt=="pre") applyPolicy(timeoutOnly);
         w.startListeningWithIPs(two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
                                      QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"raw oracle listen");
         auto& net=*w.m_netController;
+        if (applyNow && applyAt!="pre") applyPolicy(timeoutOnly);
+        int starts=0;
         widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
         waitFor([&]{return net.autoSaveEnabled() && net.isSaving();},"automatic paired writer ready");
         const auto autoRequest=net.autoSaveRequestId();
         check(autoRequest>0,"automatic request identity");
-        const auto startRaw=[&](int plannedAlines,int plannedControls,bool planTimeoutOnly) {
-            const int plannedL=plannedAlines/count;
+        const auto startRaw=[&](int plannedAlines,int plannedControls,bool planTimeoutOnly,int plannedChannels) {
+            const int plannedL=plannedAlines/plannedChannels;
+            ++starts;
             w.onStartMeasureClicked();
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
+            if(starts==1 && applyAt=="pending") applyPolicy(!timeoutOnly);
             for(int c=0;c<count;++c) cards[c]->send(8000,std::vector<unsigned char>(60));
             waitFor([&]{return w.m_isMeasuring;},"raw CONFIG then START");
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::startCommand());
@@ -86,12 +112,12 @@
                   "frozen source plan and fresh identity");
 #ifndef PAE_RAW_REPLAY_BASELINE
             check(net.activeAcquisitionSource() && net.activeAcquisitionSource()->rounds.totalAlines==plannedAlines &&
-                  net.activeAcquisitionSource()->rounds.channelCount==count &&
+                  net.activeAcquisitionSource()->rounds.channelCount==plannedChannels &&
                   net.activeAcquisitionSource()->source.samplesPerTrig()==samples &&
                   net.activeAcquisitionSource()->source.nCards==count &&
                   net.activeAcquisitionSource()->source.targetIPs.size()==std::size_t(count),
                   "acquisition-owned A/C/L/K, exact targets and sample shape");
-            if (!switchImage || !w.m_ringConfigDialog)
+            if (!w.m_ringConfigDialog || (!switchImage && applyAt.isEmpty()))
                 check(!w.m_ringConfigDialog && !w.m_imagingController->hasActiveService(),
                       "raw START must not build a dialog or start the service");
             else
@@ -165,7 +191,8 @@
                 {"beforeRound",QString::number(before.roundGeneration)},{"afterRound",QString::number(after.roundGeneration)},
                 {"timeoutDelta",QString::number(after.timeoutBoundaryResets-before.timeoutBoundaryResets)}};
         };
-        const auto session=startRaw(alines,controls,timeoutOnly);
+        const auto session=startRaw(alines,controls,timeoutOnly,count);
+        if (applyAt=="running") applyPolicy(!timeoutOnly);
         int next=65524;
         enter(session,0);
         quint64 oldAccepted=0, oldRevision=0;
@@ -213,7 +240,7 @@
                   "new filter revision is armed without admitting the old-round suffix");
         }
 #endif
-        const int firstCount=timeoutOnly?logical+2:logical;
+        const int firstCount=timeoutOnly?logical+(applyNow?4:2):logical;
         for(int i=sentFirst;i<firstCount;++i)
             emitTrigger(next++,true,missing && i==3,two && i==firstCount-1,i==1);
 #ifndef PAE_RAW_REPLAY_BASELINE
@@ -321,10 +348,13 @@
             widget<QCheckBox>(dialog,"ringDisableCountBoundary")->setChecked(!timeoutOnly);
             QString error;
             check(dialog.applyConfig(&error) &&
-                  w.m_acquisitionRoundPlan.logicalTriggers==logical &&
-                  w.m_acquisitionRoundPlan.startupControls==quint64(controls) &&
-                  w.m_acquisitionRoundPlan.disableCount==timeoutOnly,
-                  "pure image Apply cannot change the next source cadence");
+                  w.m_acquisitionRoundPlan.logicalTriggers==logical/4 &&
+                  w.m_acquisitionRoundPlan.startupControls==3 &&
+                  w.m_acquisitionRoundPlan.disableCount!=timeoutOnly &&
+                  net.activeAcquisitionSource()->rounds.logicalTriggers==logical &&
+                  net.activeAcquisitionSource()->rounds.startupControls==quint64(controls) &&
+                  net.activeAcquisitionSource()->rounds.disableCount==timeoutOnly,
+                  "ordinary Apply changes only the next raw cadence");
         }
 #endif
         if(timeoutOnly)
@@ -332,16 +362,19 @@
         enter(session,2);
         prefix(next); for(int i=0;i<3;++i) emitTrigger(next++,true);
         QJsonArray stops; stops.append(stopRaw(!rapid && !switchImage));
-        const auto newSession=startRaw(alines,controls,timeoutOnly);
-        check(newSession>session,"quick raw restart keeps the previously confirmed cadence");
+        const auto newSession=startRaw(switchImage?alines/2:alines,switchImage?3:controls,
+                                      switchImage||applyNext?!timeoutOnly:timeoutOnly,
+                                      switchImage?2*count:count);
+        check(newSession>session,"same listener takes latest accepted cadence on restart");
         enter(newSession,0);
         check(QFileInfo(expected.back().dir).fileName().toInt() ==
                   3 + stops.at(0).toObject().value("timeoutDelta").toString().toInt(),
               "restart binds the existing reservation rather than allocating at START");
         next=100;
-        prefix(next);
-        emitTrigger(next++,true);
-        for(int i=0;i<2;++i) emitTrigger(next++,true);
+        if (switchImage) {for(int i=0;i<3;++i) emitTrigger(next++,false);}
+        else prefix(next);
+        const int finalScans=(switchImage || applyNext) && !timeoutOnly ? 12 : 3;
+        for(int i=0;i<finalScans;++i) emitTrigger(next++,true);
         stops.append(stopRaw(!switchImage));
         w.onStartListenClicked();
         waitFor([&]{return !w.m_isListening && !w.m_netController;},"listener closed and writer drained");

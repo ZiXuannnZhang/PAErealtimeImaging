@@ -47,6 +47,7 @@ struct AcquisitionRoundPlan {
     std::uint64_t startupControls = 1;
     bool disableCount = false;
     double timeoutSec = 0.0;
+    std::uint64_t acceptedRevision = 0;  // 0 = defaults / legacy numeric API
 
     static AcquisitionRoundPlan ring(int alines, int channels, std::uint64_t controls,
                                      bool disable, double timeout) noexcept {

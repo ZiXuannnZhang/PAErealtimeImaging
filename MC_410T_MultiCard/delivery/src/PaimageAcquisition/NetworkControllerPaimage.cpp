@@ -792,15 +792,17 @@ bool NetworkController::startPaimageMeasurement(){
     if (!m_running || !m_paimage || m_measurementRunning || m_paimageStartPending) return false;
     if (!m_pendingAcquisitionPlan) {
         auto plan = m_nextAcquisitionPlan;
-        // The compatibility configuration API can set L directly; keep the
-        // numeric value but don't attest an unrelated A/C decomposition.
-        if (plan.logicalTriggers != m_config.logicalTriggersPerRound) {
-            plan.totalAlines = plan.channelCount = 0;
-            plan.logicalTriggers = m_config.logicalTriggersPerRound;
+        // Legacy callers set the numeric knobs directly. A submitted plan,
+        // in contrast, must survive a pending or running older measurement.
+        if (!plan.acceptedRevision) {
+            if (plan.logicalTriggers != m_config.logicalTriggersPerRound) {
+                plan.totalAlines = plan.channelCount = 0;
+                plan.logicalTriggers = m_config.logicalTriggersPerRound;
+            }
+            plan.startupControls = m_startupFilterTriggerCount;
+            plan.disableCount = m_disableCountBoundary;
+            plan.timeoutSec = m_physicalRoundTimeoutSec;
         }
-        plan.startupControls = m_startupFilterTriggerCount;
-        plan.disableCount = m_disableCountBoundary;
-        plan.timeoutSec = m_physicalRoundTimeoutSec;
         m_pendingAcquisitionPlan = plan;
     }
     if (m_paimageConfigDrain || m_paimage->configuring()) {
@@ -816,8 +818,11 @@ bool NetworkController::startPaimageMeasurement(){
     }
     const auto id = m_pendingMeasurementSessionId.isEmpty()
         ? newMeasurementSessionId() : std::exchange(m_pendingMeasurementSessionId, {});
+    m_config.logicalTriggersPerRound = plan.logicalTriggers;
+    m_startupFilterTriggerCount = plan.startupControls;
+    m_disableCountBoundary = plan.disableCount;
+    m_physicalRoundTimeoutSec = plan.timeoutSec;
     auto source = m_config;
-    source.logicalTriggersPerRound = plan.logicalTriggers;
     m_activeAcquisitionSource = AcquisitionSourceContract{m_measurementSessionToken, std::move(source), plan};
     auto& output = m_paimage->output();
     output.setConfiguredLogicalTriggersPerRound(plan.logicalTriggers);
@@ -829,6 +834,7 @@ bool NetworkController::startPaimageMeasurement(){
     recordDiagnosticEvent("paimage.measure",ok?"measurement_started":"measurement_start_failed",DiagnosticRecorder::Severity::Info,
         {{"measurementSessionId",id},{"traceSession",QString::number(m_measurementSessionToken)},
          {"captureId",output.captureId()},{"configId",m_currentConfigId},{"backendId","paimage-derived"},
+         {"policyRevision",QString::number(plan.acceptedRevision)},
          {"plannedAlines",plan.hasGeometry()?plan.totalAlines:0},
          {"plannedChannels",plan.hasGeometry()?plan.channelCount:0},
          {"configuredLogicalTriggersPerRound",plan.logicalTriggers},

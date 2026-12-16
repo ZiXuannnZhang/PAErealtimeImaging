@@ -4501,6 +4501,18 @@ void MainWindow::ensureRingConfigDialog()
     if (m_ringConfigDialog) return;
     m_ringConfigDialog = new RingConfigDialog(m_imagingController, this);
     syncImagingConfigAccess();
+    connect(m_ringConfigDialog, &RingConfigDialog::acquisitionRoundsApplied, this,
+            [this](AcquisitionRoundPlan plan) {
+        plan.acceptedRevision = m_acquisitionRoundPlan.acceptedRevision + 1;
+        m_acquisitionRoundPlan = plan;
+        if (m_netController) m_netController->stageAcquisitionRoundPlan(plan);
+        recordDiagnosticAction(QStringLiteral("round_policy_applied"), {
+            {"policyRevision",QString::number(plan.acceptedRevision)},
+            {"plannedAlines",plan.totalAlines},{"plannedChannels",plan.channelCount},
+            {"configuredLogicalTriggersPerRound",plan.logicalTriggers},
+            {"startupFilterTriggerCount",QString::number(plan.startupControls)},
+            {"disableCountBoundary",plan.disableCount},{"timeoutSec",plan.timeoutSec}});
+    });
     if (m_motorScanMonitor) {
         m_ringConfigDialog->setMotorScanLinkageStatus(m_motorScanMonitor->lastStatus());
         m_ringConfigDialog->setMotorScanParamsFile(m_motorScanMonitor->paramsFile());

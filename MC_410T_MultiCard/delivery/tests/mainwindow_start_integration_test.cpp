@@ -1376,7 +1376,7 @@ public:
     static void startWithoutAcquisitionConfirmation() {
         const auto group=RoundPolicySettings::groupName()+"/";
         LoopbackCard card;
-        for (int variant : {0,1,2,3}) {
+        for (int variant : {0,1,2,3,4}) {
             QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
             prefs.clear();
             prefs.setValue("AcquisitionParams/LogicalTriggersPerRound",37);
@@ -1388,6 +1388,12 @@ public:
             }
             // Existing installation metadata has no effect; it is not migrated.
             if (variant==2) prefs.setValue(group+"rawPlanConfirmation","obsolete");
+            if (variant==4) {
+                prefs.setValue(group+"totalAlines",4000);
+                prefs.setValue(group+"ch0",true);
+                prefs.setValue(group+"ch1",true);
+            }
+            prefs.setValue(group+"timeoutResetSec",0.8);
             prefs.sync();
             MainWindow w;
             w.m_localBindIP="127.0.0.1";
@@ -1404,6 +1410,7 @@ public:
             const auto snap=w.m_netController->physicalRoundSnapshot();
             check(snap.configuredLogicalTriggersPerRound==quint64(variant==1||variant==3 ? 8 : 37) &&
                 snap.startupFilterTriggerCount==3 && snap.disableCountBoundary &&
+                w.m_netController->activeAcquisitionSource()->rounds.timeoutSec==0.8 &&
                 !w.m_imagingController->hasActiveService(),
                 "raw mode does not configure or start imaging");
             w.onStartMeasureClicked();

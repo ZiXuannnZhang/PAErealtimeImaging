@@ -65,10 +65,12 @@ inline AcquisitionRoundPlan loadRingPlan()
     QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
     const auto policy = load(settings);
     settings.beginGroup(groupName());
-    if (!settings.contains(QStringLiteral("totalAlines"))) return {};
     int count = 0;
-    for (int i = 0; i < 8; ++i)
-        if (settings.value(QStringLiteral("ch%1").arg(i), true).toBool()) ++count;
+    for (int i = 0; i < 8; ++i) {
+        const auto key = QStringLiteral("ch%1").arg(i);
+        if (!settings.contains(key)) { count = 0; break; }
+        if (settings.value(key).toBool()) ++count;
+    }
     const auto timeout = settings.value(QStringLiteral("timeoutResetSec"), 0.0).toDouble();
     return AcquisitionRoundPlan::ring(settings.value(QStringLiteral("totalAlines")).toInt(),
         count, policy.startupFilterTriggerCount, policy.disableCountBoundary,

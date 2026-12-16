@@ -70,6 +70,16 @@ add_test(NAME mainwindow_operator_log_test COMMAND mainwindow_start_integration_
 add_test(NAME mainwindow_video_late_terminal_test COMMAND mainwindow_start_integration_test --video-late-terminal)
 add_test(NAME mainwindow_preview_pressure_test COMMAND mainwindow_start_integration_test --preview-pressure)
 add_test(NAME mainwindow_png_shutdown_test COMMAND mainwindow_start_integration_test --png-shutdown)
+foreach(_stage pre listen pending running image-fail)
+    set(_mode "")
+    if(_stage MATCHES "^(pre|listen|image-fail)$")
+        set(_mode --timeout)
+    endif()
+    add_test(NAME mainwindow_policy_${_stage} COMMAND mainwindow_start_integration_test
+        --raw-session-replay --apply-at ${_stage} --two-cards --controls 1 ${_mode})
+    set_tests_properties(mainwindow_policy_${_stage} PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+endforeach()
 add_test(NAME mainwindow_raw_count_replay_test COMMAND mainwindow_start_integration_test
     --raw-session-replay --controls 0 --rapid)
 add_test(NAME mainwindow_raw_timeout_replay_test COMMAND mainwindow_start_integration_test
