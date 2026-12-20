@@ -4,6 +4,11 @@
 #include <QTextDocument>
 #include <QTextEdit>
 #include "MainWindow.h"
+#include "FpgaControl/FpgaControlWorkspace.h"
+#include <QToolButton>
+#include <QFontDatabase>
+#include <QMouseEvent>
+#include <QScrollBar>
 #include "NetworkController.h"
 #include "ImagingController.h"
 #include "ImagingDisplayWindow.h"
@@ -1538,6 +1543,7 @@ public:
                 dialog.reject();
             });
             w.m_btnImagingConfig->click();
+            waitFor([&]{ return edited && !dialog.isVisible(); }, "nonmodal ring editor closed");
             check(edited && dialog.acceptedChannelMask()==3 && dialog.draftChannelMask()==3 &&
                   !controller.hasActiveService() &&
                   QSettings(paimageSettingsPath(),QSettings::IniFormat)
@@ -1642,6 +1648,7 @@ public:
     }
 
 #include "mainwindow_raw_session_replay.inc"
+#include "fpga_mainwindow_integration.inc"
 
     static void run() {
         const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
@@ -2236,6 +2243,10 @@ int main(int argc, char** argv) {
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     try {
+        if (app.arguments().contains("--fpga")) {
+            MainWindowStartIntegrationTest::fpgaIntegration();
+            return 0;
+        }
         check(videoModulesUnloaded(), "MF loaded before MainWindow integration");
         if (app.arguments().contains("--raw-start-independent")) {
             MainWindowStartIntegrationTest::startWithoutAcquisitionConfirmation();

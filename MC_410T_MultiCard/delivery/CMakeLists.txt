@@ -325,6 +325,15 @@ if(WIN32 AND Qt6_FOUND)
     endif()
 endif()
 
+include(cmake/PaeiicmCore.cmake)
+target_sources(MC410T_Receiver PRIVATE src/FpgaControl/FpgaControlWorkspace.cpp
+    include/FpgaControl/FpgaControlWorkspace.h)
+foreach(component PortComboBox QtBridge ConfigStore MotorParamPanel ChannelTable TimingChart RunStatusPage)
+    target_sources(MC410T_Receiver PRIVATE "${PAEIICM_ROOT}/ui/${component}.cpp" "${PAEIICM_ROOT}/ui/${component}.h")
+endforeach()
+target_include_directories(MC410T_Receiver PRIVATE "${PAEIICM_ROOT}/ui")
+target_link_libraries(MC410T_Receiver PRIVATE paf8_core)
+
 option(BUILD_MAINWINDOW_START_TEST "Build the real MainWindow startup integration test" OFF)
 if(BUILD_MAINWINDOW_START_TEST)
     include(tests/mainwindow_start_integration.cmake)

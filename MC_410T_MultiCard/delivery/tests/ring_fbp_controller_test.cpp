@@ -26,7 +26,7 @@ static int burstTest(QCoreApplication &app)
     RingReconCudaConfig c; ring_recon_cuda_set_defaults(&c);
     c.sampDepth=512; c.daqHz=10e6; c.fov=.02; c.gridSize=.001;
     c.sectorStartDeg=0; c.sectorCcw=1; c.triggerWlOdd=1;
-    c.alinesPerChannelPerBlock=6; c.alinesPerChannelPerFrame=9; c.alinesPerFrame=72;
+    c.alinesPerChannelPerBlock=6; c.alinesPerChannelPerFrame=27; c.alinesPerFrame=216;
     c.enabledChannelCount=4; c.soundSpeedRadiiCount=1; c.soundSpeedRadii[0]=.007;
     c.soundSpeedsCount=2; c.soundSpeeds[0]=1490; c.soundSpeeds[1]=1560;
     c.dbrSigRemove=0; c.singalImpair=0; c.sysDelay[0]=5; c.sysDelay[1]=7;
@@ -47,7 +47,7 @@ static int burstTest(QCoreApplication &app)
         QVector<float> raw(24*512), angles(24); QVector<quint8> channels(24);
         const int roundSeq = round.roundGeneration == 3 ? seq - 10 : seq;
         for (int j=0; j<6; ++j) for (int ch=0; ch<4; ++ch) {
-            int p=j*4+ch; channels[p]=ch; angles[p]=float(ch*90+(roundSeq*3+j/2+j%2)*10);
+            int p=j*4+ch; channels[p]=ch; angles[p]=float(ch*90+(roundSeq*3+j/2+j%2)*(90.0/27));
             for (int t=0; t<512; ++t)
                 raw[p*512+t]=float((seq+1)*sin(t*.27)*exp(-pow((t-80.)/30,2)));
         }
@@ -57,17 +57,20 @@ static int burstTest(QCoreApplication &app)
         if (index) *index=id;
         return accepted;
     };
-    auto submitRound=[&](quint64 generation) {
-        for (int i=0; i<3; ++i) {
+    // The image cap is independent of the source terminal. Put the cap on
+    // the rejected ninth block, then feed recovery rounds in two batches.
+    constexpr int recoveryEnd = 8 + 9, resetEnd = recoveryEnd + 9;
+    auto submitRound=[&](quint64 generation, int begin=0, int end=8) {
+        for (int i=begin; i<end; ++i) {
             const int seq = generation == 3 ? 10 + i : i;
             quint64 id=0;
-            if (!submit(seq,{10,generation},i==2,&id) || id<=indices.back()) return false;
+            if (!submit(seq,{10,generation},i==8,&id) || id<=indices.back()) return false;
             indices.push_back(id);
         }
         return true;
     };
     auto maybeReset=[&] {
-        if (acknowledgements.size()!=11 || !recoveryComplete || resetSubmitted) return;
+        if (acknowledgements.size()!=recoveryEnd || !recoveryComplete || resetSubmitted) return;
         resetSubmitted=true;
         if (!controller.sendRingReset() || !submitRound(4)) fail("reset and reused block sequence failed");
     };
@@ -138,8 +141,12 @@ static int burstTest(QCoreApplication &app)
             nextSubmitted=true;
             if (!submitRound(3)) { fail("next round was not admitted"); return; }
         }
+        if (acknowledgements.size()==recoveryEnd-1 && !submitRound(3,8,9))
+            return fail("recovery terminal admission failed");
+        if (acknowledgements.size()==resetEnd-1 && !submitRound(4,8,9))
+            return fail("reset terminal admission failed");
         maybeReset();
-        if (acknowledgements.size()==14 && resetComplete) { done=true; controller.stopSvc(); }
+        if (acknowledgements.size()==resetEnd && resetComplete) { done=true; controller.stopSvc(); }
     });
     QObject::connect(&controller,&ImagingController::ringSnapshotReady,&app,
         [&](int,quint64,bool,quint64 session,quint64 round,bool complete,int buffer) {
@@ -151,14 +158,14 @@ static int burstTest(QCoreApplication &app)
             }
             if (session==10 && round==4 && complete) {
                 resetComplete=true;
-                if (acknowledgements.size()==14) { done=true; controller.stopSvc(); }
+                if (acknowledgements.size()==resetEnd) { done=true; controller.stopSvc(); }
             }
         });
     QObject::connect(&controller,&ImagingController::svcStopped,&app,[&] { app.quit(); });
     if (!controller.configureRing(c,tv,nullptr,fbp) || !controller.startSvc()) return 2;
     QTimer::singleShot(50000,&app,[&] { fail("burst integration timed out"); });
     app.exec();
-    if (!failed && done && acknowledgements.size()==14 && terminalEvidence && wholeRoundEvidence &&
+    if (!failed && done && acknowledgements.size()==resetEnd && terminalEvidence && wholeRoundEvidence &&
         refusedTerminals == std::vector<quint64>{1, 2}) {
         std::cout << "PASS real service burst, terminal capacity rejection, ordered acknowledgements, next-round recovery and reset\n";
         return 0;

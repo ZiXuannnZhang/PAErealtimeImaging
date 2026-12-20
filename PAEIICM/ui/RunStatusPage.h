@@ -9,7 +9,9 @@ class QPlainTextEdit;
 
 class RunStatusPage : public QWidget
 {
+    bool dark_ = false;
   public:
+    void setDarkTheme(bool dark);
     explicit RunStatusPage(QWidget *parent = nullptr);
     void refreshPhase(const paf8::ControllerSnapshot &snapshot);
     void refresh(const paf8::ControllerSnapshot &snapshot);

@@ -53,6 +53,12 @@
         if(two) second=std::make_unique<LoopbackCard>("127.0.0.3");
         LoopbackCard* cards[]={&first,second.get()};
         MainWindow w;
+#ifdef MAINWINDOW_START_TEST_SEAM
+        if (args.contains("--fpga-faults")) {
+            check(w.m_fpga->log->toPlainText().contains("配置读取失败"),"broken config fallback");
+            check(MainWindow::testFirmware->opens()==0,"no automatic serial action");
+        }
+#endif
         w.m_localBindIP="127.0.0.1"; w.m_bitsPerChannel=32; w.m_sampleIntervalNs=4;
         w.m_cmbImagingMode->setCurrentIndex(1);
         widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(applyAt=="rebuild" ? duration-400 : duration));
@@ -133,6 +139,34 @@
             for(int c=0;c<count;++c) cards[c]->send(8000,std::vector<unsigned char>(60));
             waitFor([&]{return w.m_isMeasuring;},"raw CONFIG then START");
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::startCommand());
+#ifdef MAINWINDOW_START_TEST_SEAM
+            if (args.contains("--fpga-faults")) {
+                using State = paf8::ControllerState;
+                auto &panel=*w.m_fpga;
+                auto wait=[&](State target) {
+                    waitFor([&]{return panel.bridge.controller.snapshot().state==target;},"FPGA during raw");
+                    panel.refresh();
+                    w.pollFpga();
+                };
+                auto board = MainWindow::testFirmware;
+                board->busy = true;
+                panel.link->click(); wait(State::Disconnected);
+                board->busy = false;
+                panel.link->click(); wait(State::ConnectedIdle);
+                panel.motorOn->setChecked(false);
+                panel.start->click();
+                check(panel.bridge.controller.snapshot().state==State::ConnectedIdle,"v6.7 reject during capture");
+                panel.motorOn->setChecked(true);
+                board->rejectNext(0x22,1);
+                panel.start->click(); wait(State::ConnectedIdle);
+                check(!w.m_fpgaRun.confirmed && w.m_isMeasuring,"rejected board START did not stop acquisition");
+                panel.motor->total->setText("55");
+                panel.start->click(); wait(State::Running);
+                panel.stop->click(); wait(State::ConnectedIdle);
+                panel.link->click(); wait(State::Disconnected);
+                check(w.m_isMeasuring && !cards[0]->commandAvailable(),"independent raw command stream");
+            }
+#endif
             const auto s=net.physicalRoundSnapshot();
             check(s.measurementSession && s.roundGeneration==0 && s.configuredLogicalTriggersPerRound==quint64(plannedL) &&
                   s.startupFilterTriggerCount==quint64(plannedControls) && s.disableCountBoundary==planTimeoutOnly,
@@ -207,7 +241,15 @@
         const auto stopRaw=[&](bool waitAfter) {
             pump(25); // allow the last accepted receiver callbacks to publish
             const auto before=net.physicalRoundSnapshot();
-            w.onStartMeasureClicked();
+#ifdef MAINWINDOW_START_TEST_SEAM
+            if(args.contains("--fpga-faults")) {
+                w.resize(1280,768);
+                w.show();
+                pump(30);
+                mouse(widget<QPushButton>(w,"btnStartMeasure"));
+            } else
+#endif
+                w.onStartMeasureClicked();
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::stopCommand());
             check(!w.m_isMeasuring && net.isSaving() && net.autoSaveRequestId()==autoRequest,
                   "local STOP leaves the writer request alive");

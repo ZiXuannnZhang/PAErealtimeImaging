@@ -8,6 +8,9 @@ foreach(_property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_LIBRARIES)
     set_property(TARGET mainwindow_start_integration_test PROPERTY ${_property} "${_startup_value}")
 endforeach()
 target_compile_definitions(mainwindow_start_integration_test PRIVATE MAINWINDOW_START_TEST_SEAM)
+if(MINGW)
+    target_link_options(mainwindow_start_integration_test PRIVATE -Wl,--strip-debug)
+endif()
 set_target_properties(mainwindow_start_integration_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/startup-isolated")
 add_dependencies(mainwindow_start_integration_test ImagingSvc MC410T_Receiver)
@@ -59,6 +62,9 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME fpga_mainwindow_integration_test COMMAND mainwindow_start_integration_test --fpga)
+set_tests_properties(fpga_mainwindow_integration_test PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 180 ENVIRONMENT "${_startup_environment}")
 add_test(NAME mainwindow_start_integration_test COMMAND mainwindow_start_integration_test)
 add_test(NAME mainwindow_ring_field_input_test COMMAND mainwindow_start_integration_test --ring-field --cancel-draft)
 add_test(NAME mainwindow_ring_cancel_imaging_first_test COMMAND mainwindow_start_integration_test

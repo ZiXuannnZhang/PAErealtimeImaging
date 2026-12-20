@@ -1,6 +1,13 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "PaimageAcquisition/BuildIdentity.h"
 #include "MainWindow.h"
+#include "FpgaControl/FpgaControlWorkspace.h"
+#include <windows.h>
+#include <dbt.h>
+#include <QSplitter>
+#include <QToolButton>
+#include <QScreen>
+#include <QPainter>
 #include "ui_MainWindow.h"
 #include "NetworkController.h"
 #include "ImagingController.h"
@@ -275,6 +282,8 @@ MainWindow::MainWindow(QWidget *parent)
     , m_chkRealtimeImaging(nullptr)
     , m_grpImaging(nullptr)
 {
+    // Inspect historical keys before any component can create settings.
+    startMotorScanLinkage();
     m_ringVideoConfig = RingConfigDialog::loadVideoRecordDefaults();
     // 0xFFFF 保证触发序号从 0 开始时首触发不被去重跳过
     for (int i = 0; i < MAX_CARDS; ++i) m_lastFeedSeq[i] = 0xFFFF;
@@ -292,6 +301,7 @@ MainWindow::MainWindow(QWidget *parent)
         scrollArea->setWidgetResizable(true);
         scrollArea->setFrameShape(QFrame::NoFrame);
         scrollArea->setWidget(ui->centralwidget);
+        scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setCentralWidget(scrollArea);
     }
 
@@ -841,7 +851,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
-            m_chkRealtimeImaging->setEnabled(!m_closing);
+            m_chkRealtimeImaging->setEnabled(!m_closing && !m_editor);
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
             if (wasChecked) suspendRingVideoInput();
@@ -894,7 +904,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(true);
-            m_chkRealtimeImaging->setEnabled(true);
+            m_chkRealtimeImaging->setEnabled(!m_editor);
             setImagingParamControlsEnabled(false);
         }
         recordDiagnosticAction(QStringLiteral("imaging_service_ready"),
@@ -922,24 +932,38 @@ MainWindow::MainWindow(QWidget *parent)
     // displayTimer 延迟到 showEvent 中启动，确保OpenGL初始化完成后再开始数据刷新
 
     // 电机参数联动（LabVIEW → 本程序）：读 INI 设置、创建监视器并接线
-    startMotorScanLinkage();
+    if (m_directionMode == 2) m_motorScanMonitor->start();
+    logMessage(m_directionStatus);
+    m_fpga->submitted = [this](const auto &p, const auto &c, bool run) {
+        if (run) {
+            const auto [session,physical] = acquisitionSample();
+            const auto gen = m_fpga->bridge.controller.snapshot().connectionGen;
+            m_fpgaRun.freeze(p,c,gen);
+            m_fpgaRun.observation.begin(m_fpgaRun.sequence,gen,p.runId,session,physical,true);
+            recordDiagnosticAction("start_accepted",{{"fpga",m_fpgaRun.details()}});
+        }
+        submitDirection(p.hasMotor,p.clockwise,run);
+    };
+    m_fpga->beforeCommand = [this]{ if (!m_fpgaClosePending) pollFpga(); };
+    connect(&m_fpga->bridge.timer,&QTimer::timeout,this,&MainWindow::pollFpga);
+    for (auto button : {m_fpga->stop,m_fpga->link,m_fpga->start})
+        connect(button,&QPushButton::clicked,this,&MainWindow::pollFpga);
 
     logMessage("系统初始化完成");
 
     // 窗口几何尺寸恢复
     {
         QSettings s(paimageSettingsPath(), QSettings::IniFormat);
-        if (s.contains("Window/X")) {
-            int wx = s.value("Window/X", 100).toInt();
-            int wy = s.value("Window/Y", 100).toInt();
-            int ww = s.value("Window/W", 1600).toInt();
-            int wh = s.value("Window/H", 900).toInt();
-            setGeometry(wx, wy, ww, wh);
-            logDiagnosticMessage(QString("恢复窗口几何: %1,%2 %3x%4").arg(wx).arg(wy).arg(ww).arg(wh));
-        } else {
-            resize(1600, 900);
-            logDiagnosticMessage("首次运行，使用默认窗口尺寸 1600x900");
-        }
+        QPoint pos(s.value("Window/X", 0).toInt(), s.value("Window/Y", 0).toInt());
+        auto screen = QGuiApplication::screenAt(pos);
+        const auto area = (screen ? screen : this->screen())->availableGeometry();
+        const auto size = QSize(s.value("Window/W",1760).toInt(),s.value("Window/H",900).toInt())
+            .expandedTo(QSize(980,560)).boundedTo(area.size());
+        pos.setX(qBound(area.x(),pos.x(),area.x()+area.width()-size.width()));
+        pos.setY(qBound(area.y(),pos.y(),area.y()+area.height()-size.height()));
+        setGeometry(QRect(pos,size));
+        m_sideWidth = qMax(360,s.value("FpgaUI/SidePanelWidth",520).toInt());
+        m_sideToggle->setChecked(s.value("FpgaUI/SidePanelOpen",false).toBool());
     }
 }
 
@@ -1048,6 +1072,11 @@ void MainWindow::setupUI()
     m_btnImagingConfig->setMinimumWidth(100);
     m_btnImagingConfig->setAccessibleName("成像参数");
 
+    m_lblFpgaWarmupStatus = new QLabel;
+    m_lblFpgaWarmupStatus->setObjectName("lblFpgaWarmupStatus");
+    m_lblFpgaWarmupStatus->setStyleSheet("color:#FFAA00");
+    m_lblFpgaWarmupStatus->setToolTip("基于本地编译预热边界 B 与启动时刻的估算倒计时");
+    m_lblFpgaWarmupStatus->hide();
     m_lblImagingStatus = new QLabel("成像就绪");
     m_lblImagingStatus->setObjectName("lblImagingStatus");
     m_lblImagingStatus->setAccessibleName("成像状态");
@@ -1077,6 +1106,7 @@ void MainWindow::setupUI()
             gl->addWidget(m_btnImagingConfig, nextRow - 1, 1, 1, 1);
             gl->addWidget(m_lblImagingStatus, nextRow,     0, 1, 2);
             gl->addWidget(m_videoStatus,nextRow+1,0,1,2);
+            gl->addWidget(m_lblFpgaWarmupStatus,nextRow+2,0,1,2);
         }
     }
     m_grpImaging = ui->grpImaging;
@@ -1122,6 +1152,59 @@ void MainWindow::setupUI()
     if (groupBarLayout) {
         groupBarLayout->addWidget(m_groupTabBar);
     }
+    m_fpga = new FpgaControlWorkspace(QCoreApplication::applicationDirPath()+"/fpga_control_config.json",
+#ifdef MAINWINDOW_START_TEST_SEAM
+        testFirmware ? std::static_pointer_cast<paf8::SerialTransport>(testFirmware) :
+#endif
+        std::make_shared<paf8::Win32SerialTransport>()
+#ifdef MAINWINDOW_START_TEST_SEAM
+        ,bool(testFirmware)
+#endif
+    );
+    auto layout = ui->horizontalLayout;
+    layout->setContentsMargins(0,0,0,0);
+    layout->setSpacing(0);
+    layout->insertWidget(0,m_fpga);
+    layout->removeItem(ui->rightPanelLayout);
+    auto display = new QWidget;
+    display->setObjectName("acqDisplayPane");
+    display->setMinimumWidth(300);
+    ui->rightPanelLayout->setSizeConstraint(QLayout::SetNoConstraint);
+    display->setLayout(ui->rightPanelLayout);
+    m_rightSplitter = new QSplitter(Qt::Horizontal);
+    m_rightSplitter->setObjectName("rightWorkspaceSplitter");
+    m_rightSplitter->setHandleWidth(0);
+    layout->addWidget(m_rightSplitter,1);
+    m_rightSplitter->addWidget(display);
+    m_rightSplitter->addWidget(m_fpga->side);
+    m_rightSplitter->setChildrenCollapsible(false);
+    m_rightSplitter->setStretchFactor(0,1);
+    m_fpga->side->hide();
+    m_sideToggle = new QToolButton;
+    m_sideToggle->setObjectName("btnToggleFpgaSidePanel");
+    m_sideToggle->setCheckable(true);
+    m_sideToggle->setToolTip("切换控制详情侧面板 (Ctrl+Shift+B)");
+    m_sideToggle->setShortcut(QKeySequence("Ctrl+Shift+B"));
+    QPixmap icon(48,48);
+    icon.fill(Qt::transparent);
+    QPainter paint(&icon);
+    paint.setPen(QPen(QColor("#58A6FF"),3));
+    paint.drawRoundedRect(4,7,40,34,4,4);
+    paint.fillRect(29,8,14,32,QColor("#58A6FF"));
+    paint.end();
+    m_sideToggle->setIcon(icon);
+    connect(m_rightSplitter,&QSplitter::splitterMoved,this,[this]{
+        m_sideWidth = qMax(360,m_fpga->side->width());
+    });
+    connect(m_sideToggle,&QToolButton::toggled,this,[this](bool open){
+        m_fpga->side->setVisible(open);
+        if (open) {
+            int width = qMax(360,qMin(m_sideWidth,this->width()-920));
+            m_rightSplitter->setSizes({qMax(300,this->width()-620-width),width});
+        }
+        QTimer::singleShot(0,this,&MainWindow::syncVisiblePlotsGeometry);
+    });
+    syncFpgaSidePanelTogglePlacement();
     m_placeholderPage = nullptr;
 }
 
@@ -1270,7 +1353,7 @@ void MainWindow::rebuildDynamicUI()
                 m_groupTabBar->updateGeometry();
                 m_groupTabBar->adjustSize();
             }
-            ui->groupTabBarContainer->setVisible(true);
+            syncFpgaSidePanelTogglePlacement();
         });
     }
 
@@ -1293,6 +1376,7 @@ void MainWindow::rebuildDynamicUI()
     if (m_isTileView)
         onTileViewToggled(true);
 
+    syncFpgaSidePanelTogglePlacement();
     // ── 8. 更新网络信息标签 ────────────────────────────────────
     updateNetworkInfoLabels();
 
@@ -2552,6 +2636,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     connect(m_netController, &NetworkController::measurementStarted,
             this, [this](const QString& sessionId) {
         m_isMeasuring = true;
+        pollFpga();
+        if (!fpgaDiagnostic().isEmpty()) recordAcquisitionSnapshot({},"measure_started");
         setBtnText(ui->btnStartMeasure, "停止测量");
         ui->btnStartMeasure->setProperty("state", "measuring");
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
@@ -2571,6 +2657,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     });
     connect(m_netController, &NetworkController::measurementStopped,
             this, [this](const QString& sessionId, bool) {
+        pollFpga();
+        finishObservation(false);
         m_isMeasuring = false;
         freezeMeasurementConfig(false);
         setBtnText(ui->btnStartMeasure, "开始测量");
@@ -2741,13 +2829,18 @@ void MainWindow::onStartMeasureClicked()
 // =====================================================================
 void MainWindow::onSelectDirClicked()
 {
-    QString dir = QFileDialog::getExistingDirectory(this, "选择保存目录",
-                                                     ui->edtSaveDir->text(),
-                                                     QFileDialog::ShowDirsOnly);
-    if (!dir.isEmpty()) {
+    auto dialog = new QFileDialog(this,"选择保存目录",ui->edtSaveDir->text());
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setOption(QFileDialog::DontUseNativeDialog);
+    dialog->setFileMode(QFileDialog::Directory);
+    dialog->setOption(QFileDialog::ShowDirsOnly);
+    connect(dialog,&QFileDialog::fileSelected,this,[this](const QString &dir){
+        if (dir.isEmpty() || !ui->edtSaveDir->isEnabled()) return;
         ui->edtSaveDir->setText(dir);
         logMessage(QString("保存目录设置为: %1").arg(dir));
-    }
+    });
+    dialog->setWindowModality(Qt::NonModal);
+    dialog->show();
 }
 
 // =====================================================================
@@ -3037,7 +3130,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 {
                     const QSignalBlocker blocker(m_chkRealtimeImaging);
                     m_chkRealtimeImaging->setChecked(false);
-                    m_chkRealtimeImaging->setEnabled(true);
+                    m_chkRealtimeImaging->setEnabled(!m_editor);
                 }
                 // Validation changed no service or raw source. Restore the
                 // acquisition controls' pre-check policy, not a new guess
@@ -3073,7 +3166,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                     m_imagingTimer->start();
                 }
                 m_imagingServiceReady.store(true, std::memory_order_release);
-                if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
+                if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(!m_editor);
                 onImagingStarted();
                 updateRingImagingStatus();   // 环形模式：服务就绪后先显示“成像中，等待重建数据…”
                 return;
@@ -3082,14 +3175,14 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 setRingImagingStatusText(QStringLiteral("环形成像服务准备中…"));
             // A checked box can cancel preparation, never authorize input.
             // Only the controller's matched START ACK raises serviceReady.
-            m_chkRealtimeImaging->setEnabled(true);
+            m_chkRealtimeImaging->setEnabled(!m_editor);
         } else {
             recordDiagnosticAction(QStringLiteral("imaging_start_failed"),
                 {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
             stopRingFeedWorker();
             const QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
-            m_chkRealtimeImaging->setEnabled(true);
+            m_chkRealtimeImaging->setEnabled(!m_editor);
             setImagingParamControlsEnabled(!m_imagingController->hasActiveService());
         }
     } else {
@@ -3111,7 +3204,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
             m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
             setImagingParamControlsEnabled(true);   // 释放采集参数；成像参数在撤勾时即已解锁
-            if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(true);
+            if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(!m_editor);
             onImagingStopped();
         });
         m_imagingController->stopSvc();
@@ -3123,6 +3216,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
 // =====================================================================
 bool MainWindow::prepareRingImaging(QString& error)
 {
+    applyPendingGeometry();
     ensureRingConfigDialog();
     const auto* source = m_netController && m_netController->activeAcquisitionSource()
         ? &*m_netController->activeAcquisitionSource() : nullptr;
@@ -3155,7 +3249,7 @@ bool MainWindow::prepareRingImaging(QString& error)
         m_ringInputRevision = revision;
         m_ringInputSamples = m_imagingController->ringConfig().sampDepth;
     }
-    m_ringRoundDirection.request(m_imagingController->ringConfig().sectorCcw);
+    m_ringRoundDirection.request(m_geometry ? std::get<2>(*m_geometry) : m_imagingController->ringConfig().sectorCcw);
     m_measurementRingImagingAvailable.store(true, std::memory_order_release);
     recordDiagnosticAction(QStringLiteral("imaging_revision_prepared"),
         {{"revision",QString::number(revision)},{"channels",ringInputChannels()},
@@ -3187,8 +3281,8 @@ bool MainWindow::imagingConfigLocked() const
 void MainWindow::syncImagingConfigAccess()
 {
     const bool locked = imagingConfigLocked();
-    if (m_btnImagingConfig) m_btnImagingConfig->setEnabled(!locked);
-    if (m_cmbImagingMode) m_cmbImagingMode->setEnabled(!locked);
+    if (m_btnImagingConfig) m_btnImagingConfig->setEnabled(!locked && !m_editor);
+    if (m_cmbImagingMode) m_cmbImagingMode->setEnabled(!locked && !m_editor);
     if (m_ringConfigDialog) m_ringConfigDialog->setEditingLocked(locked);
     if (m_imagingConfigDialog) m_imagingConfigDialog->setEnabled(!locked);
 }
@@ -3650,7 +3744,7 @@ void MainWindow::onUpdateStatistics()
             // 常驻栏只显示 缺失/已采集；跳号数与其余明细一并集中放入 tooltip，
             // 避免状态栏文本随计数增长而撑宽布局或掩盖关键信息。
             m_lblStats[i]->setText(formatCardStatusText(virtualCardNum, s, roundDisplay));
-            m_lblStats[i]->setToolTip(formatCardStatusTooltip(s, roundDisplay));
+            m_lblStats[i]->setToolTip(formatCardStatusTooltip(s, roundDisplay) + m_observationTooltip);
 
             // 存储队列满 → 非阻塞告警（冷却期内不重复）
             uint64_t newDisc = s.saveQueueDiscards;
@@ -3674,9 +3768,7 @@ void MainWindow::onUpdateStatistics()
 
     if (anyExceeds && !m_highDataRateWarningShown && m_isMeasuring) {
         m_highDataRateWarningShown = true;
-        QMessageBox::warning(this, "数据吞吐量警告",
-            QString("当前数据吞吐量较大（>%1 Mb/s），可能导致丢包或控制失效。\n"
-                    "建议降低采集时间或触发频率。").arg(HIGH_RATE_THRESHOLD));
+        showRateWarning(HIGH_RATE_THRESHOLD);
         logMessage(QString(" 警告：检测到高数据速率（>%1 Mb/s）").arg(HIGH_RATE_THRESHOLD));
     }
 }
@@ -3730,7 +3822,7 @@ QJsonObject MainWindow::diagnosticAcquisitionSnapshot(
 
     QJsonArray targetArray;
     for (const QString &ip : effectiveTargets) targetArray.append(ip);
-    return {
+    QJsonObject result{
         {QStringLiteral("kind"), QStringLiteral("acquisition")},
         {QStringLiteral("phase"), phase},
           {QStringLiteral("source"), QStringLiteral("ui")},
@@ -3750,6 +3842,9 @@ QJsonObject MainWindow::diagnosticAcquisitionSnapshot(
         {QStringLiteral("sampleRateHz"), static_cast<double>(FPGA_ADC_FREQ_HZ)},
         {QStringLiteral("sampleRateSource"), QStringLiteral("FPGA_ADC_FREQ_HZ (250MHz)")}
     };
+    const auto fpga = fpgaDiagnostic();
+    if (!fpga.isEmpty()) result["fpga"] = fpga;
+    return result;
 }
 
 void MainWindow::recordAcquisitionSnapshot(const QVector<QString> &targetIPs,
@@ -4096,6 +4191,8 @@ void MainWindow::saveSettings()
     // 窗口几何尺寸（使用独立字段）
     {
         QRect g = geometry();
+        settings.setValue("FpgaUI/SidePanelOpen",m_sideToggle->isChecked());
+        settings.setValue("FpgaUI/SidePanelWidth",m_sideWidth);
         settings.setValue("Window/X", g.x());
         settings.setValue("Window/Y", g.y());
         settings.setValue("Window/W", g.width());
@@ -4112,6 +4209,7 @@ void MainWindow::saveSettings()
 void MainWindow::onTileViewToggled(bool checked)
 {
     m_isTileView = checked;
+    syncFpgaSidePanelTogglePlacement();
 
     // 频域幅值谱仅单通道（Tab）窗口显示：任何布局变动前先同步可见性，
     // 避免平铺切换时“时域+频域双窗先显示、频域再消失”造成的闪烁与重排卡顿
@@ -4475,6 +4573,21 @@ void MainWindow::updateNetworkInfoIndicator()
 // =====================================================================
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    using State = paf8::ControllerState;
+    const auto s = m_fpga->bridge.controller.snapshot();
+    if (!m_closing && s.state != State::Disconnected && !s.closeReady) {
+        event->ignore();
+        if (s.state == State::Uncertain) {
+            m_fpgaClosePending = false;
+            statusBar()->showMessage("停止未确认：请恢复原串口并点击停止运行。");
+        } else if (!m_fpgaClosePending) {
+            m_fpgaClosePending = true;
+            m_fpga->bridge.controller.stopRun(paf8::StopIntent::CloseAppAfter);
+        }
+        return;
+    }
+    m_fpgaClosePending = false;
+    if (!m_closing) pollFpga();
     if (m_closeReady) {
         event->accept();
         return;
@@ -4588,12 +4701,13 @@ void MainWindow::ensureRingConfigDialog()
             {"disableCountBoundary",plan.disableCount},{"timeoutSec",plan.timeoutSec}});
     });
     if (m_motorScanMonitor) {
-        m_ringConfigDialog->setMotorScanLinkageStatus(m_motorScanMonitor->lastStatus());
+        m_ringConfigDialog->setExternalFileEnabled(m_directionMode == 2);
+        m_ringConfigDialog->setMotorScanLinkageStatus(m_directionMode == 2 ? m_motorScanMonitor->lastStatus() : m_directionStatus);
         m_ringConfigDialog->setMotorScanParamsFile(m_motorScanMonitor->paramsFile());
     }
     connect(m_ringConfigDialog, &RingConfigDialog::motorScanParamsFileSelected,
             this, [this](const QString &selected) {
-        if (!m_motorScanMonitor) return;
+        if (!m_motorScanMonitor || m_directionMode != 2) return;
         const QString path = QDir::fromNativeSeparators(QFileInfo(selected).absoluteFilePath());
         QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
         settings.setValue(QStringLiteral("MotorScanLinkage/ParamsFile"), path);
@@ -4634,7 +4748,7 @@ void MainWindow::pushRingDisplayGridGeometry()
 {
     if (!m_imagingDisplayWindow || !m_imagingController) return;
     const RingReconCudaConfig &cfg = m_imagingController->ringConfig();
-    m_ringRoundDirection.request(cfg.sectorCcw);
+    if (!m_geometry) m_ringRoundDirection.request(cfg.sectorCcw);
     const int nx = m_imagingController->ringDisplayNx();
     if (nx <= 1 || cfg.fov <= 0.0) return;
     const double fovMm = cfg.fov * 1e3;
@@ -4648,7 +4762,7 @@ void MainWindow::onImagingConfigClicked()
 {
     // Guard the slot too: a queued activation must not reopen a video-only
     // exception after live imaging has been requested.
-    if (imagingConfigLocked()) return;
+    if (imagingConfigLocked() || m_editor) return;
     if (m_cmbImagingMode && m_cmbImagingMode->currentIndex() == 1) {
         ensureRingConfigDialog();
         const auto* source = m_netController && m_netController->activeAcquisitionSource()
@@ -4656,7 +4770,7 @@ void MainWindow::onImagingConfigClicked()
         m_ringConfigDialog->setAcquisitionParams(
             source ? source->source.sampleIntervalNs : m_sampleIntervalNs,
             source ? source->source.acqTimeNs : ui->edtDataTime->text().toInt());
-        m_ringConfigDialog->exec();
+        showParameterEditor(m_ringConfigDialog);
         return;
     }
 
@@ -5198,10 +5312,8 @@ void MainWindow::onImagingConfigClicked()
         s.sync();
     });
 
-    if (m_imagingConfigDialog->exec() == QDialog::Accepted) {
-        // 参数已通过 accepted/apply 信号收集，只需关闭
-        logMessage("成像参数配置完成");
-    }
+    connect(m_imagingConfigDialog,&QDialog::accepted,this,[this]{logMessage("成像参数配置完成");});
+    showParameterEditor(m_imagingConfigDialog);
 }
 
 void MainWindow::onImagingStarted()
@@ -5349,7 +5461,7 @@ void MainWindow::onImagingError(const QString &error)
     const bool releasing = m_imagingController && m_imagingController->hasActiveService()
                             && !m_imagingController->isRunning();
     if (m_chkRealtimeImaging) {
-        m_chkRealtimeImaging->setEnabled(!m_closing && !releasing);
+        m_chkRealtimeImaging->setEnabled(!m_closing && !releasing && !m_editor);
         QSignalBlocker blocker(m_chkRealtimeImaging);
         m_chkRealtimeImaging->setChecked(false);
     }
@@ -5765,6 +5877,9 @@ void MainWindow::startMotorScanLinkage()
     //   TriggerLatch    默认 true（触发闩锁：收到本轮首个触发后冻结联动参数，
     //                    源空闲超时/未成像时才应用；false = 旧行为，读到变化即应用）
     QSettings s(paimageSettingsPath(), QSettings::IniFormat);
+    const auto groups = s.childGroups();
+    const bool upgrade = !createdPortableSettings && (groups.contains("Window") || groups.contains("AcquisitionParams") ||
+        groups.contains("RingConfigDialog") || groups.contains("MotorScanLinkage"));
     s.beginGroup(QStringLiteral("MotorScanLinkage"));
     MotorScanLinkageMonitor::Settings st;
     st.enabled = s.value(QStringLiteral("Enabled"), true).toBool();
@@ -5774,6 +5889,19 @@ void MainWindow::startMotorScanLinkage()
     st.directionInverted = s.value(QStringLiteral("DirectionInverted"), false).toBool();
     st.pollMs = s.value(QStringLiteral("PollMs"), 500).toInt();
     st.triggerLatch = s.value(QStringLiteral("TriggerLatch"), true).toBool();
+    if (!s.contains("DirControlMode")) {
+        bool legacy = upgrade || QFileInfo::exists(st.paramsFile) ||
+            QFileInfo::exists(QCoreApplication::applicationDirPath()+"/motor_scan_params.json");
+        s.setValue("DirControlMode", !st.enabled ? 3 : legacy ? 2 : 1);
+    }
+    const int mode = s.value("DirControlMode").toInt();
+    m_directionMode = st.enabled && mode >= 1 && mode <= 3 ? mode : 3;
+    m_directionInverted = st.directionInverted;
+    st.enabled = m_directionMode == 2;
+    m_directionStatus = mode < 1 || mode > 3
+        ? "DirControlMode 非法，已禁用自动方向输入：" + s.value("DirControlMode").toString()
+        : m_directionMode == 1 ? "内置 FPGA：等待有效计划"
+        : m_directionMode == 2 ? "电机联动已启用：参数文件 " + st.paramsFile : "手动方向：自动输入已禁用";
     s.endGroup();
 
     m_motorScanMonitor = new MotorScanLinkageMonitor(st, this);
@@ -5785,12 +5913,7 @@ void MainWindow::startMotorScanLinkage()
         if (m_ringConfigDialog)
             m_ringConfigDialog->setMotorScanLinkageStatus(status);
     });
-    if (st.enabled) {
-        m_motorScanMonitor->start();
-        logMessage(QStringLiteral("电机联动已启用：参数文件 %1").arg(st.paramsFile));
-    } else {
-        logMessage(QStringLiteral("电机联动未启用（MotorScanLinkage/Enabled=false）"));
-    }
+
 }
 
 void MainWindow::onMotorScanLinkageParams(const motor_scan_linkage::Params &params)
@@ -6393,4 +6516,242 @@ void MainWindow::updateVideoStatus()
             status=QStringLiteral("本轮录像已结束，等待下一轮");
     }
     m_videoStatus->setText(status);
+}
+
+void MainWindow::showParameterEditor(QDialog *dialog)
+{
+    m_editor = dialog;
+    m_restoreRealtime = m_chkRealtimeImaging->isEnabled();
+    m_chkRealtimeImaging->setEnabled(false);
+    syncImagingConfigAccess();
+    dialog->installEventFilter(this);
+    dialog->setWindowModality(Qt::NonModal);
+    dialog->show();
+}
+
+bool MainWindow::eventFilter(QObject *obj, QEvent *event)
+{
+    if (obj == m_editor && event->type() == QEvent::Hide) {
+        m_editor = nullptr;
+        QTimer::singleShot(0,this,&MainWindow::applyPendingGeometry);
+        m_chkRealtimeImaging->setEnabled(m_restoreRealtime && !m_closing);
+        syncImagingConfigAccess();
+    }
+    return QMainWindow::eventFilter(obj,event);
+}
+
+bool MainWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result)
+{
+    auto msg = static_cast<MSG*>(message);
+    if (m_fpga && msg && msg->message == WM_DEVICECHANGE)
+        m_fpga->deviceChanged();
+    return QMainWindow::nativeEvent(type,message,result);
+}
+
+void MainWindow::syncFpgaSidePanelTogglePlacement()
+{
+    const bool groups = m_numGroups > 1;
+    const bool top = groups || m_isTileView;
+    ui->groupTabBarContainer->setVisible(top);
+    m_groupTabBar->setVisible(groups);
+    if (top) {
+        ui->tabWidget->setCornerWidget(nullptr,Qt::TopRightCorner);
+        ui->groupTabBarLayout->addWidget(m_sideToggle,1,Qt::AlignRight);
+    } else {
+        ui->groupTabBarLayout->removeWidget(m_sideToggle);
+        ui->tabWidget->setCornerWidget(m_sideToggle,Qt::TopRightCorner);
+    }
+    m_sideToggle->show();
+}
+
+void MainWindow::submitDirection(bool motor, bool clockwise, bool starting)
+{
+    if (m_directionMode != 1) return;
+    ensureRingConfigDialog();
+    auto &dialog = *m_ringConfigDialog;
+    if (starting) {
+        m_previousPending = m_pendingGeometry;
+        const bool linked = dialog.motorLinked();
+        m_rollbackGeometry = Geometry{1,linked,dialog.requestedMotorSectorCcw(),
+                                      linked ? 180.0 : dialog.acceptedManualOrigin()};
+    }
+    const int direction = motor ? int(clockwise != m_directionInverted) : 1;
+    m_pendingGeometry = Geometry{1,motor,direction,motor ? 180.0 : dialog.acceptedManualOrigin()};
+    applyPendingGeometry();
+}
+
+void MainWindow::applyPendingGeometry()
+{
+    if (!m_pendingGeometry || !m_ringConfigDialog || m_ringConfigDialog->isVisible()) return;
+    auto &[mode,linked,direction,origin] = *m_pendingGeometry;
+    if (!linked) origin = m_ringConfigDialog->acceptedManualOrigin();
+    if (m_imagingController->hasActiveService() && m_imagingController->ringConfig().sectorStartDeg != origin) {
+        m_directionStatus = "方向/起点变更待下次成像准备生效";
+        statusBar()->showMessage(m_directionStatus);
+        m_ringConfigDialog->setMotorScanLinkageStatus(m_directionStatus);
+        return;
+    }
+    if (m_geometry != m_pendingGeometry || m_ringConfigDialog->motorLinked() != linked) {
+        m_ringConfigDialog->setPlanGeometry(linked,direction);
+        m_ringRoundDirection.request(direction);
+        m_geometry = m_pendingGeometry;
+    }
+    m_directionStatus = QString("计划方向：%1，起点 %2°").arg(direction ? "顺时针" : "逆时针").arg(origin);
+    m_ringConfigDialog->setMotorScanLinkageStatus(m_directionStatus);
+    statusBar()->showMessage(m_directionStatus,5000);
+    m_pendingGeometry.reset();
+}
+
+void MainWindow::resolveStart()
+{
+    if (m_rollbackGeometry) {
+        const auto s = m_fpga->bridge.controller.snapshot();
+        if (s.hasPlanSummary) m_rollbackGeometry.reset();
+        else if (s.state != paf8::ControllerState::Starting) {
+            m_pendingGeometry = m_previousPending ? m_previousPending : m_rollbackGeometry;
+            m_rollbackGeometry.reset();
+        }
+    }
+    if (m_pendingGeometry && (!m_imagingController->hasActiveService() ||
+        m_imagingController->ringConfig().sectorStartDeg == std::get<3>(*m_pendingGeometry)))
+        applyPendingGeometry();
+}
+
+std::pair<quint64,quint64> MainWindow::acquisitionSample() const
+{
+#ifdef MAINWINDOW_START_TEST_SEAM
+    if (testSample) return *testSample;
+#endif
+    if (!m_isMeasuring || !m_netController) return {};
+    const auto sample = m_netController->physicalRoundSnapshot();
+    return {sample.measurementSession,sample.physicalDistinctObserved};
+}
+
+void MainWindow::updateWarmup(const paf8::ControllerSnapshot &s)
+{
+    const double remaining = double(s.warmupBoundaryTicks)/paf8::kClockHz -
+        std::chrono::duration<double>(std::chrono::steady_clock::now()-s.runOrigin).count();
+    if (m_directionMode == 2 || s.state != paf8::ControllerState::Running || s.takeover ||
+        !s.warmupBoundaryTicks || remaining <= 0) {
+        m_lblFpgaWarmupStatus->hide();
+        m_warmupThrottle.invalidate();
+    } else if (!m_warmupThrottle.isValid() || m_warmupThrottle.elapsed() >= 100) {
+        m_warmupThrottle.restart();
+        m_lblFpgaWarmupStatus->setText(QString("激光预热中，剩余 %1 s").arg(remaining,0,'f',1));
+        m_lblFpgaWarmupStatus->show();
+    }
+}
+
+QJsonObject MainWindow::fpgaDiagnostic() const
+{
+    const auto s = m_fpga->bridge.controller.snapshot();
+    const auto session = acquisitionSample().first;
+    if (session && session == m_fpgaRun.observation.session && !s.takeover &&
+        m_fpgaRun.generation == s.connectionGen && s.activeRunId == m_fpgaRun.id)
+        return m_fpgaRun.details();
+    if (s.state == paf8::ControllerState::ConnectedIdle && s.verified)
+        return {{"state","ConnectedIdle"},{"port",QString::fromStdString(s.port)},
+                {"firmware",QString("6.%1").arg(s.firmwareMinor)}};
+    return {};
+}
+
+void MainWindow::finishObservation(bool final)
+{
+    auto &o = m_fpgaRun.observation;
+    if (!o.session || o.sealed) return;
+    o.sealed = true;
+    if (!m_observationTooltip.isEmpty()) {
+        for (auto *label : m_lblStats)
+            if (label && label->toolTip().endsWith(m_observationTooltip))
+                label->setToolTip(label->toolTip().chopped(m_observationTooltip.size()));
+        m_observationTooltip.clear();
+    }
+    const auto text = o.describe(final);
+    if (text.isEmpty()) return;
+    m_fpga->observation->setText(text);
+    logMessage(text);
+    m_fpga->log->appendPlainText(text);
+    recordDiagnosticAction("observation_end",{{"fpga",m_fpgaRun.details()},{"summary",text}});
+}
+
+void MainWindow::pollFpga()
+{
+    using State = paf8::ControllerState;
+    auto &run = m_fpgaRun;
+    auto &o = run.observation;
+    const auto s = m_fpga->bridge.controller.snapshot();
+    resolveStart();
+    updateWarmup(s);
+    const bool same = run.id && !s.takeover && s.activeRunId == run.id && run.generation == s.connectionGen;
+    const bool released = run.id && s.activeRunId == run.id && s.state == State::Disconnected &&
+                          s.connectionGen == run.generation+1;
+    const auto [session,physical] = acquisitionSample();
+    if (o.session && session != o.session) finishObservation(false);
+    if (!run.ended && run.id) {
+        if (!run.confirmed && (same || released) && s.hasPlanSummary && s.startAckAt.time_since_epoch().count()) {
+            run.confirmed = true;
+            recordDiagnosticAction("start_confirmed",{{"fpga",run.details()}});
+        }
+        const bool terminal = !same || s.state == State::ConnectedIdle || s.state == State::Uncertain;
+        if (same && session && session != o.session && !terminal) {
+            o.begin(run.sequence,run.generation,run.id,session,physical,false);
+            // Exclude the report which predates a late acquisition start.
+            o.received = s.receivedAt;
+        }
+        const bool matching = s.report && s.report->runId == run.id && !s.report->fault;
+        const bool done = matching && s.report->state == 3 && s.report->quiescent;
+        const bool stopped = matching && s.report->state == 0 && s.report->quiescent;
+        run.finalCounts = run.confirmed && (same || released) && (done || stopped) &&
+                          s.report->counts[7] != UINT32_MAX;
+        if (same && run.confirmed && session && !s.stale && (o.aligned || o.paired || s.receivedAt > o.received))
+            o.sample(s,session,physical);
+        if (terminal) {
+            run.ended = true;
+            if (run.finalCounts) {
+                QJsonArray counts;
+                for (auto v : s.report->counts) counts.append(qint64(v));
+                run.frozen["counts"] = counts;
+            }
+            finishObservation(run.finalCounts && same);
+            if (run.confirmed && (same || released) && (done || stopped || s.state == State::ConnectedIdle || s.closeReady))
+                recordDiagnosticAction(done ? "run_done" : "stop_confirmed",{{"fpga",run.details()}});
+        }
+    }
+    const bool live = same && !s.stale && session && session == o.session && !o.sealed && !o.invalid &&
+                      o.paired && s.state == State::Running;
+    const QString text = live ? o.describe(true) : QString();
+    const auto previousTooltip = m_observationTooltip;
+    m_observationTooltip = live ? "\n全局物理去重（含启动过滤，非单卡实收）：" + text : QString();
+    if (previousTooltip != m_observationTooltip) {
+        for (auto *label : m_lblStats) {
+            if (!label || label->toolTip().isEmpty()) continue;
+            auto tip = label->toolTip();
+            if (!previousTooltip.isEmpty() && tip.endsWith(previousTooltip)) tip.chop(previousTooltip.size());
+            label->setToolTip(tip + m_observationTooltip);
+        }
+    }
+    if (live) m_fpga->observation->setText(text);
+    else if (same && session && session == o.session && o.invalid)
+        m_fpga->observation->setText("计数回退、饱和或身份变更，观察区间已作废");
+    else if (same && session && session == o.session && o.paired && !o.sealed)
+        m_fpga->observation->setText(o.describe(false));
+    else if (!same || !session || session != o.session || !o.sealed)
+        m_fpga->observation->setText("采集端未关联测量");
+    if (m_fpgaClosePending && (s.closeReady || s.state == State::Disconnected || s.state == State::Uncertain)) {
+        m_fpgaClosePending = false;
+        if (s.state == State::Uncertain)
+            statusBar()->showMessage("停止未确认：请恢复原串口并点击停止运行。");
+        else
+            close();
+    }
+}
+
+void MainWindow::showRateWarning(double threshold)
+{
+        auto warning = new QMessageBox(QMessageBox::Warning, "数据吞吐量警告",
+            QString("当前数据吞吐量较大（>%1 Mb/s），可能导致丢包或控制失效。\n"
+                    "建议降低采集时间或触发频率。").arg(threshold), QMessageBox::Ok, this);
+        warning->setAttribute(Qt::WA_DeleteOnClose);
+        warning->setWindowModality(Qt::NonModal);
+        warning->show();
 }

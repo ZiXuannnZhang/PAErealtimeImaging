@@ -43,6 +43,10 @@ public:
     void sysDelayPerChannel(int out[8][2]) const;   // 每通道双波长延时截断（[通道][波长]）
     bool applyConfig(QString *error = nullptr); // 自动联动传入 error 时不弹出模态窗口
     bool applyMotorScanDirection(bool ccw, QString *error);
+    double acceptedManualOrigin() const { return 180.0 + m_acceptedOffset; }
+    bool motorLinked() const { return m_motorStartLinked; }
+    void setExternalFileEnabled(bool enabled);
+    void setPlanGeometry(bool linked, int direction);
     int requestedMotorSectorCcw() const { return m_motorSectorCcw; }
     quint32 draftChannelMask() const;
     quint32 acceptedChannelMask() const { return m_acceptedChannels; }
@@ -102,6 +106,7 @@ private:
     double m_daqHz = FPGA_ADC_FREQ_HZ;   // 采样率只读值（Hz，真实采集固定 250 MHz）
     int    m_motorSectorCcw = 1;  // 重建方向位：1=正角步进、0=负角步进；不等同面板文字
     // 方向联动已应用时，两种方向均固定从九点钟开始；否则使用手动偏移。
+    double m_acceptedOffset = 0;
     bool   m_motorStartLinked = false;
     QString m_motorParamsFile;
     QPushButton *m_btnMotorParamsFile = nullptr;

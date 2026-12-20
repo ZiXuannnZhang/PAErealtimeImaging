@@ -7,7 +7,9 @@ class QLabel;
 
 class TimingChart final : public QWidget
 {
+    bool dark_ = false;
   public:
+    void setDarkTheme(bool dark);
     explicit TimingChart(QWidget *parent = nullptr);
     void setPlan(const std::optional<paf8::Compiled> &plan);
     uint64_t windowStart() const { return start_; }

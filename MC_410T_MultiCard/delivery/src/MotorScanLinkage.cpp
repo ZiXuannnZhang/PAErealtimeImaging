@@ -110,6 +110,7 @@ void MotorScanLinkageMonitor::start()
 
 void MotorScanLinkageMonitor::setParamsFile(const QString &path)
 {
+    if (!m_settings.enabled) return;
     m_settings.paramsFile = path;
     m_haveParams = false;
     m_fileSeen = false;

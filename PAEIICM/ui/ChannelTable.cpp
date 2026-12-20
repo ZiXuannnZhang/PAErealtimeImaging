@@ -68,8 +68,8 @@ void ChannelTable::mirror(const ControlConfig &c)
     {
         bool active = c.channelActive(visible[r]);
         item(r, 1)->setText(active ? "已启用" : "已关闭");
-        item(r, 1)->setForeground(QColor(active ? "#087258" : "#75879a"));
-        item(r, 0)->setForeground(QColor(active ? "#203952" : "#75879a"));
+        item(r, 1)->setForeground(QColor(active ? (dark_ ? "#56D364" : "#087258") : (dark_ ? "#aaaaaa" : "#75879a")));
+        item(r, 0)->setForeground(QColor(active ? (dark_ ? "#58A6FF" : "#203952") : (dark_ ? "#aaaaaa" : "#75879a")));
         low[r]->setEnabled(active);
         for (auto field : fields[r])
             field->setEnabled(active);
@@ -136,4 +136,14 @@ void ChannelTable::updateTooltips(uint32_t steps)
         }
         f[2]->setToolTip(delay);
     }
+}
+
+void ChannelTable::setDarkTheme(bool dark)
+{
+    dark_ = dark;
+    setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    horizontalHeader()->setMinimumSectionSize(dark ? 68 : 44);
+    setAlternatingRowColors(dark);
+    update();
 }

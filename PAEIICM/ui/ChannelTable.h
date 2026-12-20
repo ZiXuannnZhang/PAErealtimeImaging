@@ -5,7 +5,9 @@
 #include <QTableWidget>
 class ChannelTable : public QTableWidget
 {
+    bool dark_ = false;
   public:
+    void setDarkTheme(bool dark);
     ChannelTable(const paf8::ControlConfig &, std::function<void()> changed, std::function<void()> immediate);
     void updateTooltips(uint32_t steps);
     void commitPendingEdit();

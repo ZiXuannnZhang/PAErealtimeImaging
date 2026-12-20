@@ -67,7 +67,7 @@ void TimingChart::setPlan(const std::optional<paf8::Compiled> &plan)
     plan_ = plan;
     if (plan)
     {
-        hint_->setStyleSheet("color: #49657a; font-size: 13px;");
+        hint_->setStyleSheet(dark_ ? "color:#bbb" : "color: #49657a; font-size: 13px;");
         hint_->setText(QString("%1 · %2 · 滚轮水平缩放，按住左键左右拖动，双击恢复全览，右键定位。")
                            .arg(plan_->groups ? QString("有限运行 %1 周期").arg(plan_->groups) : "连续运行")
                            .arg(plan_->hasMotor ? QString("每周期 %1 STEP").arg(plan_->groupSize) : "无电机模式"));
@@ -295,10 +295,10 @@ void TimingChart::paintEvent(QPaintEvent *)
 {
     stats_ = {};
     QPainter p(this);
-    p.fillRect(rect(), Qt::white);
+    p.fillRect(rect(), dark_ ? QColor("#1E1E1E") : QColor(Qt::white));
     if (!plan_)
     {
-        p.setPen(QColor("#58697c"));
+        p.setPen(QColor((dark_ ? "#cccccc" : "#58697c")));
         p.drawText(rect(), Qt::AlignCenter, "请先修正参数以预览时序");
         return;
     }
@@ -314,8 +314,8 @@ void TimingChart::paintEvent(QPaintEvent *)
     small.setPixelSize(12);
     p.setFont(small);
     for (int r = 0; r < 7; r += 2)
-        p.fillRect(10, top + r * rowH, right - 10, rowH, QColor("#f4f8fc"));
-    p.setPen(QColor("#526a81"));
+        p.fillRect(10, top + r * rowH, right - 10, rowH, QColor((dark_ ? "#2A2A2A" : "#f4f8fc")));
+    p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
     p.drawText(QRect(16, bottom, left - 18, 28), Qt::AlignVCenter, "时间 μs");
     // Relative scale avoids identical labels when zooming far from t = 0.
     const bool relative = start_ / span_ > 1000;
@@ -323,7 +323,7 @@ void TimingChart::paintEvent(QPaintEvent *)
     for (int i = 0; i <= divisions; ++i)
     {
         const int x = left + w * i / divisions;
-        p.setPen(QColor("#dce5ee"));
+        p.setPen(QColor((dark_ ? "#3C3C3C" : "#dce5ee")));
         p.drawLine(x, top, x, bottom);
         if ((span_ < uint64_t(divisions)) && i && i != divisions)
             continue;
@@ -331,7 +331,7 @@ void TimingChart::paintEvent(QPaintEvent *)
         auto label = microseconds(relative ? offset : start_ + offset, 5);
         if (relative)
             label.prepend('+');
-        p.setPen(QColor("#526a81"));
+        p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
         const int textWidth = p.fontMetrics().horizontalAdvance(label) + 2;
         p.drawText(QRect(std::min(right - textWidth, x - textWidth / 2), bottom, textWidth, 28), Qt::AlignCenter,
                    label);
@@ -344,13 +344,13 @@ void TimingChart::paintEvent(QPaintEvent *)
         const bool dir = g == -1;
         const auto &pulse = plan_->pulses[dir ? 0 : g];
         const bool enabled = pulse.period != 0;
-        const QColor line(row < 2 ? "#006dc2" : row < 4 ? "#00826b" : row < 6 ? "#258753" : "#2653b5");
+        const QColor line(row < 2 ? (dark_ ? "#58A6FF" : "#006dc2") : row < 4 ? (dark_ ? "#00D4B2" : "#00826b") : row < 6 ? (dark_ ? "#56D364" : "#258753") : (dark_ ? "#FFA657" : "#2653b5"));
         p.setFont(mainFont);
-        p.setPen(enabled ? QColor("#162e48") : QColor("#74889a"));
+        p.setPen(enabled ? QColor((dark_ ? "#eeeeee" : "#162e48")) : QColor("#74889a"));
         const QString name = dir ? "电机 1 DIR" : g ? paf8::names[g] : "电机 1 STEP";
         p.drawText(QRect(18, y, left - 20, rowH / 2), Qt::AlignBottom, name);
         p.setFont(small);
-        p.setPen(QColor("#526a81"));
+        p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
         QString sub = dir ? (plan_->clockwise ? "高 · 顺时针" : "低 · 逆时针") : pulse.activeLow ? "低有效" : "高有效";
         if (!enabled)
             sub = "未启用";
@@ -449,7 +449,7 @@ void TimingChart::paintEvent(QPaintEvent *)
     if (b && b >= start_ && b <= start_ + span_)
     {
         const int x = left + int(double(b - start_) / span_ * w);
-        p.setPen(QPen(QColor("#aa490c"), 2, Qt::DashLine));
+        p.setPen(QPen(QColor((dark_ ? "#FFA657" : "#aa490c")), 2, Qt::DashLine));
         p.drawLine(x, top, x, bottom);
         p.setFont(mainFont);
         const QString label = QString("预热结束 / 扫描开始 @ B = %1 s").arg(double(b) / paf8::kClockHz, 0, 'g', 12);
@@ -462,13 +462,20 @@ void TimingChart::paintEvent(QPaintEvent *)
         p.setFont(small);
         int x = *hoverPx_, width = p.fontMetrics().horizontalAdvance(label) + 18;
         int origin = x + 8 + width <= right ? x + 8 : std::max(0, x - width - 8);
-        p.setPen(QPen(QColor("#36546d"), 1, Qt::DashLine));
+        p.setPen(QPen(QColor((dark_ ? "#cccccc" : "#36546d")), 1, Qt::DashLine));
         p.drawLine(x, top, x, bottom);
         QRect badge(origin, top + 3, width, 24);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#203952"));
+        p.setBrush(QColor((dark_ ? "#58A6FF" : "#203952")));
         p.drawRoundedRect(badge, 10, 10);
         p.setPen(Qt::white);
         p.drawText(badge, Qt::AlignCenter, label);
     }
+}
+
+void TimingChart::setDarkTheme(bool dark)
+{
+    dark_ = dark;
+    setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
+    update();
 }

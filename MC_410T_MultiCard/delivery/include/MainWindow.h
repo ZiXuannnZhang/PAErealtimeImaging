@@ -39,6 +39,7 @@
 #include "Constants.h"
 #include "ImagingParams.h"
 #include "MotorScanLinkage.h"
+#include "FpgaControl/FpgaAcqObservation.h"
 #include "RingRoundUiState.h"
 #include "RingRoundDirection.h"
 #include "RingRoundPresentation.h"
@@ -93,6 +94,8 @@ public:
                                            const CardStatusFormatting::RoundDisplay& round);
 
 protected:
+    bool nativeEvent(const QByteArray &, void *, qintptr *) override;
+    bool eventFilter(QObject *, QEvent *) override;
     void closeEvent(QCloseEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
@@ -128,8 +131,38 @@ private slots:
     void onMotorScanLinkageParams(const motor_scan_linkage::Params &params);
 
 private:
+    class FpgaControlWorkspace *m_fpga = nullptr;
+    class QSplitter *m_rightSplitter = nullptr;
+    class QToolButton *m_sideToggle = nullptr;
+    int m_sideWidth = 520;
+    void syncFpgaSidePanelTogglePlacement();
+    void showParameterEditor(QDialog *);
+    QDialog *m_editor = nullptr;
+    FpgaRunRecord m_fpgaRun;
+    bool m_fpgaClosePending = false;
+    QLabel *m_lblFpgaWarmupStatus = nullptr;
+    QElapsedTimer m_warmupThrottle;
+    QString m_observationTooltip;
+    void showRateWarning(double threshold);
+    void pollFpga();
+    void finishObservation(bool final);
+    void updateWarmup(const paf8::ControllerSnapshot &s);
+    QJsonObject fpgaDiagnostic() const;
+    std::pair<quint64,quint64> acquisitionSample() const;
+    int m_directionMode = 3;
+    bool m_directionInverted = false;
+    QString m_directionStatus;
+    using Geometry = std::tuple<int,bool,int,double>;
+    std::optional<Geometry> m_geometry, m_pendingGeometry, m_rollbackGeometry;
+    std::optional<Geometry> m_previousPending;
+    void submitDirection(bool motor, bool clockwise, bool starting);
+    void applyPendingGeometry();
+    void resolveStart();
+    bool m_restoreRealtime = false;
 #ifdef MAINWINDOW_START_TEST_SEAM
     friend class MainWindowStartIntegrationTest;
+    inline static std::shared_ptr<paf8::SimulatedPaf8Firmware> testFirmware;
+    inline static std::optional<std::pair<quint64,quint64>> testSample;
     int m_testAssemblerConfigs = 0;
     int m_testFeedStarts = 0;
     std::atomic_bool m_testPauseInputTail{false}, m_testInputTailPaused{false};

@@ -151,6 +151,7 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     m_acceptedChannels = draftChannelMask();
     m_timevarAccepted = timevarConfig();
     m_videoRecordAccepted = videoRecordConfig();
+    m_acceptedOffset = m_spnSectorStart->value();
     m_requestedMeasurementConfig = captureDraft();
     m_displayMaskAccepted = m_chkDisplayMask->isChecked();
     m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
@@ -1064,6 +1065,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     if (!defer && !activateMeasurementConfig(requested, &draftError))
         return imageError(draftError);
 
+    m_acceptedOffset = m_spnSectorStart->value();
     m_requestedMeasurementConfig = requested;
     if (!defer) m_preparedImagingConfig = requested;
     m_hasExplicitImagingApply = true;
@@ -1108,8 +1110,7 @@ bool RingConfigDialog::prepareImaging(int addressableSlots,
     requested.ring.sampDepth = m_sampDepth;
     requested.ring.reconDepth = m_sampDepth;
     requested.ring.sectorCcw = m_motorSectorCcw;
-    if (m_motorStartLinked)
-        requested.ring.sectorStartDeg = ring_sector::kNineOClockDeg;
+    requested.ring.sectorStartDeg = m_motorStartLinked ? ring_sector::kNineOClockDeg : acceptedManualOrigin();
 
     if (!validateMeasurementConfig(requested, error)) return false;
     const auto mask = ChannelNaming::selectionMask(requested.ring.enabledChannels);
@@ -1280,4 +1281,18 @@ RingFbpSettings RingConfigDialog::fbpSettings() const {
     for(int i=0;i<8;++i){bool ok=false;double v=i<vals.size()?vals[i].toDouble(&ok):1100;s.densities[i]=(i>=vals.size()||ok)?v:-1;}
     if(vals.isEmpty()||vals.size()>8||vals.size()<config().soundSpeedRadiiCount+1)s.densities[0]=-1;
     return s;
+}
+
+void RingConfigDialog::setExternalFileEnabled(bool enabled)
+{
+    m_btnMotorParamsFile->setEnabled(enabled);
+}
+
+void RingConfigDialog::setPlanGeometry(bool linked, int direction)
+{
+    m_motorStartLinked = linked;
+    m_motorSectorCcw = direction;
+    m_spnSectorStart->setEnabled(!linked);
+    if (m_controller && m_controller->isRingMode())
+        m_controller->applyPlanGeometry(direction, linked ? ring_sector::kNineOClockDeg : acceptedManualOrigin());
 }

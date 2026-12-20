@@ -424,6 +424,13 @@ bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
     return true;
 }
 
+void ImagingController::applyPlanGeometry(int direction, double origin)
+{
+    if (!m_ringMode || (hasActiveService() && m_ringConfig.sectorStartDeg != origin)) return;
+    m_ringConfig.sectorStartDeg = origin;
+    applyMotorRingDirection(direction, false);
+}
+
 void ImagingController::applyMotorRingDirection(int sectorCcw, bool updateOrigin)
 {
     if (!m_ringMode) return;

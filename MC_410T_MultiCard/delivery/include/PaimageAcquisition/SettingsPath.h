@@ -5,8 +5,10 @@
 #include <QFileInfo>
 #include <QDateTime>
 inline QString paimageSettingsPath(){return QCoreApplication::applicationDirPath()+QStringLiteral("/PAimageReceiverDiagnostics.ini");}
+inline bool createdPortableSettings = false;
 inline bool seedPaimageSettings(){
     if(QFileInfo::exists(paimageSettingsPath()))return false;
+    createdPortableSettings = true;
     // Read the existing application's parameters once; all setters target only
     // this independent INI. The legacy registry namespace is never written.
     QSettings source("MC410T","MC410T_Receiver");
