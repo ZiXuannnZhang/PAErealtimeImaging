@@ -1,0 +1,5 @@
+the_ROM_image:
+{
+    [bootloader] zynq_fsbl.elf
+    paf8_v6_8.bit
+}

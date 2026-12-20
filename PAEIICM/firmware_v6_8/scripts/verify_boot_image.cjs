@@ -1,0 +1,21 @@
+const fs=require('fs'),path=require('path'),crypto=require('crypto'),assert=require('assert');
+const root=path.resolve(__dirname,'..'),out=path.join(root,'persistent');
+const boot=fs.readFileSync(path.join(out,'BOOT.bin')),bit=fs.readFileSync(path.join(root,'release/paf8_v6_8.bit'));
+const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+const elf=fs.readFileSync(path.join(out,'zynq_fsbl.elf'));
+assert.equal(sha(elf),'e69bc124d76f6eeecaebd1ff6a5fb354576f41937571d61b0c6458762a8eb569');
+const u=o=>boot.readUInt32LE(o),sum=(o,n)=>{let v=0;for(let i=0;i<n;i++)v=(v+u(o+4*i))>>>0;return v;};
+assert.equal(u(0x20),0xAA995566);assert.equal(u(0x24),0x584C4E58);assert.equal(sum(0x20,11),0xFFFFFFFF);
+const iht=u(0x98),pht=u(0x9c);assert.equal(u(iht+4),2);assert.equal(u(pht+0x18),0x10);assert.equal(u(pht+0x40+0x18),0x20);
+assert.equal(sum(pht,16),0xFFFFFFFF);assert.equal(sum(pht+0x40,16),0xFFFFFFFF);
+const start=4*u(pht+0x40+0x14),length=4*u(pht+0x40+4);
+let pos=2+bit.readUInt16BE(0);assert.equal(bit.readUInt16BE(pos),1);pos+=2;
+let raw;
+while(true){const tag=String.fromCharCode(bit[pos++]);if(tag==='e'){const n=bit.readUInt32BE(pos);pos+=4;raw=bit.subarray(pos,pos+n);assert.equal(raw.length,n);break;}assert('abcd'.includes(tag));const n=bit.readUInt16BE(pos);pos+=2+n;}
+assert.equal(raw.length%4,0);const swapped=Buffer.from(raw).swap32();
+assert(boot.subarray(start,start+swapped.length).equals(swapped),'PL payload differs');
+const padding=(8-swapped.length%8)%8;assert.equal(length,swapped.length+padding);
+if(padding)assert.equal(u(start+swapped.length),0x20000000);
+assert.equal(start+length,boot.length);assert(boot.length<4194304);
+const report={result:'BOOT_IMAGE_VERIFY_PASS',firmware:'6.8',boot_bytes:boot.length,boot_sha256:sha(boot),bit_sha256:sha(bit),fsbl_sha256:sha(elf),partitions:2,pl_payload_bytes:raw.length,pl_padding_bytes:padding,erase_64KiB_aligned_bytes:Math.ceil(boot.length/65536)*65536};
+fs.writeFileSync(path.join(out,'boot_image_check.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
