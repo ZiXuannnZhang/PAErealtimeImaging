@@ -91,7 +91,7 @@ void RunStatusPage::refreshPhase(const paf8::ControllerSnapshot &s)
                 .arg(std::max(0., -remaining), 0, 'f', precision).arg(total, 0, 'f', precision);
         }
         else if (s.hasPlanSummary)
-            text += QString("  ·  正式运行中（连续）· 已运行 %1 s").arg(-remaining, 0, 'f', 1);
+            text += QString("  ·  正式运行中（连续）· 已运行 %1 s").arg(std::max(0., -remaining), 0, 'f', 1);
     }
     else if (!s.message.empty())
         text += "  ·  " + QString::fromStdString(s.message);

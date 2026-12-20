@@ -10,7 +10,7 @@
 
 | 计划项 | 实际改动与文件行号 | 离线测试命令与原始关键输出 | 待实机核验项 |
 | --- | --- | --- | --- |
-| C1 | `CMakeLists.txt:57` 仅增加 setupapi、advapi32。`core/SerialTransport.cpp:67–205` 枚举、UTF-8、排序及整串校验。`ui/PortComboBox.cpp:6–98` 分离显示和播报，保留选区。`ui/MainWindow.cpp:211–229,260–283` 统一入口、设备通知。`resources/styles.qss:37–42` 下拉样式 | 双壳，`tests/CoreTests.cpp:924`、`tests/UiSelfTest.cpp:481`，`C1 popup + debounce COM9=1, errors and viewport PASS` | 待实机核验 USB 插拔、友好名、日志次数及恢复原口 STOP |
+| C1 | `CMakeLists.txt:57` 仅增加 setupapi、advapi32。`core/SerialTransport.cpp:63–201` 枚举、UTF-8、排序及整串校验。`ui/PortComboBox.cpp:6–98` 分离显示和播报，保留选区。`ui/MainWindow.cpp:211–231,260–282` 统一入口、设备通知。`resources/styles.qss:37–42` 下拉样式 | 双壳，`tests/CoreTests.cpp:924`、`tests/UiSelfTest.cpp:481`，`C1 popup + debounce COM9=1, errors and viewport PASS` | 待实机核验 USB 插拔、友好名、日志次数及恢复原口 STOP |
 | C2 | `core/Paf8Protocol.h:31`、`core/Paf8Protocol.cpp:115–131` 使用启用 CLK 最早首沿和整数 ticks。`ui/MainWindow.cpp:372–395` 区分实际等待、B 和对齐进位。`PROJECT_STATUS.md:33`、`README.md:74` 同步定义 | 双壳，`tests/CoreTests.cpp:779–922`，`A1-A8 CLK PASS`，`CONFIG delay_lo=705037704/705037704 delay_hi=1/1` | 待实机核验 A2、A4 示波器波形，详见下文 |
 | P1-1 | `core/FpgaController.h:56,70–74`、`core/FpgaController.cpp:38,294,335` 持锁发布版本号。`ui/MainWindow.cpp:442–460` 静默时复用快照，运行计时节流 | 双壳，`tests/CoreTests.cpp:961`、`tests/UiSelfTest.cpp:555`，`P1-1 P1-4 PASS`，`idle snapshots=0` | 待实机核验长时间轮询时的状态更新 |
 | P1-2 | `ui/MainWindow.cpp:276–356` 拆分错误、100 ms 防抖与立即提交。`ui/MotorParamPanel.cpp:28` 方向即时生效。`ui/TimingChart.cpp:13,57` 同计划保视口 | 双壳，`tests/UiSelfTest.cpp:450,481,555`，`E09 A08 PASS`，`T02 PASS manual=12 wire_width=700 save_failure_blocked` | 表单、保存失败与迁移门控已离线覆盖 |
@@ -18,7 +18,7 @@
 | P1-4 | `core/FpgaController.cpp:51,95,384–392` 清除旧轮数据，START ACK 后发布摘要。`ui/MainWindow.cpp:284–305` 校验失败滚动。`ui/RunStatusPage.cpp:39–62,74–99,132–143` 四列计数、正式窗口计时 | 双壳，`tests/CoreTests.cpp:121,406,654`、`tests/UiSelfTest.cpp:555–683`，`F02 PASS`，`F01 F03 PASS 412 -> 421 IDLE` | 待实机核验 DONE、STOP 末帧和接管显示 |
 | P2-5 | `ui/TimingChart.cpp:88–148,199–229,460–472` 整数映射、精细读数和三种跳转 | 双壳，`tests/UiSelfTest.cpp:685`，`P2-5 64-bit jumps, cursor, menu PASS` | 纯 UI，离屏覆盖至 INT64_MAX 附近 |
 | P2-6 | `core/SerialTransport.h:25–36`、`core/SerialTransport.cpp:222–270` 仅缓存设置成功的超时，保留总截止与取消 | 双壳，`tests/CoreTests.cpp:924–959`，`C1 P2-6 PASS` | 待实机核验驱动读超时、拔线恢复 |
-| P2-7 | `ui/ChannelTable.cpp:65–77,96–142`、`ui/MainWindow.cpp:307–337` 联动周期、STEP 间隔、宽度、Q 绝对首沿，先加后取整 | 双壳，`tests/UiSelfTest.cpp:579–602`，`P1-1 idle snapshots=0, non-fast debounce, phase, scroll, plan, P2-7 PASS` | 纯 UI，已覆盖半 tick 相加和负相对偏移 |
+| P2-7 | `ui/ChannelTable.cpp:65–78,96–139`、`ui/MainWindow.cpp:307–337` 联动周期、STEP 间隔、宽度、Q 绝对首沿，先加后取整 | 双壳，`tests/UiSelfTest.cpp:579–602`，`P1-1 idle snapshots=0, non-fast debounce, phase, scroll, plan, P2-7 PASS` | 纯 UI，已覆盖半 tick 相加和负相对偏移 |
 
 ## 双壳原始输出摘录
 
@@ -78,3 +78,10 @@ T02 PASS manual=12 wire_width=700 save_failure_blocked
 - A2 使用 20 Hz、W = 5 s、首 CLK = 0、STEP 和 DAQ 延迟各 100 μs。以首 CLK 有效沿触发，两路首沿预期均为 5.000100 s（250005000 ticks），B 为 5.000000 s。
 - A4 仅启用 Laser 2，1 Hz、CLK 延迟 500 ms、W = 0.1 s，STEP 与 DAQ 为 10 Hz、各延迟 100 μs。两路首沿相对首 CLK 预期 0.100100 s，相对 FPGA 接受 START 预期 0.600100 s。保护逻辑含 0.5 s 容差，不能据此判定短预热精度。
 - 记录示波器通道、极性、时基精度和实测偏差。主机 ACK 时间不能代替硬件零点，定时结束也不确认光强稳定。
+
+## 复核 Minor 修复记录
+
+在 `e87c725` 基础上追加一次本地修复提交（仍保持 `VERSION 1.0.0`、不打标、不推送）：
+1. `ui/RunStatusPage.cpp:94`：连续运行计时改用 `std::max(0., -remaining)`，与有限运行分支一致并防御 `-0.0 s`。
+2. `ui/MainWindow.cpp:262-263`：`nativeEvent` 增加 `msg` 非空防御判断。
+3. 修正本回执 C1（`core/SerialTransport.cpp:63–201`、`ui/MainWindow.cpp:211–231,260–282`）与 P2-7（`ui/ChannelTable.cpp:65–78,96–139`）行号引用。

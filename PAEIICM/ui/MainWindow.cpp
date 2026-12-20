@@ -259,8 +259,8 @@ void MainWindow::parameters()
 }
 bool MainWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result)
 {
-    auto msg = static_cast<MSG *>(message);
-    if (msg->message == WM_DEVICECHANGE && (msg->wParam == DBT_DEVNODES_CHANGED ||
+    auto *msg = static_cast<MSG *>(message);
+    if (msg && msg->message == WM_DEVICECHANGE && (msg->wParam == DBT_DEVNODES_CHANGED ||
         msg->wParam == DBT_DEVICEARRIVAL || msg->wParam == DBT_DEVICEREMOVECOMPLETE))
         deviceDebounce_.start();
     return QMainWindow::nativeEvent(type, message, result);
