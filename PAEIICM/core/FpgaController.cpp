@@ -35,7 +35,7 @@ void FpgaController::transition(S state, std::string msg)
         nextPoll_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(state == S::Running ? pollMs : idleMs);
     view.state = state;
     view.message = view.port + " " + msg;
-    ++view.revision;
+    bumpRevision();
     wake.notify_one();
 }
 void FpgaController::release()
@@ -48,11 +48,21 @@ void FpgaController::release()
     view.stale = view.report.has_value();
     ++view.connectionGen;
 }
+void FpgaController::clearRun()
+{
+    view.report.reset();
+    view.raw.clear();
+    view.hasPlanSummary = view.plannedFinite = false;
+    view.plannedSequenceEnd = 0;
+    view.plannedActive.fill(0);
+    view.plannedCounts.fill(0);
+}
 bool FpgaController::connectAsync(std::string port)
 {
     Lock l(mutex);
     if (view.state != S::Disconnected || port.empty())
         return false;
+    clearRun();
     view.port = port;
     view.closeReady = false;
     view.activeRunId = 0;
@@ -82,8 +92,7 @@ bool FpgaController::startRun(Compiled c)
     view.warmupBoundaryTicks = c.warmupBoundaryTicks;
     plan = std::move(c);
     view.activeRunId = plan.runId;
-    view.report.reset();
-    view.raw.clear();
+    clearRun();
     view.stale = false;
     view.startAckAt = {};
     view.startSentAt = {};
@@ -282,7 +291,7 @@ void FpgaController::work()
             view.raw = raw;
             view.receivedAt = Clock::now();
             view.stale = false;
-            ++view.revision;
+            bumpRevision();
         };
         try
         {
@@ -323,7 +332,7 @@ void FpgaController::work()
                     }
                 }
                 ++view.buzzerRevision;
-                ++view.revision;
+                bumpRevision();
                 continue;
             }
             if (state == S::Connecting)
@@ -372,6 +381,14 @@ void FpgaController::work()
                 view.startSentAt = Clock::now();
                 ask(0x22, "START", plan.start);
                 view.startAckAt = Clock::now();
+                view.hasPlanSummary = true;
+                view.plannedFinite = plan.groups > 0;
+                view.plannedSequenceEnd = plan.sequenceEnd;
+                for (int g = 0; g < 8; ++g)
+                {
+                    view.plannedActive[g] = plan.pulses[g].period != 0;
+                    view.plannedCounts[g] = plan.pulses[g].count;
+                }
                 transition(S::Running, "START 已确认");
             }
             else

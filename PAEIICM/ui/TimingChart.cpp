@@ -1,6 +1,7 @@
 #include "TimingChart.h"
 #include <QMouseEvent>
 #include <QLabel>
+#include <QMenu>
 #include <QWheelEvent>
 #include <QPainter>
 #include <QVBoxLayout>
@@ -9,6 +10,21 @@
 
 namespace
 {
+bool sameTiming(const paf8::Compiled &a, const paf8::Compiled &b)
+{
+    for (int g = 0; g < 8; ++g)
+    {
+        auto &x = a.pulses[g], &y = b.pulses[g];
+        if (x.period != y.period || x.width != y.width || x.count != y.count ||
+            x.delay != y.delay || x.activeLow != y.activeLow)
+            return false;
+    }
+    return a.cycleTicks == b.cycleTicks && a.groupSize == b.groupSize && a.groupGap == b.groupGap &&
+           a.sequenceEnd == b.sequenceEnd && a.warmupBoundaryTicks == b.warmupBoundaryTicks &&
+           a.groups == b.groups && a.hasMotor == b.hasMotor && a.clockwise == b.clockwise &&
+           a.baseCycleTicks == b.baseCycleTicks;
+}
+
 QString microseconds(uint64_t ticks, int digits = 6)
 {
     return QString::number(static_cast<double>(ticks) / paf8::kTicksPerUs, 'g', digits);
@@ -29,6 +45,7 @@ TimingChart::TimingChart(QWidget *parent) : QWidget(parent)
     setObjectName("timingChart");
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(10, 8, 10, 8);
+    setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
     layout->addStretch();
     hint_ = new QLabel;
@@ -39,12 +56,19 @@ TimingChart::TimingChart(QWidget *parent) : QWidget(parent)
 
 void TimingChart::setPlan(const std::optional<paf8::Compiled> &plan)
 {
+    if (plan_ && plan && sameTiming(*plan_, *plan))
+    {
+        plan_ = plan;
+        update();
+        return;
+    }
+    hoverPx_.reset();
     endDrag();
     plan_ = plan;
     if (plan)
     {
         hint_->setStyleSheet("color: #49657a; font-size: 13px;");
-        hint_->setText(QString("%1 · %2 · 滚轮水平缩放，按住左键左右拖动，双击恢复全览。")
+        hint_->setText(QString("%1 · %2 · 滚轮水平缩放，按住左键左右拖动，双击恢复全览，右键定位。")
                            .arg(plan_->groups ? QString("有限运行 %1 周期").arg(plan_->groups) : "连续运行")
                            .arg(plan_->hasMotor ? QString("每周期 %1 STEP").arg(plan_->groupSize) : "无电机模式"));
         overview();
@@ -59,6 +83,67 @@ void TimingChart::setPlan(const std::optional<paf8::Compiled> &plan)
 uint64_t TimingChart::limit() const
 {
     return plan_->groups ? plan_->sequenceEnd : uint64_t(INT64_MAX);
+}
+
+void TimingChart::jumpOverview()
+{
+    if (plan_)
+        overview();
+}
+
+void TimingChart::jumpFirstCycle()
+{
+    if (plan_)
+        setWindow(0, std::max<uint64_t>(1, plan_->baseCycleTicks));
+}
+
+void TimingChart::jumpWarmupBoundary()
+{
+    if (!plan_ || !plan_->warmupBoundaryTicks)
+        return;
+    const uint64_t base = std::max<uint64_t>(1, plan_->baseCycleTicks);
+    const auto span = std::min<uint64_t>(limit(), base <= UINT64_MAX / 2 ? base * 2 : UINT64_MAX);
+    const auto b = plan_->warmupBoundaryTicks;
+    setWindow(b > span / 2 ? b - span / 2 : 0, span);
+}
+
+void TimingChart::contextMenuEvent(QContextMenuEvent *event)
+{
+    if (!plan_ || !plotRect().contains(event->pos()))
+        return event->ignore();
+    QMenu menu(this);
+    menu.addAction("恢复全览", this, &TimingChart::jumpOverview);
+    menu.addAction("跳转首周期", this, &TimingChart::jumpFirstCycle);
+    menu.addAction("跳转预热边界 B", this, &TimingChart::jumpWarmupBoundary)
+        ->setEnabled(plan_->warmupBoundaryTicks > 0);
+    menu.exec(event->globalPos());
+}
+
+uint64_t TimingChart::tickAt(int px, int w) const
+{
+    return start_ + span_ / w * px + (span_ % w) * px / w;
+}
+
+QString TimingChart::hoverText() const
+{
+    auto plot = plotRect();
+    if (!hoverPx_ || *hoverPx_ < plot.left() || *hoverPx_ > plot.right())
+        return {};
+    auto tick = tickAt(*hoverPx_ - plot.left(), plot.width());
+    double us = double(tick) / paf8::kTicksPerUs;
+    QString label = us < 1000 ? QString("t = %1 μs").arg(us, 0, 'f', 2) :
+                    us < 1e6 ? QString("t = %1 ms").arg(us / 1000, 0, 'f', 3) :
+                               QString("t = %1 s").arg(us / 1e6, 0, 'f', 6);
+    if (span_ < 5000)
+        label += QString(" (%1 ticks)").arg(tick);
+    return label;
+}
+
+void TimingChart::leaveEvent(QEvent *event)
+{
+    hoverPx_.reset();
+    update();
+    QWidget::leaveEvent(event);
 }
 
 void TimingChart::overview()
@@ -115,6 +200,8 @@ void TimingChart::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton || !plotRect().contains(event->position().toPoint()))
         return event->ignore();
+    hoverPx_.reset();
+    update();
     dragging_ = true;
     dragStartX_ = event->position().x();
     dragStartTick_ = start_;
@@ -125,7 +212,16 @@ void TimingChart::mousePressEvent(QMouseEvent *event)
 void TimingChart::mouseMoveEvent(QMouseEvent *event)
 {
     const auto plot = plotRect();
-    if (!dragging_ || !(event->buttons() & Qt::LeftButton) || plot.isEmpty())
+    if (!dragging_)
+    {
+        if (plot.contains(event->pos()))
+            hoverPx_ = event->pos().x();
+        else
+            hoverPx_.reset();
+        update();
+        return;
+    }
+    if (!(event->buttons() & Qt::LeftButton) || plot.isEmpty())
         return event->ignore();
     const long double dx = event->position().x() - dragStartX_;
     setWindow(dx == 0 ? dragStartTick_ : boundedTick(dragStartTick_ - dx * span_ / plot.width(), limit() - span_), span_);
@@ -197,6 +293,7 @@ std::vector<uint64_t> TimingChart::visibleEdges(int slot) const
 
 void TimingChart::paintEvent(QPaintEvent *)
 {
+    stats_ = {};
     QPainter p(this);
     p.fillRect(rect(), Qt::white);
     if (!plan_)
@@ -304,21 +401,49 @@ void TimingChart::paintEvent(QPaintEvent *)
         // Sample one pixel interval at a time. Test for transitions within
         // the interval too, so a subpixel pulse cannot disappear by aliasing.
         int previous = idle;
-        auto tickAt = [&](int x) { return start_ + span_ / w * x + (span_ % w) * x / w; };
+        QVector<QRect> bands;
+        QVector<QLine> lines;
+        int bandStart = -1, levelStart = 0;
+        auto flushBand = [&](int end) {
+            if (bandStart < 0)
+                return;
+            if (end - bandStart == 1)
+                lines.append(QLine(left + bandStart, high, left + bandStart, low));
+            else
+                bands.append(QRect(left + bandStart, high, end - bandStart, low - high + 1));
+            bandStart = -1;
+        };
         for (int x = 0; x < w; ++x)
         {
-            const auto begin = tickAt(x), end = tickAt(x + 1);
+            const auto begin = tickAt(x, w), end = tickAt(x + 1, w);
             const auto index = firstEdge(g, begin);
             const bool started =
                 index && (!pulse.count || index <= pulse.count) && plan_->edge(g, index - 1) + pulse.width > begin;
             const bool next = !pulse.count || index < pulse.count;
             const auto rise = next ? plan_->edge(g, index) : UINT64_MAX;
             const int level = started || rise == begin ? active : idle;
-            if (level != previous || (next && rise > begin && rise < end))
-                p.drawLine(left + x, high, left + x, low);
-            p.drawLine(left + x, level, left + x + 1, level);
+            bool transition = level != previous || (next && rise > begin && rise < end);
+            if (transition && bandStart < 0)
+                bandStart = x;
+            if (!transition)
+                flushBand(x);
+            if (level != previous)
+            {
+                if (x > 0)
+                    lines.append(QLine(left + levelStart, previous, left + x, previous));
+                levelStart = x;
+            }
             previous = level;
         }
+        flushBand(w);
+        lines.append(QLine(left + levelStart, previous, right, previous));
+        for (auto &band : bands)
+            // Preserve the original 1.6 px square-cap stroke, including its leading half-width.
+            p.fillRect(QRectF(band).adjusted(-.8, -.8, -.2, -.2), line);
+        p.drawLines(lines);
+        stats_.drawCallCount += bands.size() + 1;
+        stats_.bandRectCount += bands.size();
+        stats_.lineCount += lines.size();
     }
     const auto b = plan_->warmupBoundaryTicks;
     if (b && b >= start_ && b <= start_ + span_)
@@ -331,5 +456,19 @@ void TimingChart::paintEvent(QPaintEvent *)
         int width = p.fontMetrics().horizontalAdvance(label) + 8;
         p.drawText(QRect(std::max(0, std::min(x - width / 2, right - width)), top - 26, width, 23),
                    Qt::AlignCenter, label);
+    }
+    if (auto label = hoverText(); !label.isEmpty())
+    {
+        p.setFont(small);
+        int x = *hoverPx_, width = p.fontMetrics().horizontalAdvance(label) + 18;
+        int origin = x + 8 + width <= right ? x + 8 : std::max(0, x - width - 8);
+        p.setPen(QPen(QColor("#36546d"), 1, Qt::DashLine));
+        p.drawLine(x, top, x, bottom);
+        QRect badge(origin, top + 3, width, 24);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#203952"));
+        p.drawRoundedRect(badge, 10, 10);
+        p.setPen(Qt::white);
+        p.drawText(badge, Qt::AlignCenter, label);
     }
 }

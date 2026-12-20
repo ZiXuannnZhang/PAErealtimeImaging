@@ -36,9 +36,10 @@ RunStatusPage::RunStatusPage(QWidget *parent) : QWidget(parent)
         grid->setColumnStretch(col, 1);
     }
     layout->addLayout(grid);
-    table = new QTableWidget(6, 3, this);
+    table = new QTableWidget(6, 4, this);
     table->setObjectName("statusTable");
-    table->setHorizontalHeaderLabels({"输出通道", "引脚", "实测计数"});
+    table->setHorizontalHeaderLabels({"输出通道", "引脚", "实测计数", "计划计数"});
+    table->horizontalHeaderItem(3)->setToolTip("有限运行的计划计数包含预热脉冲");
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionMode(QAbstractItemView::NoSelection);
     table->setFocusPolicy(Qt::NoFocus);
@@ -55,7 +56,8 @@ RunStatusPage::RunStatusPage(QWidget *parent) : QWidget(parent)
         table->setItem(row, 0, new QTableWidgetItem(QString::fromUtf8(paf8::names[g])));
         table->setItem(row, 1, new QTableWidgetItem(QString("J3-%1").arg(paf8::pins[g])));
         table->setItem(row, 2, new QTableWidgetItem);
-        for (int col = 0; col < 3; ++col)
+        table->setItem(row, 3, new QTableWidgetItem);
+        for (int col = 0; col < 4; ++col)
             table->item(row, col)->setTextAlignment(Qt::AlignCenter);
     }
     layout->addWidget(table, 1);
@@ -77,9 +79,19 @@ void RunStatusPage::refreshPhase(const paf8::ControllerSnapshot &s)
     {
         auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.runOrigin);
         double remaining = double(s.warmupBoundaryTicks) / paf8::kClockHz - elapsed.count();
-        text += remaining > 0 ?
+        if (remaining > 0)
+            text +=
             QString("  ·  激光预热中（估算剩余 %1 s，依据实际等待 B）· 仅激光输出，电机与 DAQ 等待中")
-                .arg(remaining, 0, 'f', 1) : "  ·  正式运行中";
+                .arg(remaining, 0, 'f', 1);
+        else if (s.hasPlanSummary && s.plannedFinite)
+        {
+            double total = double(s.plannedSequenceEnd - s.warmupBoundaryTicks) / paf8::kClockHz;
+            int precision = total < 10 ? 2 : 1;
+            text += QString("  ·  正式运行中 · 已运行 %1 s / 预计 %2 s")
+                .arg(std::max(0., -remaining), 0, 'f', precision).arg(total, 0, 'f', precision);
+        }
+        else if (s.hasPlanSummary)
+            text += QString("  ·  正式运行中（连续）· 已运行 %1 s").arg(-remaining, 0, 'f', 1);
     }
     else if (!s.message.empty())
         text += "  ·  " + QString::fromStdString(s.message);
@@ -116,6 +128,11 @@ void RunStatusPage::refresh(const paf8::ControllerSnapshot &s)
             label->setText(blank);
     for (int row = 0; row < 6; ++row)
     {
+        const int g = paf8::visible[row];
+        auto planned = table->item(row, 3);
+        planned->setText(!s.hasPlanSummary ? blank : !s.plannedActive[g] ? "未启用" :
+                         s.plannedFinite ? QString::number(s.plannedCounts[g]) : "连续 (∞)");
+        planned->setForeground(QColor(s.hasPlanSummary && !s.plannedActive[g] ? "#75879a" : "#15578a"));
         auto *item = table->item(row, 2);
         const auto count = s.report ? s.report->counts[paf8::visible[row]] : 0;
         const bool full = count == UINT32_MAX;

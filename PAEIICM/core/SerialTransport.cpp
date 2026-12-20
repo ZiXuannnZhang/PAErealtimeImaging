@@ -7,6 +7,9 @@
 #include <stdexcept>
 #include <thread>
 #include <windows.h>
+#include <setupapi.h>
+#include <initguid.h>
+#include <devguid.h>
 
 namespace paf8
 {
@@ -55,11 +58,146 @@ void appendWord(Bytes &data, uint32_t value)
 }
 } // namespace
 
-void Win32SerialTransport::open(const std::string &port)
+namespace
 {
-    close();
+std::string trim(const std::string &s)
+{
+    constexpr auto space = " \r\n\t\v\f";
+    auto first = s.find_first_not_of(space);
+    return first == s.npos ? "" : s.substr(first, s.find_last_not_of(space) - first + 1);
+}
+
+std::string utf8(const wchar_t *s)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (!n)
+        return {};
+    std::string result(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, result.data(), n, nullptr, nullptr);
+    result.pop_back();
+    return result;
+}
+
+bool setupPorts(std::vector<SerialPortInfo> &ports)
+{
+    auto devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_PORTS, nullptr, nullptr, DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE)
+        return false;
+    SP_DEVINFO_DATA info{};
+    info.cbSize = sizeof(info);
+    bool ok = true;
+    for (DWORD i = 0; ; ++i)
+    {
+        if (!SetupDiEnumDeviceInfo(devices, i, &info))
+        {
+            ok = ok && GetLastError() == ERROR_NO_MORE_ITEMS;
+            break;
+        }
+        auto key = SetupDiOpenDevRegKey(devices, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
+        if (key == INVALID_HANDLE_VALUE)
+        {
+            ok = false;
+            continue;
+        }
+        wchar_t name[256]{};
+        DWORD type = 0, size = sizeof(name) - sizeof(wchar_t);
+        auto rc = RegQueryValueExW(key, L"PortName", nullptr, &type, reinterpret_cast<BYTE *>(name), &size);
+        RegCloseKey(key);
+        if (rc != ERROR_SUCCESS || type != REG_SZ)
+        {
+            if (rc != ERROR_FILE_NOT_FOUND)
+                ok = false;
+            continue;
+        }
+        auto property = [&](DWORD id) -> std::string {
+            DWORD bytes = 0;
+            SetupDiGetDeviceRegistryPropertyW(devices, &info, id, nullptr, nullptr, 0, &bytes);
+            std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1);
+            if (bytes && SetupDiGetDeviceRegistryPropertyW(devices, &info, id, nullptr,
+                    reinterpret_cast<BYTE *>(buffer.data()), bytes, nullptr))
+                return utf8(buffer.data());
+            return {};
+        };
+        auto label = property(SPDRP_FRIENDLYNAME);
+        ports.push_back({utf8(name), label.empty() ? property(SPDRP_DEVICEDESC) : label});
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    return ok;
+}
+
+bool registryPorts(std::vector<std::string> &ports)
+{
+    HKEY key;
+    auto rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_QUERY_VALUE, &key);
+    if (rc != ERROR_SUCCESS)
+        return rc == ERROR_FILE_NOT_FOUND;
+    for (DWORD i = 0; ; ++i)
+    {
+        wchar_t name[16384], data[256]{};
+        DWORD chars = 16384, bytes = sizeof(data) - sizeof(wchar_t), type = 0;
+        rc = RegEnumValueW(key, i, name, &chars, nullptr, &type, reinterpret_cast<BYTE *>(data), &bytes);
+        if (rc != ERROR_SUCCESS)
+            break;
+        if (type == REG_SZ)
+            ports.push_back(utf8(data));
+    }
+    RegCloseKey(key);
+    return rc == ERROR_NO_MORE_ITEMS;
+}
+} // namespace
+
+std::string normalizeComPort(const std::string &raw)
+{
+    auto port = trim(raw);
     if (port.size() < 4 || _strnicmp(port.c_str(), "COM", 3) || port[3] == '0' ||
         port.find_first_not_of("0123456789", 3) != std::string::npos)
+        return {};
+    return "COM" + port.substr(3);
+}
+
+std::vector<SerialPortInfo> mergeSerialPorts(const std::vector<SerialPortInfo> &devices,
+                                              const std::vector<std::string> &registry)
+{
+    auto less = [](const std::string &a, const std::string &b) {
+        return a.size() == b.size() ? a < b : a.size() < b.size();
+    };
+    std::map<std::string, std::string, decltype(less)> merged(less);
+    for (auto &raw : registry)
+        if (auto port = normalizeComPort(raw); !port.empty())
+            merged.try_emplace(port);
+    for (auto &device : devices)
+    {
+        auto port = normalizeComPort(device.port);
+        if (port.empty() || !merged[port].empty())
+            continue;
+        auto label = trim(device.description);
+        auto pos = label.rfind('(');
+        if (pos != label.npos && label.back() == ')' &&
+            normalizeComPort(label.substr(pos + 1, label.size() - pos - 2)) == port)
+            label = trim(label.substr(0, pos));
+        merged[port] = label;
+    }
+    std::vector<SerialPortInfo> result;
+    for (auto &[port, label] : merged)
+        result.push_back({port, label});
+    return result;
+}
+
+PortEnumResult enumerateSerialPorts()
+{
+    std::vector<SerialPortInfo> devices;
+    std::vector<std::string> registry;
+    bool setupOk = setupPorts(devices);
+    if (!registryPorts(registry) && !setupOk)
+        return {false, {}, "SetupAPI 与 SERIALCOMM 均不可用"};
+    return {true, mergeSerialPorts(devices, registry), {}};
+}
+
+void Win32SerialTransport::open(const std::string &raw)
+{
+    close();
+    auto port = normalizeComPort(raw);
+    if (port.empty())
         throw std::runtime_error("串口名无效，请输入 COM 端口");
     HANDLE h =
         CreateFileA(("\\\\.\\" + port).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -82,6 +220,7 @@ void Win32SerialTransport::open(const std::string &port)
         throw error;
     }
     handle_ = h;
+    timeout_.milliseconds = 20;
 }
 
 void Win32SerialTransport::close()
@@ -89,6 +228,16 @@ void Win32SerialTransport::close()
     if (handle_)
         CloseHandle(handle_);
     handle_ = nullptr;
+    timeout_.milliseconds = 0;
+}
+
+void Win32SerialTransport::applyReadTimeout(uint32_t ms)
+{
+    timeout_.apply(ms, [this](uint32_t value) {
+        COMMTIMEOUTS t{20, 0, value, 0, 100};
+        if (!SetCommTimeouts(handle_, &t))
+            throw serialError("设置串口读超时失败");
+    });
 }
 
 Bytes Win32SerialTransport::exchange(const Bytes &frame, const std::atomic<bool> &cancel)
@@ -96,9 +245,7 @@ Bytes Win32SerialTransport::exchange(const Bytes &frame, const std::atomic<bool>
     const auto deadline = Clock::now() + 900ms;
     if (!handle_)
         throw std::runtime_error("串口未打开");
-    COMMTIMEOUTS timeouts{20, 0, 20, 0, 100};
-    if (!SetCommTimeouts(handle_, &timeouts))
-        throw serialError("设置串口超时失败");
+    applyReadTimeout(20);
     if (!PurgeComm(handle_, PURGE_RXCLEAR))
         throw serialError("清空接收缓存失败");
     DWORD n = 0;
@@ -117,11 +264,7 @@ Bytes Win32SerialTransport::exchange(const Bytes &frame, const std::atomic<bool>
         if (remaining <= 0)
             break;
         if (remaining < 20)
-        {
-            COMMTIMEOUTS slice{20, 0, static_cast<DWORD>(remaining), 0, 100};
-            if (!SetCommTimeouts(handle_, &slice))
-                throw serialError("设置串口读超时失败");
-        }
+            applyReadTimeout(static_cast<uint32_t>(remaining));
         if (!ReadFile(handle_, buf, static_cast<DWORD>(needed - result.size()), &n, nullptr))
             throw serialError("串口读取失败");
         checkCancel(cancel);

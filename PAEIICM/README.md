@@ -71,6 +71,7 @@ PAEIICM\bin\PAEIICM_v_1_0_0.exe
 - **配置文件路径**：`%LOCALAPPDATA%\PAEIICM\config.json`（`schemaVersion: 2`）。首次启动若该文件不存在但存在旧路径 `%LOCALAPPDATA%\PAimage_FPGA_Minimal\config.json`，会自动只读复制一份作为初始配置，不修改旧文件；绝不读写旧联合程序 `PAimage_FPGA\fpga_axes_v7.ini`。
 - **固件兼容性**：
   - 完整功能（含无电机模式、`16 mA` 驱动、`30 ms` 蜂鸣器与 `0x27` 仅报警模式）需 **`PAF8 v6.8`**；
+  - **硬件定时预热**：以 FPGA 接受 START 为零点，取已启用激光器最早的首个外触发 CLK 沿为 R。将 R 加上请求等待时间（向上取整至至少 1 tick）后，向上对齐到基准周期的整数倍，得到正式窗口起点 B。实际等待为 B − R，STEP 和 DAQ 在 B 后按各自延迟输出。双激光首沿错开时，较晚一路等待更短。定时到达不代表实测光强已稳定。
   - 兼容旧 **`PAF8 v6.7`**（带电机运行与 64 位预热），但会在发送 `CONFIG` 前自动拦截无电机模式且不发送 `0x27`。
 
 ## Branch & Versioning Policy

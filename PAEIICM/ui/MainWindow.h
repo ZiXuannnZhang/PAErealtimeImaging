@@ -5,12 +5,19 @@
 #include "QtBridge.h"
 #include "RunStatusPage.h"
 #include "TimingChart.h"
+#include "PortComboBox.h"
+#include <QElapsedTimer>
+#include <QScrollArea>
 #include <QMainWindow>
 #include <QPlainTextEdit>
 class MainWindow : public QMainWindow
 {
   public:
-    MainWindow(QString configPath, std::shared_ptr<paf8::SerialTransport>, bool fast = false);
+    MainWindow(QString configPath, std::shared_ptr<paf8::SerialTransport>, bool fast = false,
+               PortEnumerator enumerate = paf8::enumerateSerialPorts);
+    PortComboBox *portCombo;
+    void triggerDeviceChangeForTest() { deviceDebounce_.start(); }
+    uint64_t snapshotCalls_ = 0, phaseRefreshCalls_ = 0, evaluations_ = 0;
     QtBridge bridge;
     ChannelTable *table;
     MotorParamPanel *motor;
@@ -26,9 +33,21 @@ class MainWindow : public QMainWindow
     void refresh();
 
   protected:
+    bool nativeEvent(const QByteArray &, void *, qintptr *) override;
     void closeEvent(QCloseEvent *) override;
 
   private:
+    bool fastMode_;
+    QTimer evalDebounce_, deviceDebounce_;
+    QScrollArea *paramScroll_;
+    paf8::ControllerSnapshot lastSnapshot_;
+    QElapsedTimer phaseThrottle_;
+    QString portError_, timingError_, previewText_;
+    std::optional<paf8::Compiled> lastValidPlan_;
+    std::string resolvedPort() const;
+    void onPortEdited();
+    void renderFormErrors(bool save);
+    void scheduleEvaluate();
     QString path;
     ConfigStore::Migration migration;
     QGroupBox *outputs;

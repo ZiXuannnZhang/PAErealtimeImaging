@@ -12,12 +12,23 @@ class TimingChart final : public QWidget
     void setPlan(const std::optional<paf8::Compiled> &plan);
     uint64_t windowStart() const { return start_; }
     uint64_t windowSpan() const { return span_; }
+    struct PaintStats
+    {
+        int drawCallCount = 0, bandRectCount = 0, lineCount = 0;
+    };
+    PaintStats lastPaintStats() const { return stats_; }
+    QString hoverText() const;
+    void jumpOverview();
+    void jumpFirstCycle();
+    void jumpWarmupBoundary();
     QRect plotRect() const;
     QRect rowGeometry(int row) const;
     // Leading edges in the visible interval, limited to the first 4096.
     std::vector<uint64_t> visibleEdges(int slot) const;
 
   protected:
+    void leaveEvent(QEvent *) override;
+    void contextMenuEvent(QContextMenuEvent *) override;
     void wheelEvent(QWheelEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
@@ -27,6 +38,10 @@ class TimingChart final : public QWidget
     void paintEvent(QPaintEvent *) override;
 
   private:
+    friend struct ChartTestAccess;
+    PaintStats stats_;
+    std::optional<int> hoverPx_;
+    uint64_t tickAt(int px, int width) const;
     void overview();
     void endDrag();
     void setWindow(uint64_t start, uint64_t span);

@@ -1,7 +1,7 @@
 #include "MotorParamPanel.h"
 #include "QtBridge.h"
 #include <QFormLayout>
-MotorParamPanel::MotorParamPanel(paf8::Motor m, std::function<void()> changed) : QGroupBox("单电机")
+MotorParamPanel::MotorParamPanel(paf8::Motor m, std::function<void()> changed, std::function<void()> immediate) : QGroupBox("单电机")
 {
     auto f = new QFormLayout(this);
     auto add = [&](const char *name, QString label, uint32_t x) {
@@ -25,7 +25,7 @@ MotorParamPanel::MotorParamPanel(paf8::Motor m, std::function<void()> changed) :
     render();
     connect(direction, &QPushButton::toggled, this, [=] {
         render();
-        changed();
+        immediate();
     });
     f->addRow(direction);
     summary = new QLabel;

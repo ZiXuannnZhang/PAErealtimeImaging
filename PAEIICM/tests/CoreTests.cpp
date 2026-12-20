@@ -77,6 +77,14 @@ struct Rig
     {
         REQUIRE(ctl.startRun(plan));
         WAIT(state() == State::Running);
+        const auto s = ctl.snapshot();
+        REQUIRE(s.hasPlanSummary && s.plannedFinite == (plan.groups > 0));
+        REQUIRE(s.plannedSequenceEnd == plan.sequenceEnd);
+        for (int g = 0; g < 8; ++g)
+        {
+            REQUIRE(s.plannedActive[g] == (plan.pulses[g].period != 0));
+            REQUIRE(s.plannedCounts[g] == plan.pulses[g].count);
+        }
     }
     int sent(int cmd)
     {
@@ -129,13 +137,17 @@ void stopBoundaries()
         REQUIRE(r.ctl.startRun(compile(golden(), 43)));
         WAIT(r.sent(cmd) > before);
         s = r.board->status();
+        auto starting = r.ctl.snapshot();
+        REQUIRE(!starting.hasPlanSummary && !starting.report && !starting.plannedFinite && !starting.plannedSequenceEnd);
+        REQUIRE((starting.plannedActive == std::array<uint8_t, 8>{}));
+        REQUIRE((starting.plannedCounts == std::array<uint32_t, 8>{}));
         REQUIRE(s.runId == 43 && r.state() == State::Starting);
         s.counts[7] = 421; // Even a matching final runId is insufficient.
         r.board->setStatus(s);
         REQUIRE(r.ctl.stopRun());
         WAIT(r.state() == State::ConnectedIdle);
         auto v = r.ctl.snapshot();
-        REQUIRE(!v.report && v.raw.empty() && v.message.find("最终计数未确认") != std::string::npos);
+        REQUIRE(!v.hasPlanSummary && !v.report && v.raw.empty() && v.message.find("最终计数未确认") != std::string::npos);
     }
     for (int mode = 0; mode < 6; ++mode)
     {
@@ -144,6 +156,7 @@ void stopBoundaries()
         s.counts[7] = 88;
         r.board->setStatus(s);
         r.connect(State::Running);
+        REQUIRE(!r.ctl.snapshot().hasPlanSummary && r.ctl.snapshot().takeover);
         s.counts[7] = 999;
         if (mode == 0) ++s.runId;
         if (mode == 1) r.board->shortenNext(0x24);
@@ -165,6 +178,7 @@ void stopBoundaries()
     done.start();
     done.board->advance(10000);
     WAIT(done.state() == State::ConnectedIdle);
+    REQUIRE(done.ctl.snapshot().hasPlanSummary && done.ctl.snapshot().plannedCounts[0] == 5);
     auto raw = done.ctl.snapshot().raw;
     REQUIRE(Paf8Protocol::check(0x24, raw).state == 3 && done.ctl.stopRun());
     WAIT(done.state() == State::ConnectedIdle);
@@ -418,6 +432,7 @@ void interruption()
     REQUIRE(dropped.ctl.startRun(compile(golden(), 42)));
     WAIT(dropped.state() == State::ConnectedIdle);
     REQUIRE(!dropped.ctl.snapshot().report && dropped.ctl.snapshot().message.find("本轮启动未确认") != std::string::npos);
+    REQUIRE(!dropped.ctl.snapshot().hasPlanSummary);
     REQUIRE(dropped.sent(0x22) == 1 && dropped.sent(0x23) == 1);
     REQUIRE(dropped.board->status().state == 0 && dropped.sent(0x24) >= 4);
     Rig reject;
@@ -425,6 +440,7 @@ void interruption()
     reject.board->rejectNext(0x25, 7);
     REQUIRE(reject.ctl.startRun(compile(golden(), 42)));
     WAIT(reject.state() == State::ConnectedIdle);
+    REQUIRE(!reject.ctl.snapshot().hasPlanSummary && !reject.ctl.snapshot().report);
     REQUIRE(reject.sent(0x22) == 0 && reject.board->status().state == 0);
 }
 
@@ -643,7 +659,7 @@ void versions()
     {
         r.board->minorVersion = version;
         r.connect();
-        REQUIRE(r.ctl.snapshot().firmwareMinor == version);
+        REQUIRE(!r.ctl.snapshot().hasPlanSummary && r.ctl.snapshot().firmwareMinor == version);
         c.switches.motor = true;
         r.start(compile(c, 17));
         REQUIRE(r.ctl.stopRun());
@@ -654,7 +670,13 @@ void versions()
         int before = r.sent(0x21);
         if (version == 7)
         {
+            auto old = r.ctl.snapshot();
+            REQUIRE(old.hasPlanSummary && old.report && old.plannedCounts[0] == 5);
             REQUIRE(!r.ctl.startRun(p) && r.sent(0x21) == before);
+            auto retained = r.ctl.snapshot();
+            REQUIRE(retained.hasPlanSummary && retained.plannedCounts == old.plannedCounts &&
+                    retained.plannedActive == old.plannedActive && retained.plannedSequenceEnd == old.plannedSequenceEnd &&
+                    retained.raw == old.raw && retained.report && retained.report->runId == 17);
             REQUIRE(r.ctl.snapshot().message.find("BOOT.bin") != std::string::npos);
         }
         else
@@ -812,10 +834,13 @@ void warmup()
     c.warmup.seconds = .1;
     mustFail([&]{ compile(c, 1); });
     c.motor.totalSteps = 10;
+    mustFail([&]{ compile(c, 1); }); // A8: second CLK cannot be paired before cutoff.
+    c.motor.totalSteps = 15;
     auto p = compile(c, 1);
-    REQUIRE(p.asyncRates && p.laserRefTick == 25000000 && p.warmupBoundaryTicks == 30000000);
+    REQUIRE(p.asyncRates && !p.laserRefTick && p.warmupBoundaryTicks == 5000000 && p.sequenceEnd == 80000000);
+    REQUIRE(p.pulses[5].count == 2 && p.pulses[6].count == 2);
     c.warmup.seconds = .100000001;
-    REQUIRE(compile(c, 1).warmupBoundaryTicks == 35000000);
+    REQUIRE(compile(c, 1).warmupBoundaryTicks == 10000000);
     c.warmup.enabled = false;
     REQUIRE(!compile(c, 1).warmupBoundaryTicks && compile(c, 1).pulses[0].delay == 5000);
     for (double bad : {0., -1., 3601., std::numeric_limits<double>::infinity()})
@@ -823,6 +848,151 @@ void warmup()
         c.warmup = {true, bad};
         mustFail([&]{ compile(c, 1); });
     }
+}
+
+void clkMatrix()
+{
+    auto c = ControlConfig::makeDefault();
+    c.warmup = {true, 5};
+    c.motor.totalSteps = 5;
+    for (int hz : {10, 20})
+    {
+        for (int g : visible)
+            c.channels[g].frequencyHz = hz;
+        auto p = compile(c, 1);
+        REQUIRE(!p.laserRefTick && p.warmupRequestedTicks == 250000000 && p.warmupBoundaryTicks == 250000000);
+        REQUIRE(p.sequenceEnd == (hz == 10 ? 275000000 : 262500000));
+        for (int g : {3, 4})
+            REQUIRE(p.pulses[g].count == unsigned(5 * hz + 5));
+        for (int g : {0, 7})
+            REQUIRE(p.pulses[g].count == 5 && p.pulses[g].delay == 250005000);
+    }
+    c.switches.laser2 = true;
+    for (int g : {3, 5})
+    {
+        c.channels[g].delayUs = 25000;
+        auto p = compile(c, 1);
+        REQUIRE(!p.laserRefTick && p.warmupBoundaryTicks == 250000000);
+        c.channels[g].delayUs = 0;
+    }
+    c = ControlConfig::makeDefault();
+    c.warmup = {true, .1};
+    c.switches.laser1 = false;
+    c.switches.laser2 = true;
+    c.channels[5].frequencyHz = c.channels[6].frequencyHz = 1;
+    c.channels[5].delayUs = 500000;
+    c.motor.totalSteps = 10;
+    for (auto boundary : {30000000u, 35000000u})
+    {
+        auto p = compile(c, 1);
+        REQUIRE(p.laserRefTick == 25000000 && p.warmupBoundaryTicks == boundary);
+        REQUIRE(p.warmupRequestedTicks == (boundary == 30000000 ? 5000000 : 5000001));
+        REQUIRE(p.sequenceEnd == boundary + 50000000);
+        for (int g : {5, 6})
+            REQUIRE(p.pulses[g].count == 2 && p.edge(g, 1) >= boundary && p.edge(g, 1) + p.pulses[g].width <= p.sequenceEnd);
+        c.warmup.seconds = .100000001;
+    }
+    c.warmup.seconds = .1;
+    c.motor.totalSteps = 5;
+    mustFail([&] { compile(c, 1); });
+    c = ControlConfig::makeDefault();
+    c.motor = {2, 5, true};
+    c.warmup = {true, 5};
+    auto p = compile(c, 1);
+    REQUIRE(p.groups == 3 && p.pulses[0].count == 5 && p.pulses[7].count == 3);
+    REQUIRE(p.pulses[3].count == 53 && p.pulses[4].count == 53);
+    c.motor.stepsPerCycle = 1;
+    c.warmup.seconds = 100;
+    for (unsigned n : {5u, 0u})
+    {
+        c.motor.totalSteps = n;
+        p = compile(c, 1);
+        REQUIRE(p.warmupBoundaryTicks == 5000000000ULL);
+        REQUIRE(p.pulses[0].delay == 5000005000ULL && p.pulses[7].delay == 5000005000ULL);
+        if (!n)
+        {
+            for (auto &lane : p.pulses)
+                REQUIRE(!lane.count);
+            Wire w;
+            w.start(p);
+            w.board.advance(p.sequenceEnd + 1);
+            REQUIRE(w.board.status().state == 2);
+        }
+    }
+}
+
+void portsAndTimeouts()
+{
+    REQUIRE(normalizeComPort(" com7 ") == "COM7" && normalizeComPort("COM12") == "COM12");
+    for (auto bad : {"", "COM0", "COM07", "COM7-备用", "COM7 · CH340", "LPT1"})
+        REQUIRE(normalizeComPort(bad).empty());
+    REQUIRE(mergeSerialPorts({}, {}).empty());
+    auto list = mergeSerialPorts({{"com12", " 中文串口 (cOm12) "}, {"COM3", ""}, {"LPT1", "x"}},
+                                 {"COM12", "COM4", "com3", "COM0"});
+    REQUIRE(list.size() == 3 && list[0].port == "COM3" && list[1].port == "COM4");
+    REQUIRE(list[2].port == "COM12" && list[2].description == "中文串口");
+    auto result = enumerateSerialPorts();
+    if (result.ok)
+    {
+        std::string last;
+        for (auto &entry : result.ports)
+        {
+            REQUIRE(!entry.port.empty() && normalizeComPort(entry.port) == entry.port);
+            REQUIRE(last.size() < entry.port.size() || (last.size() == entry.port.size() && last < entry.port));
+            last = entry.port;
+        }
+    }
+    else
+        REQUIRE(!result.error.empty());
+    ReadTimeoutCache cache;
+    std::vector<unsigned> calls;
+    auto set = [&](unsigned ms) { calls.push_back(ms); };
+    for (unsigned ms : {20, 20, 7, 7, 20})
+        cache.apply(ms, set);
+    cache = {};
+    cache.apply(20, set);
+    REQUIRE((calls == std::vector<unsigned>{20, 7, 20, 20}));
+    mustFail([&] { cache.apply(6, [](unsigned) { throw std::runtime_error("setter failed"); }); });
+    REQUIRE(cache.milliseconds == 20);
+    cache.apply(6, set);
+    REQUIRE(calls.size() == 5 && calls.back() == 6);
+}
+
+void revisions()
+{
+    Rig r(1000);
+    std::atomic<bool> done{false}, consistent{true};
+    std::thread reader([&] {
+        uint64_t previous = 0;
+        while (!done)
+        {
+            auto before = r.ctl.currentRevision();
+            auto snap = r.ctl.snapshot();
+            auto after = r.ctl.currentRevision();
+            if (previous > before || before > snap.revision || snap.revision > after)
+                consistent = false;
+            previous = after;
+            std::this_thread::yield();
+        }
+    });
+    struct Join
+    {
+        std::atomic<bool> &stop;
+        std::thread &thread;
+        ~Join() { stop = true; thread.join(); }
+    } join{done, reader};
+    r.connect();
+    auto before = r.ctl.currentRevision();
+    REQUIRE(before == r.ctl.snapshot().revision);
+    r.ctl.setBuzzerAlertOnly(true);
+    WAIT(r.ctl.snapshot().buzzerRevision);
+    REQUIRE(r.ctl.currentRevision() > before && r.state() == State::ConnectedIdle);
+    r.start();
+    REQUIRE(!r.ctl.snapshot().warmupBoundaryTicks);
+    REQUIRE(r.ctl.stopRun());
+    WAIT(r.state() == State::ConnectedIdle);
+    REQUIRE(r.ctl.currentRevision() == r.ctl.snapshot().revision && consistent);
+    REQUIRE(r.ctl.snapshot().hasPlanSummary && r.ctl.snapshot().plannedCounts[0] == 5);
 }
 
 void warmupStop()
@@ -872,6 +1042,7 @@ int main()
         for (auto test : std::initializer_list<std::pair<const char *, void (*)()>>{{"E03 E04 A02", versions},
         {"E02 E05 A01 A03", noMotor}, {"E06 E07 A04 A05 A06", warmup}, {"A07", warmupStop},
         {"F01", finalFrame}, {"F02", stopBoundaries}, {"F03", buzzer},
+        {"C1 P2-6", portsAndTimeouts}, {"P1-1 P1-4", revisions}, {"A1-A8 CLK", clkMatrix},
         {"T01", handshake},
                                                                                     {"T03", frequencies},
                                                                                     {"T04", vectorTest},

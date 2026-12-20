@@ -33,3 +33,10 @@ QTableWidget#channelTable QLineEdit:enabled {background:#235782; color:white;}
 QTableWidget#channelTable QLineEdit:focus {background:#116ba5; border:2px solid #73ceef;}
 QLineEdit:disabled, QPushButton#btnDirection:disabled {background:#edf2f6;color:#75879a;}
 QCheckBox:disabled {color:#8191a1;}
+
+QComboBox#portCombo { background: white; border: 1px solid #b8cbdc; border-radius: 5px; padding: 5px 24px 5px 7px; }
+QComboBox#portCombo:disabled { background: #edf3f8; }
+QComboBox#portCombo QLineEdit { border: none; padding: 0; background: transparent; }
+QComboBox#portCombo::drop-down { border: none; width: 24px; }
+QComboBox#portCombo::down-arrow { image: url(:/icons/arrow_combobox.png); }
+QComboBox#portCombo::down-arrow:hover { image: url(:/icons/arrow_combobox_hover.png); }

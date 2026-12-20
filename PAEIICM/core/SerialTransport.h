@@ -8,6 +8,32 @@
 
 namespace paf8
 {
+struct SerialPortInfo
+{
+    std::string port, description;
+};
+struct PortEnumResult
+{
+    bool ok = true;
+    std::vector<SerialPortInfo> ports;
+    std::string error;
+};
+std::string normalizeComPort(const std::string &);
+std::vector<SerialPortInfo> mergeSerialPorts(const std::vector<SerialPortInfo> &, const std::vector<std::string> &);
+PortEnumResult enumerateSerialPorts();
+
+struct ReadTimeoutCache
+{
+    uint32_t milliseconds = 0;
+    template<class Setter> void apply(uint32_t ms, Setter set)
+    {
+        if (ms == milliseconds)
+            return;
+        set(ms); // Throws on failure. Only cache a confirmed setting.
+        milliseconds = ms;
+    }
+};
+
 class SerialTransport
 {
   public:
@@ -32,6 +58,8 @@ class Win32SerialTransport final : public SerialTransport
     Bytes exchange(const Bytes &, const std::atomic<bool> &) override;
 
   private:
+    ReadTimeoutCache timeout_;
+    void applyReadTimeout(uint32_t);
     void *handle_ = nullptr;
 };
 

@@ -7,7 +7,7 @@
 class MotorParamPanel : public QGroupBox
 {
   public:
-    MotorParamPanel(paf8::Motor, std::function<void()>);
+    MotorParamPanel(paf8::Motor, std::function<void()>, std::function<void()> immediate);
     QLineEdit *steps, *total;
     QPushButton *direction;
     QLabel *summary, *error;

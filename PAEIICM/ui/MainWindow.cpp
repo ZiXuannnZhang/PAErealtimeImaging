@@ -1,6 +1,8 @@
 #include "MainWindow.h"
 #include "AppInfo.h"
 #include "ConfigStore.h"
+#include <windows.h>
+#include <dbt.h>
 #include <QCloseEvent>
 #include <QDateTime>
 #include <QHeaderView>
@@ -27,8 +29,8 @@ QPushButton *button(const char *name, const char *text, const char *kind = "seco
     return b;
 }
 } // namespace
-MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, bool fast)
-    : bridge(io, fast), path(configPath)
+MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, bool fast, PortEnumerator enumerate)
+    : bridge(io, fast), fastMode_(fast), path(configPath)
 {
     setObjectName("mainWindow");
     setWindowTitle(formatAppWindowTitle());
@@ -66,13 +68,16 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     auto row = new QHBoxLayout;
     conn->addLayout(row);
     row->addWidget(new QLabel("串口"));
-    port = named(new QLineEdit(QString::fromStdString(c.port)), "portEdit");
-    row->addWidget(port, 1);
+    portCombo = new PortComboBox(std::move(enumerate));
+    port = portCombo->lineEdit();
+    port->setText(QString::fromStdString(c.port));
+    row->addWidget(portCombo, 1);
     link = button("btnConnect", "未连接");
     link->setFixedWidth(125);
     row->addWidget(link);
     savedConfig = c;
-    canSaveBuzzer = loadError.isEmpty() && !migration.requiresConfirm && !migration.backupFailed;
+    savedConfig.port = normalizeComPort(c.port);
+    canSaveBuzzer = !savedConfig.port.empty() && loadError.isEmpty() && !migration.requiresConfirm && !migration.backupFailed;
     buzzer = named(new QCheckBox("蜂鸣器仅故障/急停报警"), "checkBuzzerAlertOnly");
     buzzer->setChecked(c.buzzerAlertOnly);
     buzzer->setToolTip("运行中停止、断开、关窗、保护停机及板端故障或拒帧仍会鸣响");
@@ -120,10 +125,21 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
         dirty = true;
         evaluate();
     };
-    auto scroll = new QScrollArea;
+    auto edited = [this] { scheduleEvaluate(); };
+    evalDebounce_.setSingleShot(true);
+    evalDebounce_.setTimerType(Qt::PreciseTimer);
+    connect(&evalDebounce_, &QTimer::timeout, this, [this] { evaluate(); });
+    deviceDebounce_.setSingleShot(true);
+    deviceDebounce_.setTimerType(Qt::PreciseTimer);
+    deviceDebounce_.setInterval(250);
+    connect(&deviceDebounce_, &QTimer::timeout, this, [this] {
+        for (auto &message : portCombo->refreshPortsWithLog())
+            record(message);
+    });
+    auto scroll = paramScroll_ = named(new QScrollArea, "paramScroll");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    motor = new MotorParamPanel(c.motor, changed);
+    motor = new MotorParamPanel(c.motor, edited, changed);
     auto settings = new QWidget;
     auto form = new QVBoxLayout(settings);
     form->setContentsMargins(0, 0, 0, 0);
@@ -148,7 +164,7 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     seconds->setAccessibleName("预热时间 (s)");
     grid->addWidget(seconds, 3, 1);
     grid->addWidget(new QLabel("s"), 3, 2);
-    connect(seconds, &QLineEdit::textChanged, this, changed);
+    connect(seconds, &QLineEdit::textChanged, this, edited);
     form->addWidget(outputs);
     form->addWidget(motor);
     form->addStretch();
@@ -169,7 +185,7 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     auto v = new QVBoxLayout(page);
     v->setContentsMargins(12, 14, 12, 14);
     v->setSpacing(14);
-    table = new ChannelTable(c, changed);
+    table = new ChannelTable(c, edited, changed);
     v->addWidget(table, 1);
     table->verticalHeader()->setMinimumSectionSize(41);
     table->verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
@@ -192,14 +208,15 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     linkState = bar("linkState");
     fpgaState = bar("fpgaState");
     parameterState = bar("parameterState");
-    connect(port, &QLineEdit::textChanged, this, changed);
+    connect(port, &QLineEdit::textChanged, this, &MainWindow::onPortEdited);
     connect(offline, &QPushButton::clicked, this, [this] { evaluate(true); });
     connect(start, &QPushButton::clicked, this, [this] { evaluate(true, true); });
     connect(link, &QPushButton::clicked, this, [this] {
         if (bridge.controller.snapshot().state == S::Disconnected)
         {
-            if (!bridge.controller.connectAsync(port->text().trimmed().toStdString()))
-                record("请输入串口");
+            const auto name = resolvedPort();
+            if (name.empty() || !bridge.controller.connectAsync(name))
+                record("请输入有效串口名（如 COM7）");
         }
         else
             bridge.controller.stopRun(I::DisconnectAfter);
@@ -207,8 +224,8 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     });
     connect(stop, &QPushButton::clicked, this, [this] {
         bool direct = bridge.controller.snapshot().state == S::Disconnected;
-        if (!bridge.controller.stopRun(direct ? I::DirectUnconnected : I::KeepConnected,
-                                       port->text().trimmed().toStdString()))
+        const auto name = resolvedPort();
+        if ((direct && name.empty()) || !bridge.controller.stopRun(direct ? I::DirectUnconnected : I::KeepConnected, name))
             record("请输入串口，未发送 STOP");
         refresh();
     });
@@ -240,8 +257,71 @@ void MainWindow::parameters()
     param->setText("参数  ·  " + state);
     parameterState->setText(param->text());
 }
+bool MainWindow::nativeEvent(const QByteArray &type, void *message, qintptr *result)
+{
+    auto msg = static_cast<MSG *>(message);
+    if (msg->message == WM_DEVICECHANGE && (msg->wParam == DBT_DEVNODES_CHANGED ||
+        msg->wParam == DBT_DEVICEARRIVAL || msg->wParam == DBT_DEVICEREMOVECOMPLETE))
+        deviceDebounce_.start();
+    return QMainWindow::nativeEvent(type, message, result);
+}
+
+std::string MainWindow::resolvedPort() const
+{
+    if (lastSnapshot_.state != S::Disconnected)
+        return lastSnapshot_.port;
+    return normalizeComPort(port->text().trimmed().toStdString());
+}
+
+void MainWindow::onPortEdited()
+{
+    dirty = true;
+    portError_ = resolvedPort().empty() ? "请输入有效串口名（如 COM7）" : "";
+    renderFormErrors(false);
+    parameters();
+}
+
+void MainWindow::renderFormErrors(bool save)
+{
+    QStringList errors;
+    for (auto &error : {portError_, timingError_})
+        if (!error.isEmpty())
+            errors << error;
+    auto text = errors.join("；");
+    motor->error->setText(text);
+    motor->error->setVisible(!text.isEmpty());
+    box->setText(text.isEmpty() ? previewText_ :
+        (migration.requiresConfirm ? migration.warning + "\n" : QString()) + "请检查输入  ·  " + text);
+    if (save && !text.isEmpty())
+    {
+        record(text);
+        if (motor->error->isVisible())
+        {
+            motor->layout()->activate();
+            paramScroll_->widget()->layout()->activate();
+            paramScroll_->ensureWidgetVisible(motor->error, 8, 12);
+        }
+    }
+}
+
+void MainWindow::scheduleEvaluate()
+{
+    dirty = true;
+    parameters();
+    if (fastMode_)
+        evaluate();
+    else
+    {
+        table->updateTooltips(motor->steps->text().toUInt());
+        evalDebounce_.start(100);
+    }
+}
+
 void MainWindow::evaluate(bool save, bool run)
 {
+    evalDebounce_.stop();
+    ++evaluations_;
+    portError_ = resolvedPort().empty() ? "请输入有效串口名（如 COM7）" : "";
     if (save)
         table->commitPendingEdit();
     ControlConfig c = ControlConfig::makeDefault();
@@ -253,6 +333,7 @@ void MainWindow::evaluate(bool save, bool run)
     warmup->setEnabled(c.waitsForLaser());
     bool waiting = c.waitsForLaser() && warmup->isChecked();
     seconds->setEnabled(waiting);
+    c.motor.stepsPerCycle = motor->steps->text().toUInt();
     table->mirror(c);
     try
     {
@@ -265,13 +346,13 @@ void MainWindow::evaluate(bool save, bool run)
         }
         c.warmup = {warmup->isChecked(), lastSeconds};
         c.motor = motor->read();
-        c.port = port->text().trimmed().toStdString();
-        if (c.port.empty())
-            throw std::runtime_error("串口不能为空");
+        c.port = resolvedPort();
         table->read(c);
         auto id = run ? QRandomGenerator::global()->generate() : 1u;
         auto p = Paf8Protocol::compile(c, id ? id : 1);
-        chart->setPlan(p);
+        timingError_.clear();
+        lastValidPlan_ = p;
+        chart->setPlan(lastValidPlan_);
         auto n = c.motor.totalSteps;
         QStringList active;
         if (p.hasMotor)
@@ -289,8 +370,20 @@ void MainWindow::evaluate(bool save, bool run)
         if (p.hasMotor)
             summary += QString("\n组内 STEP  %1 Hz").arg(double(kClockHz) / p.pulses[0].period, 0, 'g', 8);
         if (p.warmupBoundaryTicks)
-            summary += QString("\n实际预热等待 B = %1 s（输入 %2 s，自最后一组首 Q 沿起算）")
-                           .arg(double(p.warmupBoundaryTicks) / kClockHz, 0, 'f', 3).arg(seconds->text().trimmed());
+        {
+            auto sec = [](uint64_t ticks) { return QString::number(double(ticks) / kClockHz, 'f', 3); };
+            auto wait = p.warmupBoundaryTicks - p.laserRefTick;
+            bool aligned = wait > p.warmupRequestedTicks;
+            if (!p.laserRefTick && !aligned)
+                summary += "\n预热等待 B = " + sec(wait) + " s（自首路激光外触发 CLK 起算）";
+            else
+                summary += QString("\n首 CLK %1 s · 实际等待 %2 s · 正式窗口起点 B = %3 s")
+                    .arg(sec(p.laserRefTick), sec(wait), sec(p.warmupBoundaryTicks));
+            if (aligned)
+                summary += "（输入 " + seconds->text().trimmed() + " s，按基准周期向上对齐）";
+            if (p.pulses[3].period && p.pulses[5].period && p.pulses[3].delay != p.pulses[5].delay)
+                summary += "\n双激光首 CLK 存在偏置，以上等待以最早一路起算，较晚一路至 B 的等待略短。";
+        }
         if (n)
             summary += QString("\n扫描 %1 s  ·  总计 %2 s")
                            .arg(double(p.sequenceEnd - p.warmupBoundaryTicks) / kClockHz, 0, 'f', 3)
@@ -300,11 +393,11 @@ void MainWindow::evaluate(bool save, bool run)
         if (p.asyncRates)
             summary += "\n异步频率模式，仅按基准周期对齐边界 B，后续周期不锁相。";
         motor->summary->setText(summary);
-        box->setText(migration.requiresConfirm ? migration.warning :
+        previewText_ = migration.requiresConfirm ? migration.warning :
                      output + QString("    |    基准周期 %1 μs").arg(p.baseCycleTicks / 50., 0, 'g', 9) +
-                     (p.asyncRates ? "    |    异步频率" : ""));
-        motor->error->hide();
-        if (save)
+                     (p.asyncRates ? "    |    异步频率" : "");
+        renderFormErrors(save);
+        if (save && portError_.isEmpty() && timingError_.isEmpty())
         {
             if (migration.backupFailed || (run && migration.requiresConfirm))
             {
@@ -339,32 +432,35 @@ void MainWindow::evaluate(bool save, bool run)
     }
     catch (const std::exception &e)
     {
-        auto error = QString::fromUtf8(e.what());
+        timingError_ = QString::fromUtf8(e.what());
         motor->summary->clear();
-        motor->error->setText(error);
-        motor->error->show();
         chart->setPlan(std::nullopt);
-        box->setText((migration.requiresConfirm ? migration.warning + "\n" : QString()) + "请检查输入  ·  " + error);
-        if (save)
-            record(error);
+        renderFormErrors(save);
     }
     parameters();
 }
 void MainWindow::refresh()
 {
-    auto s = bridge.controller.snapshot();
-    if (revision == s.revision)
+    if (revision == bridge.controller.currentRevision())
     {
-        if (s.state == S::Running && s.warmupBoundaryTicks)
-            status->refreshPhase(s);
+        if (lastSnapshot_.state == S::Running && !lastSnapshot_.takeover &&
+            (!phaseThrottle_.isValid() || phaseThrottle_.elapsed() >= 100))
+        {
+            phaseThrottle_.restart();
+            ++phaseRefreshCalls_;
+            status->refreshPhase(lastSnapshot_);
+        }
         return;
     }
+    auto s = bridge.controller.snapshot();
+    ++snapshotCalls_;
+    lastSnapshot_ = s;
     revision = s.revision;
     auto st = s.state;
     bool d = st == S::Disconnected, handshake = st == S::Connecting, idle = st == S::ConnectedIdle,
          uncertain = st == S::Uncertain;
     locked = !d && !idle;
-    port->setEnabled(d);
+    portCombo->setEnabled(d);
     motor->setEnabled(!locked);
     table->setEnabled(!locked);
     outputs->setEnabled(!locked);

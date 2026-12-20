@@ -3,6 +3,9 @@
 #include "ConfigStore.h"
 #include "MainWindow.h"
 #include <QApplication>
+#include <QMenu>
+#include <QPainter>
+#include <QScrollBar>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
@@ -18,6 +21,10 @@
 #include <QTextStream>
 #include <QThread>
 using namespace paf8;
+struct ChartTestAccess
+{
+    static void window(TimingChart &chart, uint64_t start, uint64_t span) { chart.setWindow(start, span); }
+};
 namespace
 {
 using S = ControllerState;
@@ -47,7 +54,8 @@ struct Fixture
 {
     std::shared_ptr<SimulatedPaf8Firmware> sim = std::make_shared<SimulatedPaf8Firmware>();
     MainWindow w;
-    explicit Fixture(QString path, bool fast = true) : w(path, sim, fast)
+    explicit Fixture(QString path, bool fast = true, PortEnumerator enumerate = paf8::enumerateSerialPorts)
+        : w(path, sim, fast, std::move(enumerate))
     {
         w.show();
         pump();
@@ -358,8 +366,8 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     w.laser->click();
     w.seconds->setText(" 5 ");
     w.daq->click();
-    VERIFY(w.motor->summary->text().contains("5.100 s") && w.motor->summary->text().contains("输入 5 s"));
-    VERIFY(w.chart->visibleEdges(0).at(0) == 255005000);
+    VERIFY(w.motor->summary->text().contains("5.000 s") && w.motor->summary->text().contains("首路激光外触发 CLK"));
+    VERIFY(w.chart->visibleEdges(0).at(0) == 250005000);
     w.start->click();
     f.wait(S::Running);
     auto phase = w.findChild<QLabel *>("lblPhase");
@@ -439,7 +447,7 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     const auto backup = temp.filePath("config.v1.bak.json");
     VERIFY(!ConfigStore::load(path).buzzerAlertOnly);
     out << "F04 PASS" << Qt::endl;
-    Fixture old(path);
+    Fixture old(path, false);
     auto &u = old.w;
     old.connectBoard();
     u.start->click();
@@ -463,10 +471,367 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     out << "E09 A08 PASS" << Qt::endl;
 }
 
+void waitMs(int ms)
+{
+    QElapsedTimer timer;
+    timer.start();
+    until([&] { return timer.elapsed() >= ms; });
+}
+
+void portChanges(QString path, QTextStream &out)
+{
+    PortEnumResult result{true, {{"COM3", "启动端口"}}, {}};
+    Fixture f(path, true, [&] { return result; });
+    auto &w = f.w;
+    auto combo = w.portCombo;
+    auto edit = w.port;
+    auto log = [&] { return w.log->toPlainText(); };
+    VERIFY(combo->count() == 1 && !log().contains("检测到新串口") && !log().contains("串口已拔出"));
+    result.ports.clear();
+    VERIFY(combo->refreshPortsWithLog().size() == 1 && !combo->count());
+    w.tabs->setCurrentIndex(1);
+    pump();
+    wheel(w.chart, w.chart->plotRect().center(), 240);
+    auto span = w.chart->windowSpan(), left = w.chart->windowStart();
+    auto same = [&] { return w.chart->windowSpan() == span && w.chart->windowStart() == left; };
+    auto n = w.evaluations_;
+    edit->setSelection(3, -2);
+    result.ports = {{"COM7", "中文串口"}, {"COM9", "CH340"}};
+    w.triggerDeviceChangeForTest();
+    w.triggerDeviceChangeForTest();
+    combo->showPopup();
+    VERIFY(combo->findData("COM9") >= 0 && !log().contains("检测到新串口"));
+    combo->hidePopup();
+    until([&] { return log().contains("检测到新串口：COM9（CH340）"); });
+    out << "popup text=" << edit->text() << " selected=" << edit->selectedText() << " cursor=" << edit->cursorPosition() << Qt::endl;
+    VERIFY(edit->text() == "COM3" && edit->selectedText() == "OM" && edit->cursorPosition() == 1);
+    std::reverse(result.ports.begin(), result.ports.end());
+    VERIFY(combo->refreshPortsWithLog().isEmpty() && combo->itemData(0) == "COM9");
+    VERIFY(w.param->text().contains("已保存") && n == w.evaluations_ && same());
+    VERIFY(log().count("检测到新串口：COM9") == 1);
+    result.ok = false;
+    result.ports.clear();
+    w.triggerDeviceChangeForTest();
+    until([&] { return log().contains("串口枚举失败"); });
+    VERIFY(combo->count() == 2 && !log().contains("串口已拔出"));
+    for (auto bad : {"COM7-备用", "COM07", "COM7 · 中文串口", ""})
+    {
+        edit->setText(bad);
+        w.link->click();
+        w.stop->click();
+        VERIFY(f.snapshot().state == S::Disconnected && !f.sim->opens() && same());
+    }
+    result = {true, {{"COM7", "中文串口"}}, {}};
+    combo->showPopup();
+    combo->hidePopup();
+    VERIFY(edit->text().isEmpty() && combo->itemText(0) == "COM7 · 中文串口");
+    combo->setCurrentIndex(0);
+    VERIFY(edit->text() == "COM7" && w.motor->error->isHidden() && w.evaluations_ == n && same());
+    w.offline->click();
+    VERIFY(same() && ConfigStore::load(path).port == "COM7");
+    n = w.evaluations_;
+    edit->setCursorPosition(2);
+    result.ports.clear();
+    w.triggerDeviceChangeForTest();
+    until([&] { return log().contains("串口已拔出：COM7"); });
+    VERIFY(edit->text() == "COM7" && edit->cursorPosition() == 2 && !combo->count());
+    VERIFY(w.param->text().contains("已保存") && n == w.evaluations_ && same());
+    edit->clear();
+    w.motor->total->clear();
+    VERIFY(w.motor->error->text().contains("串口") && w.motor->error->text().contains("总数"));
+    edit->setText(" com12 ");
+    VERIFY(!w.motor->error->text().contains("串口") && w.motor->error->text().contains("总数"));
+    w.motor->total->setText("5");
+    w.offline->click();
+    VERIFY(ConfigStore::load(path).port == "COM12");
+    w.stop->click();
+    f.wait(S::Disconnected);
+    VERIFY(f.sent(0x23) == 1 && f.snapshot().port == "COM12");
+    f.connectBoard();
+    VERIFY(!combo->isEnabled() && f.sim->port() == "COM12");
+    out << "C1 popup + debounce COM9=1, errors and viewport PASS" << Qt::endl;
+}
+
+void liveForm(QString path, QTextStream &out)
+{
+    Fixture f(path, false);
+    auto &w = f.w;
+    w.resize(1060, 660);
+    pump();
+    auto idle = w.snapshotCalls_;
+    waitMs(210);
+    VERIFY(w.snapshotCalls_ == idle);
+    auto n = w.evaluations_;
+    auto total = w.motor->total;
+    for (auto text : {"1", "12", "123"})
+        total->setText(text);
+    VERIFY(n == w.evaluations_ && w.param->text().contains("已修改"));
+    waitMs(170);
+    VERIFY(w.evaluations_ == n + 1 && w.motor->summary->text().contains("123"));
+    total->setText("9");
+    w.offline->click();
+    VERIFY(ConfigStore::load(path).motor.totalSteps == 9);
+    waitMs(170);
+    VERIFY(w.evaluations_ == n + 2);
+    w.motor->direction->click();
+    w.daq->click();
+    VERIFY(w.evaluations_ == n + 4 && !w.table->fields[5][0]->isEnabled());
+    w.daq->click();
+    auto &fields = w.table->fields;
+    fields[1][2]->setText("0.01");
+    fields[2][2]->setText("0.01");
+    VERIFY(fields[2][2]->toolTip().contains("0.02 μs (1 ticks)"));
+    fields[1][2]->setText("0.03");
+    VERIFY(fields[2][2]->toolTip().contains("2 ticks"));
+    fields[2][2]->setText("-0.03");
+    VERIFY(fields[2][2]->toolTip().contains("(0 ticks)"));
+    fields[1][2]->clear();
+    VERIFY(fields[2][2]->toolTip().contains("请输入"));
+    fields[1][2]->setText("0");
+    fields[2][2]->setText("100");
+    w.motor->steps->setText("2");
+    VERIFY(fields[0][0]->toolTip().contains("基准周期 100 ms") && fields[0][0]->toolTip().contains("STEP 间隔 50 ms"));
+    fields[0][0]->setText("0");
+    fields[0][1]->setText("bad");
+    VERIFY(fields[0][0]->toolTip().contains("请输入") && fields[0][1]->toolTip().contains("请输入"));
+    fields[0][0]->setText("10");
+    fields[0][1]->setText("10");
+    VERIFY(fields[0][1]->toolTip().contains("500 ticks"));
+    w.motor->steps->setText("1");
+    f.connectBoard();
+    auto area = w.findChild<QScrollArea *>("paramScroll");
+    VERIFY(area);
+    auto bar = area->verticalScrollBar();
+    auto visibleError = [&] {
+        auto label = w.motor->error;
+        return label->isVisible() && area->viewport()->rect().contains(
+            QRect(label->mapTo(area->viewport(), QPoint()), label->size()));
+    };
+    for (auto button : {w.offline, w.start})
+    {
+        bar->setValue(0);
+        total->setText(button == w.start ? "x" : "-");
+        waitMs(170);
+        VERIFY(!bar->value() && !visibleError() && w.motor->error->isVisible());
+        VERIFY(w.motor->error->mapTo(area->viewport(), QPoint()).y() >= area->viewport()->height());
+        button->click();
+        pump();
+        VERIFY(visibleError() && !f.sent(0x21));
+    }
+    total->setText("5");
+    w.warmup->click();
+    w.laser2->click();
+    fields[3][2]->setText("25000");
+    w.offline->click();
+    VERIFY(w.motor->summary->text().contains("最早一路"));
+    w.laser1->click();
+    fields[3][2]->setText("500000");
+    fields[3][0]->setText("1");
+    fields[4][0]->setText("1");
+    total->setText("10");
+    w.seconds->setText("0.1");
+    w.offline->click();
+    auto summary = w.motor->summary->text();
+    VERIFY(summary.contains("实际等待 0.100 s") && summary.contains("B = 0.600 s") && !summary.contains("向上对齐"));
+    w.seconds->setText("0.100000001");
+    w.offline->click();
+    VERIFY(w.motor->summary->text().contains("向上对齐"));
+    w.laser1->click();
+    w.laser2->click();
+    fields[3][2]->setText("0");
+    for (auto &row : fields)
+        row[0]->setText("20");
+    w.seconds->setText("5");
+    auto table = w.findChild<QTableWidget *>("statusTable");
+    auto phase = w.findChild<QLabel *>("lblPhase");
+    VERIFY(table->columnCount() == 4 && table->item(5, 0)->text() == "DAQ_SYNC");
+    for (bool heated : {true, false})
+    {
+        if (!heated)
+            w.warmup->click();
+        total->setText(heated ? "5" : "0");
+        n = w.evaluations_;
+        w.start->click();
+        f.wait(S::Running);
+        auto runs = w.phaseRefreshCalls_, snapshots = w.snapshotCalls_, revision = f.snapshot().revision;
+        waitMs(225);
+        VERIFY(w.evaluations_ == n + 1 && w.phaseRefreshCalls_ > runs);
+        VERIFY(w.snapshotCalls_ - snapshots <= f.snapshot().revision - revision);
+        VERIFY(ConfigStore::load(path).motor.totalSteps == (heated ? 5u : 0u));
+        VERIFY(table->item(3, 3)->text() == "未启用");
+        if (heated)
+        {
+            VERIFY(table->item(1, 3)->text() == "105" && table->item(5, 3)->text() == "5");
+            VERIFY(phase->text().contains("估算剩余"));
+            auto s = f.snapshot();
+            s.runOrigin = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+            w.status->refreshPhase(s);
+            VERIFY(phase->text().contains("已运行 0.00 s / 预计 0.25 s"));
+        }
+        else
+            VERIFY(table->item(5, 3)->text() == "连续 (∞)" && phase->text().contains("连续") && !phase->text().contains("预计"));
+        w.stop->click();
+        f.wait(S::ConnectedIdle);
+    }
+    w.link->click();
+    f.wait(S::Disconnected);
+    f.sim->setStatus({2, 0, false, 99, {}});
+    w.link->click();
+    f.wait(S::Running);
+    VERIFY(table->item(5, 3)->text() == "—" && !phase->text().contains("已运行") && !phase->text().contains("预计"));
+    out << "P1-1 idle snapshots=0, non-fast debounce, phase, scroll, plan, P2-7 PASS" << Qt::endl;
+}
+
+void chartTools(QTextStream &out)
+{
+    TimingChart chart;
+    chart.resize(765, 480);
+    chart.show();
+    auto c = ControlConfig::makeDefault();
+    c.motor.totalSteps = 0;
+    c.channels[0].frequencyHz = .02;
+    c.warmup = {true, 100};
+    auto p = Paf8Protocol::compile(c, 1);
+    chart.setPlan(p);
+    pump();
+    chart.jumpWarmupBoundary();
+    VERIFY(chart.windowSpan() == 5000000000ULL && chart.windowStart() == 2500000000ULL);
+    chart.jumpFirstCycle();
+    VERIFY(!chart.windowStart() && chart.windowSpan() == 2500000000ULL);
+    chart.jumpOverview();
+    VERIFY(chart.windowSpan() == 15000000000ULL);
+    auto plot = chart.plotRect();
+    auto move = [&](QPoint pos) {
+        QMouseEvent event(QEvent::MouseMove, pos, chart.mapToGlobal(pos), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&chart, &event);
+    };
+    ChartTestAccess::window(chart, INT64_MAX - 600, 600);
+    move(plot.topRight());
+    VERIFY(chart.hoverText().contains(QString::number(INT64_MAX - 1) + " ticks"));
+    chart.grab();
+    move({10, 50});
+    VERIFY(chart.hoverText().isEmpty());
+    for (auto start : {50, 50000, 50000000})
+    {
+        ChartTestAccess::window(chart, start, 600);
+        move(plot.topLeft());
+        VERIFY(chart.hoverText().contains(start == 50 ? "1.00 μs" : start == 50000 ? "1.000 ms" : "1.000000 s"));
+    }
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(&chart, &leave);
+    VERIFY(chart.hoverText().isEmpty());
+    move(plot.center());
+    QMouseEvent press(QEvent::MouseButtonPress, plot.center(), chart.mapToGlobal(plot.center()),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&chart, &press);
+    VERIFY(chart.hoverText().isEmpty());
+    chart.setPlan(std::nullopt);
+    move(plot.center());
+    VERIFY(chart.hoverText().isEmpty());
+    c.warmup.enabled = false;
+    chart.setPlan(Paf8Protocol::compile(c, 1));
+    bool disabled = false;
+    QTimer::singleShot(0, &chart, [&] {
+        if (auto menu = chart.findChild<QMenu *>())
+        {
+            disabled = menu->actions().size() == 3 && !menu->actions().last()->isEnabled();
+            menu->close();
+        }
+    });
+    QContextMenuEvent menu(QContextMenuEvent::Mouse, plot.center(), chart.mapToGlobal(plot.center()));
+    QApplication::sendEvent(&chart, &menu);
+    VERIFY(disabled);
+    out << "P2-5 64-bit jumps, cursor, menu PASS" << Qt::endl;
+}
+
+void densePixels(QTextStream &out)
+{
+    TimingChart chart;
+    chart.resize(565, 480);
+    chart.show();
+    // Reference the original per-column raster using an independent explicit edge list.
+    for (int mode = 0; mode < 5; ++mode)
+    {
+        Compiled plan;
+        // In mode 2 each pixel spans 1.5 periods. Alternate columns contain a subpixel rise.
+        uint64_t interval = mode == 2 ? 90 : 100;
+        plan.sequenceEnd = interval * 400;
+        plan.groups = 1;
+        plan.groupSize = mode == 4 ? 12 : 1;
+        plan.cycleTicks = mode == 4 ? 350 : 10;
+        plan.baseCycleTicks = plan.cycleTicks;
+        int g = mode == 4 ? 0 : 7;
+        auto &pulse = plan.pulses[g];
+        pulse.period = mode == 2 ? 60 : mode == 3 ? 50 : 10;
+        pulse.width = mode == 2 ? 31 : 1;
+        pulse.delay = mode == 0 || mode == 1 ? 1 : 0;
+        pulse.count = mode == 3 ? 501 : 0;
+        pulse.activeLow = mode == 1 || mode == 4;
+        chart.setPlan(plan);
+        pump();
+        auto row = chart.rowGeometry(g ? 6 : 0);
+        auto edges = chart.visibleEdges(g);
+        int w = row.width(), left = row.left();
+        VERIFY(w == 400 && edges.size() > size_t(w));
+        int high = row.top() + row.height() / 4, low = row.top() + row.height() * 3 / 4;
+        int idle = pulse.activeLow ? high : low, active = pulse.activeLow ? low : high;
+        QColor ink(g ? "#2653b5" : "#006dc2");
+        QImage expected(chart.size(), QImage::Format_ARGB32_Premultiplied), actual = expected;
+        expected.fill(Qt::white);
+        QPainter ref(&expected);
+        ref.setPen(QPen(ink, 1.6));
+        int previous = idle, originalCalls = 0;
+        for (int x = 0; x < w; ++x)
+        {
+            uint64_t begin = x * interval, end = begin + interval;
+            auto it = std::lower_bound(edges.begin(), edges.end(), begin);
+            bool started = it != edges.begin() && *(it - 1) + pulse.width > begin;
+            auto rise = it == edges.end() ? UINT64_MAX : *it;
+            int level = started || rise == begin ? active : idle;
+            if (level != previous || (rise > begin && rise < end))
+            {
+                ref.drawLine(left + x, high, left + x, low);
+                ++originalCalls;
+            }
+            ref.drawLine(left + x, level, left + x + 1, level);
+            ++originalCalls;
+            previous = level;
+        }
+        ref.end();
+        QElapsedTimer timer;
+        timer.start();
+        for (int i = 0; i < 10; ++i)
+            chart.render(&actual);
+        auto elapsed = timer.nsecsElapsed();
+        auto stats = chart.lastPaintStats();
+        out << "dense mode=" << mode << " 10 frames ns=" << elapsed << " drawCallCount=" << stats.drawCallCount
+            << " bandRectCount=" << stats.bandRectCount << " lineCount=" << stats.lineCount
+            << " original=" << originalCalls << Qt::endl;
+        VERIFY(stats.drawCallCount > 0 && stats.drawCallCount < originalCalls);
+        if (mode == 2)
+            VERIFY(stats.lineCount == 200 && stats.drawCallCount == 2);
+        if (mode < 2)
+            VERIFY(stats.bandRectCount == 1 && stats.drawCallCount == 2);
+        for (int y = row.top(); y <= row.bottom(); ++y)
+            for (int x = left - 2; x <= left + w + 2; ++x)
+                if ((expected.pixelColor(x, y) == ink) != (actual.pixelColor(x, y) == ink))
+                {
+                    out << "mismatch x=" << x - left << " y=" << y - high << " expected="
+                        << expected.pixelColor(x, y).name() << " got=" << actual.pixelColor(x, y).name() << Qt::endl;
+                    VERIFY(false);
+                }
+    }
+    out << "P1-3 dense pixels PASS" << Qt::endl;
+}
+
 void tests(QString path, QTextStream &out)
 {
     QTemporaryDir temp;
     VERIFY(temp.isValid());
+    densePixels(out);
+    chartTools(out);
+    portChanges(temp.filePath("ports.json"), out);
+    liveForm(temp.filePath("live.json"), out);
     refinements(temp.filePath("refinements.json"), out);
     enhancements(temp, out);
     auto fresh = [&] { return temp.filePath(QString::number(QDateTime::currentMSecsSinceEpoch()) + ".json"); };
@@ -531,7 +896,7 @@ void tests(QString path, QTextStream &out)
     e->setText("14");
     {
         const auto ro = qEnvironmentVariable("PAF8_TEST_READONLY");
-        Fixture bad(ro.isEmpty() ? temp.path() + "/blocked.json" : ro + "/config.json");
+        Fixture bad(ro.isEmpty() ? temp.path() + "/blocked.json" : ro + "/config.json", false);
         bad.connectBoard();
         if (ro.isEmpty())
             VERIFY(QDir().mkdir(temp.path() + "/blocked.json"));
@@ -687,7 +1052,7 @@ void tests(QString path, QTextStream &out)
         VERIFY(w.size() == QSize(1060, 660) && w.stop->visibleRegion().boundingRect() == w.stop->rect());
     }
     VERIFY(w.tabs->count() == 3 && table->rowCount() == 6 && t->rowCount() == 6 && t->columnCount() == 6);
-    VERIFY(!w.findChild<QComboBox *>() && w.log->maximumBlockCount() == 500 && w.log->isReadOnly());
+    VERIFY(w.findChildren<QComboBox *>().size() == 1 && w.findChild<QComboBox *>("portCombo") == w.portCombo && w.log->maximumBlockCount() == 500 && w.log->isReadOnly());
     for (auto b : w.findChildren<QPushButton *>())
         VERIFY(!QStringList({"测试 10 步", "保存参数", "急停 FPGA"}).contains(b->text()));
     VERIFY(formatAppWindowTitle(QStringLiteral("1.0.0"), QStringLiteral("abcdef1234567"), false) ==

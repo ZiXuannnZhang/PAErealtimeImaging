@@ -28,7 +28,7 @@ struct Compiled
     std::array<Pulse, 8> pulses{};
     uint32_t cycleTicks = 0, groupSize = 0, groupGap = 0, runId = 0;
     uint64_t sequenceEnd = 0, scanDuration = 0, groups = 0;
-    uint64_t warmupBoundaryTicks = 0, laserRefTick = 0;
+    uint64_t warmupBoundaryTicks = 0, laserRefTick = 0, warmupRequestedTicks = 0;
     uint32_t baseCycleTicks = 0;
     bool hasMotor = true, hasDaq = false, hasLaser = false, asyncRates = false;
     bool requiresV68() const { return !hasMotor; }

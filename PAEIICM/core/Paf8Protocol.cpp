@@ -104,7 +104,6 @@ Compiled compile(ControlConfig c, uint32_t id)
     for (int q : {4, 6})
         if (a[q].period)
         {
-            out.laserRefTick = std::max(out.laserRefTick, a[q].delay);
             if (!sw.motor && !sw.daq && (!out.baseCycleTicks || a[q].period < out.baseCycleTicks))
                 out.baseCycleTicks = a[q].period;
         }
@@ -118,8 +117,12 @@ Compiled compile(ControlConfig c, uint32_t id)
     {
         double w = c.warmup.seconds;
         require(std::isfinite(w) && w > 0 && w <= 3600, "预热时间须大于 0 且不超过 3600 s");
-        // First Q fits uint32 and W <= 180 billion ticks, including alignment headroom.
-        uint64_t minimum = out.laserRefTick + std::max<uint64_t>(1, uint64_t(std::ceil(w * kClockHz)));
+        // First active laser CLK fits uint32. W <= 180 billion ticks leaves alignment headroom.
+        out.laserRefTick = a[3].period ? a[3].delay : a[5].delay;
+        if (a[5].period)
+            out.laserRefTick = std::min(out.laserRefTick, a[5].delay);
+        out.warmupRequestedTicks = std::max<uint64_t>(1, uint64_t(std::ceil(w * kClockHz)));
+        uint64_t minimum = out.laserRefTick + out.warmupRequestedTicks;
         B = ((minimum + base - 1) / base) * base;
         for (int g : {0, 7})
             if (a[g].period)
