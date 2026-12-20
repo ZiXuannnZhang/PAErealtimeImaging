@@ -1,0 +1,894 @@
+#include "FpgaController.h"
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+
+using namespace paf8;
+using namespace std::chrono_literals;
+using State = ControllerState;
+using Clock = std::chrono::steady_clock;
+using Paf8Protocol::compile;
+
+namespace
+{
+#define REQUIRE(expr)                                                                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(expr))                                                                                                   \
+            throw std::runtime_error(std::string("line ") + std::to_string(__LINE__) + ": " #expr);                    \
+    } while (false)
+
+template <class F> void eventually(F ready, int line)
+{
+    auto deadline = Clock::now() + 5s;
+    while (!ready())
+    {
+        if (Clock::now() > deadline)
+            throw std::runtime_error("timeout at line " + std::to_string(line));
+        std::this_thread::sleep_for(2ms);
+    }
+}
+#define WAIT(expr) eventually([&] { return (expr); }, __LINE__)
+
+template <class F> void mustFail(F operation)
+{
+    try
+    {
+        operation();
+    }
+    catch (const std::exception &error)
+    {
+        REQUIRE(*error.what());
+        return;
+    }
+    throw std::runtime_error("invalid input was accepted");
+}
+
+ControlConfig golden()
+{
+    ControlConfig c;
+    c.switches.laser = false;
+    c.motor = {4, 5, true};
+    c.channels[0] = {false, 500000, .06, .04};
+    c.channels[7] = {false, 500000, .10, .20};
+    return c;
+}
+
+struct Rig
+{
+    std::shared_ptr<SimulatedPaf8Firmware> board = std::make_shared<SimulatedPaf8Firmware>();
+    explicit Rig(int poll = 50) : ctl(board, poll, 150) {}
+    FpgaController ctl;
+    State state()
+    {
+        return ctl.snapshot().state;
+    }
+    void connect(State target = State::ConnectedIdle)
+    {
+        REQUIRE(ctl.connectAsync("COM3"));
+        WAIT(state() == target);
+    }
+    void start(Compiled plan = compile(golden(), 42))
+    {
+        REQUIRE(ctl.startRun(plan));
+        WAIT(state() == State::Running);
+    }
+    int sent(int cmd)
+    {
+        auto frames = board->frames();
+        return std::count_if(frames.begin(), frames.end(), [cmd](const Bytes &f) { return f.at(1) == cmd; });
+    }
+};
+
+void finalFrame()
+{
+    Rig r(1000);
+    r.connect();
+    r.start();
+    auto s = r.board->status();
+    s.counts[7] = 412;
+    r.board->setStatus(s);
+    WAIT(r.ctl.snapshot().report && r.ctl.snapshot().report->counts[7] == 412);
+    const auto before = r.ctl.snapshot();
+    const auto polls = r.sent(0x24);
+    s.counts[7] = 421;
+    r.board->setStatus(s);
+    REQUIRE(r.ctl.stopRun());
+    WAIT(r.state() == State::ConnectedIdle);
+    const auto v = r.ctl.snapshot();
+    const auto frames = r.board->frames();
+    REQUIRE(r.sent(0x24) == polls + 1 && frames.at(frames.size() - 2)[1] == 0x23);
+    REQUIRE(v.report && !v.stale && v.report->state == 0 && v.report->runId == 42);
+    REQUIRE(v.receivedAt > before.receivedAt && v.report->counts[7] == 421);
+    REQUIRE(Paf8Protocol::check(0x24, v.raw).counts[7] == 421);
+    WAIT(r.sent(0x24) > polls + 1);
+    REQUIRE(r.ctl.snapshot().raw == v.raw);
+}
+
+void stopBoundaries()
+{
+    for (int cmd : {0x21, 0x25, 0x22})
+    {
+        Rig r(1000);
+        r.connect();
+        r.start();
+        REQUIRE(!r.ctl.snapshot().report);
+        auto s = r.board->status();
+        s.counts[7] = 421;
+        r.board->setStatus(s);
+        REQUIRE(r.ctl.stopRun());
+        WAIT(r.state() == State::ConnectedIdle);
+        REQUIRE(r.ctl.snapshot().report && r.ctl.snapshot().report->counts[7] == 421);
+        const int before = r.sent(cmd);
+        r.board->delayNext(cmd, 850);
+        REQUIRE(r.ctl.startRun(compile(golden(), 43)));
+        WAIT(r.sent(cmd) > before);
+        s = r.board->status();
+        REQUIRE(s.runId == 43 && r.state() == State::Starting);
+        s.counts[7] = 421; // Even a matching final runId is insufficient.
+        r.board->setStatus(s);
+        REQUIRE(r.ctl.stopRun());
+        WAIT(r.state() == State::ConnectedIdle);
+        auto v = r.ctl.snapshot();
+        REQUIRE(!v.report && v.raw.empty() && v.message.find("最终计数未确认") != std::string::npos);
+    }
+    for (int mode = 0; mode < 6; ++mode)
+    {
+        Rig r(1000);
+        Status s{2, 0, false, 42, {}};
+        s.counts[7] = 88;
+        r.board->setStatus(s);
+        r.connect(State::Running);
+        s.counts[7] = 999;
+        if (mode == 0) ++s.runId;
+        if (mode == 1) r.board->shortenNext(0x24);
+        if (mode == 2) r.board->rejectNext(0x23, 4);
+        r.board->setStatus(s);
+        auto intent = mode == 3 ? StopIntent::DisconnectAfter :
+                      mode == 4 ? StopIntent::CloseAppAfter : StopIntent::KeepConnected;
+        REQUIRE(r.ctl.stopRun(intent));
+        bool disconnected = mode == 1 || mode == 3 || mode == 4;
+        WAIT(r.state() == (disconnected ? State::Disconnected : State::ConnectedIdle));
+        auto v = r.ctl.snapshot();
+        REQUIRE(v.report && v.report->counts[7] == (mode <= 1 ? 88u : 999u));
+        REQUIRE(v.stale == disconnected && v.closeReady == (mode == 4));
+        if (mode <= 1) REQUIRE(v.message.find("停机终值未确认") != std::string::npos);
+        if (mode == 1 || mode == 2) REQUIRE(r.sent(0x23) == 2);
+    }
+    Rig done;
+    done.connect();
+    done.start();
+    done.board->advance(10000);
+    WAIT(done.state() == State::ConnectedIdle);
+    auto raw = done.ctl.snapshot().raw;
+    REQUIRE(Paf8Protocol::check(0x24, raw).state == 3 && done.ctl.stopRun());
+    WAIT(done.state() == State::ConnectedIdle);
+    REQUIRE(done.ctl.snapshot().raw == raw);
+}
+
+void buzzer()
+{
+    Rig r(1000);
+    r.ctl.setBuzzerAlertOnly(true);
+    r.connect();
+    WAIT(r.ctl.snapshot().buzzerMessage.find("v6.8") != std::string::npos);
+    REQUIRE(!r.sent(0x27));
+    REQUIRE(r.ctl.stopRun(StopIntent::DisconnectAfter));
+    WAIT(r.state() == State::Disconnected);
+    r.board->minorVersion = 8;
+    r.connect();
+    WAIT(r.sent(0x27) == 1);
+    REQUIRE(r.board->frames().back() == Paf8Protocol::frame(0x27, {1}));
+    r.start();
+    WAIT(r.ctl.snapshot().report);
+    auto raw = r.ctl.snapshot().raw;
+    r.board->delayNext(0x27, 150);
+    r.ctl.setBuzzerAlertOnly(false);
+    WAIT(r.sent(0x27) == 2);
+    for (int i = 0; i < 21; ++i) r.ctl.setBuzzerAlertOnly(i % 2 == 0);
+    WAIT(r.sent(0x27) == 3);
+    REQUIRE(r.board->frames().back() == Paf8Protocol::frame(0x27, {1}));
+    REQUIRE(r.ctl.snapshot().raw == raw);
+    r.board->rejectNext(0x27, 1);
+    r.ctl.setBuzzerAlertOnly(false);
+    WAIT(r.ctl.snapshot().buzzerMessage.find("未确认") != std::string::npos);
+    REQUIRE(r.state() == State::Running && r.sent(0x23) == 1 && r.ctl.snapshot().raw == raw && r.board->buzzerAlertOnly);
+    r.ctl.setBuzzerAlertOnly(false);
+    WAIT(r.sent(0x27) == 5 && !r.board->buzzerAlertOnly);
+    REQUIRE(r.state() == State::Running && r.ctl.snapshot().raw == raw);
+    r.board->rejectNext(0x27, 3);
+    r.ctl.setBuzzerAlertOnly(true);
+    WAIT(r.ctl.snapshot().buzzerMessage.find("不支持") != std::string::npos);
+    REQUIRE(r.state() == State::Running && r.sent(0x23) == 1 && r.ctl.snapshot().raw == raw);
+    const auto latchedRev = r.ctl.snapshot().buzzerRevision;
+    r.ctl.setBuzzerAlertOnly(false);
+    WAIT(r.ctl.snapshot().buzzerRevision > latchedRev);
+    REQUIRE(r.sent(0x27) == 6 && r.ctl.snapshot().buzzerMessage.find("不支持") != std::string::npos);
+    REQUIRE(r.ctl.stopRun(StopIntent::DisconnectAfter));
+    WAIT(r.state() == State::Disconnected);
+    r.connect();
+    WAIT(r.sent(0x27) == 7);
+    r.start();
+    r.board->delayNext(0x27, 880);
+    r.ctl.setBuzzerAlertOnly(true);
+    WAIT(r.sent(0x27) == 8);
+    auto t = Clock::now();
+    REQUIRE(r.ctl.stopRun());
+    WAIT(r.state() == State::ConnectedIdle);
+    REQUIRE(r.board->lastStop() - t < 500ms);
+
+    Rig optional(1000);
+    optional.board->minorVersion = 8;
+    optional.connect();
+    WAIT(optional.ctl.snapshot().buzzerRevision == 1);
+    optional.start();
+    optional.board->shortenNext(0x27);
+    optional.ctl.setBuzzerAlertOnly(true);
+    WAIT(optional.ctl.snapshot().buzzerMessage.find("未确认") != std::string::npos);
+    REQUIRE(optional.state() == State::Running && !optional.sent(0x23));
+    optional.board->dropNext(0x27);
+    optional.ctl.setBuzzerAlertOnly(false);
+    WAIT(optional.state() == State::ConnectedIdle);
+    REQUIRE(optional.sent(0x23) == 1 && !optional.ctl.snapshot().report);
+
+    Rig busy(50);
+    busy.board->minorVersion = 8;
+    busy.board->setStatus({2, 0, false, 66, {}});
+    busy.connect(State::Running);
+    WAIT(busy.sent(0x27) == 1);
+    const auto deadline = Clock::now() + 1s;
+    for (int i = 0; busy.sent(0x24) < 3 && Clock::now() < deadline; ++i)
+    {
+        busy.ctl.setBuzzerAlertOnly(i % 2 == 0);
+        std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(busy.sent(0x24) >= 3 && busy.state() == State::Running);
+    REQUIRE(busy.ctl.stopRun());
+    WAIT(busy.state() == State::ConnectedIdle);
+}
+
+void handshake()
+{
+    for (int fault = 0; fault < 3; ++fault)
+    {
+        Rig r;
+        if (fault == 0)
+            r.board->busy = true;
+        if (fault == 1)
+            r.board->wrongVersion = true;
+        if (fault == 2)
+            r.board->shortenNext(0x24);
+        r.connect(State::Disconnected);
+        REQUIRE(!r.board->isOpen());
+        REQUIRE(r.ctl.snapshot().message.find("COM3") != std::string::npos);
+    }
+    Rig slow;
+    slow.board->delayNext(0x20, 180);
+    REQUIRE(slow.ctl.connectAsync("COM3"));
+    WAIT(slow.sent(0x20) == 1);
+    REQUIRE(slow.state() == State::Connecting);
+    REQUIRE(!slow.ctl.connectAsync("COM4"));
+    REQUIRE(slow.ctl.stopRun(StopIntent::CloseAppAfter));
+    WAIT(slow.ctl.snapshot().closeReady);
+    std::this_thread::sleep_for(220ms);
+    REQUIRE(slow.state() == State::Disconnected && !slow.board->isOpen());
+
+    Rig abortConnect;
+    abortConnect.board->delayNext(0x20, 300);
+    REQUIRE(abortConnect.ctl.connectAsync("COM3"));
+    WAIT(abortConnect.sent(0x20) == 1);
+    REQUIRE(abortConnect.state() == State::Connecting);
+    abortConnect.board->offline = true;
+    REQUIRE(abortConnect.ctl.stopRun(StopIntent::KeepConnected));
+    WAIT(abortConnect.state() == State::Disconnected);
+    std::this_thread::sleep_for(100ms);
+    REQUIRE(abortConnect.state() == State::Disconnected && !abortConnect.board->isOpen() &&
+            abortConnect.sent(0x23) == 0);
+
+    Rig r;
+    r.connect();
+    REQUIRE(r.ctl.stopRun(StopIntent::DisconnectAfter));
+    WAIT(r.state() == State::Disconnected);
+    REQUIRE(!r.board->isOpen());
+    r.connect();
+    r.board->offline = true;
+    WAIT(r.state() == State::Disconnected);
+    REQUIRE(!r.board->isOpen());
+}
+
+void frequencies()
+{
+    auto c = ControlConfig::makeDefault();
+    c.channels[0].frequencyHz = 20;
+    c.channels[7].frequencyHz = 25;
+    c.channels[4].frequencyHz = 100;
+    c.switches.laser2 = true;
+    c.channels[6].frequencyHz = 200;
+    auto expect = [&](unsigned motor, unsigned daq) {
+        auto p = compile(c, 1);
+        REQUIRE(p.cycleTicks == motor && p.pulses[7].period == daq);
+        REQUIRE(p.pulses[3].period == 5000000 && p.pulses[5].period == 5000000);
+    };
+    expect(2500000, 2000000);
+    c.channels[4].frequencyHz = 300;
+    expect(2500000, 2000000);
+}
+
+void vectorTest()
+{
+    // Hand-derived sparse payloads, including zero padding and disabled slots.
+    Bytes config(251), aux(13), motion(62);
+    config[0] = 0x81;
+    config[1] = 1;
+    config[3] = aux[0] = motion[0] = 42;
+    config[7] = 2;
+    config[11] = 25;
+    config[15] = 3;
+    config[19] = 2;
+    config[23] = 5;
+    config[123] = 100;
+    config[127] = 5;
+    config[131] = 10;
+    config[135] = 2;
+    for (int i : {143, 155, 171, 183, 199, 211, 227, 239})
+        config[i] = 1;
+    motion[4] = 255;
+    motion[17] = 1;
+    motion[38] = 103;
+    motion[46] = 200;
+    motion[54] = 4;
+    motion[58] = 22;
+    auto p = compile(golden(), 42);
+    REQUIRE(p.config == config && p.aux == aux && p.motion == motion);
+    REQUIRE(p.pulses[0].period == 25 && p.groupSize == 4 && p.groupGap == 22);
+    REQUIRE(p.sequenceEnd == 200 && p.scanDuration == 103);
+    Rig r;
+    r.connect();
+    r.start(p);
+    r.board->advance(200);
+    WAIT(r.state() == State::ConnectedIdle);
+    auto verify = [&](int g, std::vector<uint64_t> expected) {
+        REQUIRE(p.pulses[g].count == expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            REQUIRE(p.edge(g, i) == expected[i]);
+        REQUIRE(r.board->edges(g) == expected);
+        auto report = r.ctl.snapshot().report;
+        REQUIRE(report && report->state == 3 && report->counts[g] == expected.size());
+    };
+    verify(0, {2, 27, 52, 77, 102});
+    verify(7, {10, 110});
+    std::cout << "STEP=2,27,52,77,102 DAQ=10,110 end=200 gap=22 duration=103 counts=5/2\n";
+}
+
+void continuous()
+{
+    auto c = golden();
+    c.motor.totalSteps = 0;
+    auto p = compile(c, 40);
+    REQUIRE(p.pulses[0].count == 0 && p.pulses[7].count == 0);
+    Rig r;
+    r.connect();
+    r.start(p);
+    r.board->advance(420);
+    auto s = r.board->status();
+    REQUIRE(s.state == 2 && s.counts[0] == 17 && s.counts[7] == 5);
+    s.counts[0] = UINT32_MAX;
+    r.board->setStatus(s);
+    WAIT(r.ctl.snapshot().report && r.ctl.snapshot().report->counts[0] == UINT32_MAX);
+    REQUIRE(r.state() == State::Running);
+    REQUIRE(r.ctl.stopRun());
+    WAIT(r.state() == State::ConnectedIdle);
+    r.start();
+    REQUIRE(r.ctl.stopRun(StopIntent::DisconnectAfter));
+    WAIT(r.state() == State::Disconnected);
+    REQUIRE(r.sent(0x23) == 2 && r.board->status().state == 0 && !r.board->isOpen());
+}
+
+void interruption()
+{
+    for (int cmd : {0x21, 0x26, 0x25, 0x24})
+    {
+        Rig r;
+        r.connect();
+        if (cmd == 0x24)
+            r.start();
+        auto before = r.sent(cmd);
+        r.board->delayNext(cmd, 880);
+        if (cmd != 0x24)
+            REQUIRE(r.ctl.startRun(compile(golden(), 42)));
+        WAIT(r.sent(cmd) > before);
+        auto t = Clock::now();
+        REQUIRE(r.ctl.stopRun());
+        WAIT(r.state() == State::ConnectedIdle);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(r.board->lastStop() - t).count();
+        std::cout << "interrupt cmd=" << cmd << " STOP latency=" << ms << " ms\n";
+        REQUIRE(ms >= 0 && ms < 500);
+        REQUIRE(r.sent(0x22) == (cmd == 0x24 ? 1 : 0));
+        REQUIRE(r.sent(0x23) == 1 && r.board->status().state == 0);
+    }
+    Rig dropped;
+    dropped.connect();
+    dropped.board->dropNext(0x22);
+    dropped.board->dropNext(0x23);
+    REQUIRE(dropped.ctl.startRun(compile(golden(), 42)));
+    WAIT(dropped.state() == State::ConnectedIdle);
+    REQUIRE(!dropped.ctl.snapshot().report && dropped.ctl.snapshot().message.find("本轮启动未确认") != std::string::npos);
+    REQUIRE(dropped.sent(0x22) == 1 && dropped.sent(0x23) == 1);
+    REQUIRE(dropped.board->status().state == 0 && dropped.sent(0x24) >= 4);
+    Rig reject;
+    reject.connect();
+    reject.board->rejectNext(0x25, 7);
+    REQUIRE(reject.ctl.startRun(compile(golden(), 42)));
+    WAIT(reject.state() == State::ConnectedIdle);
+    REQUIRE(reject.sent(0x22) == 0 && reject.board->status().state == 0);
+}
+
+void recovery()
+{
+    Rig armed;
+    armed.board->setStatus({1, 0, true, 9, {}});
+    armed.connect();
+    REQUIRE(armed.sent(0x23) == 1 && armed.board->status().state == 0);
+    Rig fault;
+    fault.board->setStatus({4, 1, false, 11, {}});
+    fault.connect(State::Uncertain);
+    REQUIRE(!fault.ctl.startRun(compile(golden(), 42)));
+    REQUIRE(fault.ctl.stopRun());
+    WAIT(fault.state() != State::Stopping);
+    REQUIRE(fault.board->status().state == 0 && fault.state() != State::Uncertain);
+
+    Rig r;
+    r.board->setStatus({2, 0, false, 55, {}});
+    r.connect(State::Running);
+    REQUIRE(r.ctl.snapshot().activeRunId == 55);
+    REQUIRE(!r.ctl.startRun(compile(golden(), 42)));
+    r.board->offline = true;
+    REQUIRE(r.ctl.stopRun(StopIntent::CloseAppAfter));
+    WAIT(r.state() == State::Uncertain);
+    REQUIRE(!r.ctl.snapshot().closeReady && !r.board->isOpen());
+    REQUIRE(!r.ctl.connectAsync("COM4"));
+    REQUIRE(r.ctl.snapshot().port == "COM3" && r.ctl.snapshot().activeRunId == 55);
+    r.board->offline = false;
+    REQUIRE(!r.ctl.stopRun(StopIntent::CloseAppAfter));
+    REQUIRE(r.ctl.stopRun());
+    WAIT(r.state() == State::Disconnected);
+    REQUIRE(r.board->status().state == 0 && !r.board->isOpen());
+
+    // A temporary port can open successfully while the board goes missing
+    // after receiving STOP. We must stay locked until the original port returns.
+    Rig lost;
+    lost.board->delayNext(0x23, 300);
+    REQUIRE(lost.ctl.stopRun(StopIntent::DirectUnconnected, "COM8"));
+    WAIT(lost.sent(0x23) == 1);
+    lost.board->offline = true;
+    WAIT(lost.state() == State::Uncertain);
+    REQUIRE(lost.ctl.snapshot().port == "COM8" && !lost.ctl.connectAsync("COM9"));
+    lost.board->offline = false;
+    REQUIRE(lost.ctl.stopRun());
+    WAIT(lost.state() == State::Disconnected);
+    REQUIRE(lost.board->port() == "COM8" && !lost.board->isOpen());
+
+    Rig direct;
+    direct.board->busy = true;
+    REQUIRE(direct.ctl.stopRun(StopIntent::DirectUnconnected, "COM8"));
+    WAIT(direct.state() == State::Disconnected);
+    REQUIRE(direct.sent(0x23) == 0);
+    direct.board->busy = false;
+    direct.board->setStatus({2, 0, false, 7, {}});
+    REQUIRE(direct.ctl.stopRun(StopIntent::DirectUnconnected, "COM8"));
+    WAIT(direct.state() == State::Disconnected);
+    REQUIRE(direct.sent(0x20) == 0 && direct.sent(0x23) == 1 && direct.sent(0x24) == 1);
+    REQUIRE(!direct.board->isOpen() && direct.board->status().state == 0);
+}
+
+void telemetry()
+{
+    for (int fault = 0; fault < 7; ++fault)
+    {
+        Rig r;
+        r.connect();
+        r.start();
+        Status s{2, 0, false, 42, {11, 22, 33, 44, 55, 66, 77, 88}};
+        r.board->setStatus(s);
+        WAIT(r.ctl.snapshot().report && r.ctl.snapshot().report->counts == s.counts);
+        s.counts.fill(999);
+        switch (fault)
+        {
+        case 0:
+            ++s.runId;
+            break;
+        case 1:
+            r.board->shortenNext(0x24);
+            break;
+        case 2:
+            s.state = 4;
+            break;
+        case 3:
+            s.state = 0;
+            break;
+        case 4:
+            s.state = 1;
+            break;
+        case 5:
+            s.fault = 1;
+            break;
+        case 6:
+            r.board->dropNext(0x24);
+            break;
+        }
+        if (fault != 1 && fault != 6)
+            r.board->setStatus(s);
+        WAIT(r.state() == State::ConnectedIdle);
+        auto report = r.ctl.snapshot().report;
+        REQUIRE(r.sent(0x23) == 1 && report && report->counts[7] == 88);
+        r.board->offline = true;
+        WAIT(r.state() == State::Disconnected);
+        REQUIRE(r.ctl.snapshot().stale);
+    }
+}
+
+void boundaries()
+{
+    auto invalid = [](ControlConfig c) { mustFail([&] { compile(c, 1); }); };
+    auto c = golden();
+    mustFail([&] { compile(c, 0); });
+    c.channels[0].delayUs = .019;
+    invalid(c);
+    c.channels[0].delayUs = .02;
+    c.channels[7].delayUs = 1.9;
+    REQUIRE(compile(c, 1).pulses[7].count == 2);
+    c.channels[7].delayUs = 1.92;
+    invalid(c);
+    c = golden();
+    c.channels[7].frequencyHz = 100000;
+    c.channels[7].delayUs = 4;
+    invalid(c);
+    c = golden();
+    c.motor.stepsPerCycle = 0;
+    invalid(c);
+    c.motor = {1, 4000000000u, true};
+    c.channels[0].frequencyHz = .02;
+    invalid(c);
+    c.motor.totalSteps = 1000;
+    invalid(c); // DAQ count exceeds uint32
+    c = golden();
+    c.channels[0].delayUs = .46;
+    invalid(c);
+    c.switches.motor = c.switches.daq = false;
+    invalid(c);
+    c = golden();
+    c.channels[0].widthUs = std::numeric_limits<double>::quiet_NaN();
+    invalid(c);
+    for (double badHz : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        c = ControlConfig::makeDefault();
+        c.channels[4].frequencyHz = badHz;
+        bool caughtQ = false;
+        try
+        {
+            compile(c, 1);
+        }
+        catch (const std::exception &e)
+        {
+            caughtQ = std::string(e.what()).find("激光 1 Q") != std::string::npos;
+        }
+        REQUIRE(caughtQ);
+    }
+    c = ControlConfig::makeDefault();
+    c.channels[3].delayUs = 1;
+    c.channels[4].delayUs = -2;
+    invalid(c);
+    c.channels[4].delayUs = -1;
+    REQUIRE(compile(c, 1).pulses[4].delay == 0);
+    c.switches.laser1 = false;
+    invalid(c);
+    c = golden();
+    c.channels[1].activeLow = c.channels[2].activeLow = true;
+    c.motor.clockwise = false;
+    c.channels[7].activeLow = true;
+    auto p = compile(c, 1);
+    REQUIRE(p.config[0] == 0x81 && p.config[1] == 0 && p.config[2] == 0x80);
+    c.switches.laser = true;
+    c.channels[3] = {false, 400000, .1, 0};
+    c.channels[4] = {false, 400000, .1, 1.6};
+    p = compile(c, 1);
+    REQUIRE(p.pulses[3].count == 1 && p.pulses[4].count == 1);
+    using namespace Paf8Protocol;
+    auto ack = frame(0xa0, {0x21});
+    mustFail([&] { check(0x22, ack); });
+    ack.back() ^= 1;
+    mustFail([&] { check(0x21, ack); });
+    mustFail([&] { check(0x24, {}); });
+    REQUIRE(frame(0x23) == Bytes({0x55, 0x23, 0, 0x78}));
+    SimulatedPaf8Firmware sim;
+    sim.open("COM3");
+    std::atomic<bool> cancel{false};
+    auto expectReject = [&](int cmd, const Bytes &payload) {
+        auto response = sim.exchange(frame(cmd, payload), cancel);
+        REQUIRE(response.at(1) == 0xaf && response.at(3) == cmd && response.at(4) != 0);
+        mustFail([&] { check(cmd, response); });
+    };
+    auto wire = compile(golden(), 42);
+    auto bad = wire.config;
+    bad[15] = 25;
+    expectReject(0x21, bad);
+    REQUIRE(sim.status().state == 0);
+    check(0x21, sim.exchange(frame(0x21, wire.config), cancel));
+    wire.aux[4] = 1;
+    expectReject(0x26, wire.aux);
+    wire.motion[53] = 0x80;
+    expectReject(0x25, wire.motion);
+    expectReject(0x22, wire.start);
+    REQUIRE(sim.status().state == 1);
+}
+ControlConfig heated()
+{
+    auto c = ControlConfig::makeDefault();
+    c.warmup = {true, 5};
+    c.channels[4].delayUs = 0;
+    c.motor.totalSteps = 5;
+    return c;
+}
+
+void versions()
+{
+    Rig r;
+    auto c = heated();
+    for (int version : {7, 8, 7})
+    {
+        r.board->minorVersion = version;
+        r.connect();
+        REQUIRE(r.ctl.snapshot().firmwareMinor == version);
+        c.switches.motor = true;
+        r.start(compile(c, 17));
+        REQUIRE(r.ctl.stopRun());
+        WAIT(r.state() == State::ConnectedIdle);
+        c.switches.motor = false;
+        auto p = compile(c, 18);
+        REQUIRE(p.motion.size() == 54 && !p.config[1] && p.motion[37] == 255 && p.motion[4] == 255);
+        int before = r.sent(0x21);
+        if (version == 7)
+        {
+            REQUIRE(!r.ctl.startRun(p) && r.sent(0x21) == before);
+            REQUIRE(r.ctl.snapshot().message.find("BOOT.bin") != std::string::npos);
+        }
+        else
+            r.start(p);
+        REQUIRE(r.ctl.stopRun(StopIntent::DisconnectAfter));
+        WAIT(r.state() == State::Disconnected);
+        REQUIRE(!r.ctl.snapshot().firmwareMinor);
+    }
+    REQUIRE(r.sent(0x20) == 3);
+}
+
+struct Wire
+{
+    SimulatedPaf8Firmware board;
+    Wire()
+    {
+        board.minorVersion = 8;
+        board.open("COM3");
+    }
+    void send(int cmd, Bytes data = {}, bool reject = false)
+    {
+        auto r = board.exchange(Paf8Protocol::frame(cmd, data), std::atomic<bool>{false});
+        if (reject)
+            REQUIRE(r.at(1) == 0xaf && r.at(3) == cmd);
+        else
+            Paf8Protocol::check(cmd, r);
+    }
+    void start(const Compiled &p)
+    {
+        send(0x21, p.config);
+        send(0x26, p.aux);
+        send(0x25, p.motion);
+        send(0x22, p.start);
+    }
+};
+
+void noMotor()
+{
+    auto c = heated();
+    REQUIRE(compile(c, 1).config[0] == 0x99);
+    c.switches.daq = c.switches.laser = false;
+    REQUIRE(compile(c, 1).config[0] == 1);
+    c.switches.motor = false;
+    mustFail([&]{ compile(c, 1); });
+    c.switches.laser = true;
+    auto p = compile(c, 1);
+    REQUIRE(p.config[0] == 0x18 && !p.warmupBoundaryTicks && !p.scanDuration);
+    auto reject = [&](int mask, int size, int ret, int minor = 8, int deadline = 1) {
+        Wire w;
+        w.board.minorVersion = minor;
+        auto b = p.config, m = p.motion;
+        b[0] = mask;
+        for (int i = 0; i < 3; ++i)
+            if (mask & (1 << i))
+                std::copy_n(b.begin() + 59, 16, b.begin() + 11 + 16 * i);
+        m.resize(size, 1);
+        m[4] = ret;
+        if (deadline <= 0)
+        {
+            std::fill_n(m.begin() + 46, 8, 0);
+            if (deadline < 0)
+                m[53] = 128;
+        }
+        w.send(0x21, b);
+        w.send(0x25, m, true);
+        w.send(0x22, p.start, true);
+        w.board.advance(p.sequenceEnd + 1);
+        std::cout << "reject mask=" << mask << " len=" << size << " return=" << ret
+                  << " minor=" << minor << " deadline=" << deadline << " ";
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(w.board.edges(i).empty());
+    };
+    for (int mask : {0x19, 0x1a, 0x1c})
+        reject(mask, 54, 255);
+    for (int size : {46, 62, 78})
+        reject(0x18, size, 255);
+    reject(0x18, 54, 1);
+    reject(0x18, 54, 255, 7);
+    reject(0x18, 54, 255, 8, 0);
+    reject(0x18, 54, 255, 8, -1);
+    c.warmup.enabled = false;
+    for (bool daq : {false, true})
+        for (unsigned n : {10u, 0u})
+        {
+            Wire w;
+            c.switches.daq = daq;
+            c.motor = {2, n, true};
+            p = compile(c, 2);
+            w.start(p);
+            w.board.advance(30000000);
+            auto s = w.board.status();
+            REQUIRE(p.groups == (n ? 5u : 0u) && s.state == (n ? 3 : 2));
+            REQUIRE(!s.counts[0] && s.counts[3] == (n ? 5u : 7u) && s.counts[3] == s.counts[4]);
+            REQUIRE(s.counts[7] == (daq ? (n ? 5u : 6u) : 0u));
+            w.send(0x23);
+            REQUIRE(w.board.status().quiescent);
+        }
+}
+
+void warmup()
+{
+    auto c = heated();
+    for (int seconds : {5, 100})
+        for (unsigned n : {5u, 0u})
+        {
+            Wire w;
+            c.warmup.seconds = seconds;
+            c.motor.totalSteps = n;
+            auto p = compile(c, 1);
+            uint64_t b = seconds == 5 ? 250000000ULL : 5000000000ULL;
+            REQUIRE(!p.laserRefTick && p.warmupBoundaryTicks == b);
+            REQUIRE(p.sequenceEnd == b + (n ? 25000000 : 5000000));
+            auto word = [&](int j) {
+                uint32_t v = 0;
+                for (int i = 3; i >= 0; --i)
+                    v = (v << 8) | p.config[j+i];
+                return v;
+            };
+            if (seconds == 100)
+                REQUIRE(word(139) == 1 && word(223) == 1 && word(19) == 705037704 && word(131) == 705037704);
+            w.start(p);
+            if (n)
+            {
+                std::cout << "\nCONFIG delay_lo=" << word(19) << "/" << word(131)
+                          << " delay_hi=" << word(139) << "/" << word(223) << "\n";
+                for (const auto &frame : w.board.frames())
+                {
+                    for (auto byte : frame)
+                        std::cout << std::hex << std::setfill('0') << std::setw(2) << unsigned(byte);
+                    std::cout << std::dec << "\n";
+                }
+            }
+            w.board.advance(b + 4999);
+            for (int g : {0, 7})
+                REQUIRE(w.board.edges(g).empty());
+            w.board.advance(1);
+            for (int g : {0, 7})
+                REQUIRE(w.board.edges(g) == std::vector<uint64_t>{b + 5000});
+            w.board.advance(24995000);
+            auto s = w.board.status();
+            REQUIRE(s.state == (n ? 3 : 2) && s.counts[0] == 5 && s.counts[7] == 5);
+            REQUIRE(s.counts[4] == unsigned(seconds * 10 + (n ? 5 : 6)));
+            REQUIRE(w.board.edges(3) == w.board.edges(4));
+            auto edges = w.board.edges(4);
+            for (size_t i = 0; i < edges.size(); ++i)
+                REQUIRE(edges[i] == i * 5000000ULL);
+            std::cout << " B=" << b << " N=" << n << " first=" << w.board.edges(0)[0]
+                      << " end=" << p.sequenceEnd << " Q=" << s.counts[4] << " ";
+            w.send(0x23);
+        }
+    c = heated();
+    c.switches.laser2 = true;
+    c.channels[5].frequencyHz = c.channels[6].frequencyHz = 1;
+    c.channels[6].delayUs = 500000;
+    c.warmup.seconds = .1;
+    mustFail([&]{ compile(c, 1); });
+    c.motor.totalSteps = 10;
+    auto p = compile(c, 1);
+    REQUIRE(p.asyncRates && p.laserRefTick == 25000000 && p.warmupBoundaryTicks == 30000000);
+    c.warmup.seconds = .100000001;
+    REQUIRE(compile(c, 1).warmupBoundaryTicks == 35000000);
+    c.warmup.enabled = false;
+    REQUIRE(!compile(c, 1).warmupBoundaryTicks && compile(c, 1).pulses[0].delay == 5000);
+    for (double bad : {0., -1., 3601., std::numeric_limits<double>::infinity()})
+    {
+        c.warmup = {true, bad};
+        mustFail([&]{ compile(c, 1); });
+    }
+}
+
+void warmupStop()
+{
+    auto p = compile(heated(), 1);
+    Wire w;
+    for (auto t : {125000000, 249999999})
+    {
+        w.start(p);
+        w.board.advance(t);
+        REQUIRE(!w.board.edges(4).empty());
+        w.send(0x23);
+        auto counts = w.board.status().counts;
+        w.board.advance(p.sequenceEnd + 1);
+        REQUIRE(w.board.status().counts == counts && !counts[0] && !counts[7]);
+    }
+    w.start(p);
+    w.board.advance(250005000);
+    REQUIRE(w.board.edges(0).at(0) == 250005000);
+    for (int g : {0, 7, -1})
+    {
+        Rig r;
+        r.connect();
+        r.start(p);
+        if (g < 0)
+        {
+            r.board->offline = true;
+            WAIT(r.state() == State::Uncertain);
+        }
+        else
+        {
+            auto s = r.board->status();
+            s.counts[g] = 1;
+            r.board->setStatus(s);
+            WAIT(r.state() == State::ConnectedIdle);
+            REQUIRE(!r.ctl.snapshot().report && r.ctl.snapshot().raw.empty());
+            REQUIRE(r.sent(0x23) == 1 && r.ctl.snapshot().message.find("提前触发") != std::string::npos);
+        }
+    }
+}
+} // namespace
+
+int main()
+{
+    try
+    {
+        for (auto test : std::initializer_list<std::pair<const char *, void (*)()>>{{"E03 E04 A02", versions},
+        {"E02 E05 A01 A03", noMotor}, {"E06 E07 A04 A05 A06", warmup}, {"A07", warmupStop},
+        {"F01", finalFrame}, {"F02", stopBoundaries}, {"F03", buzzer},
+        {"T01", handshake},
+                                                                                    {"T03", frequencies},
+                                                                                    {"T04", vectorTest},
+                                                                                    {"T05", continuous},
+                                                                                    {"T06", interruption},
+                                                                                    {"T07", recovery},
+                                                                                    {"T08", telemetry},
+                                                                                    {"T09", boundaries}})
+        {
+            std::cout << test.first << " " << std::flush;
+            test.second();
+            std::cout << "PASS" << std::endl;
+        }
+    }
+    catch (const std::exception &e)
+    {
+        std::cerr << "FAIL " << e.what() << std::endl;
+        return 1;
+    }
+}

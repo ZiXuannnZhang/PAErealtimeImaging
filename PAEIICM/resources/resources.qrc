@@ -1,0 +1,21 @@
+<RCC>
+    <qresource prefix="/">
+    <file>styles.qss</file>
+    <!-- app.ico also feeds app.rc; the alias keeps all run-time icons under :/icons -->
+    <file alias="icons/app.ico">app.ico</file>
+        <file>icons/check.png</file>
+        <file>icons/check@2x.png</file>
+        <file>icons/arrow_combobox.png</file>
+        <file>icons/arrow_combobox@2x.png</file>
+        <file>icons/arrow_combobox_hover.png</file>
+        <file>icons/arrow_combobox_hover@2x.png</file>
+        <file>icons/arrow_down.png</file>
+        <file>icons/arrow_down@2x.png</file>
+        <file>icons/arrow_down_hover.png</file>
+        <file>icons/arrow_down_hover@2x.png</file>
+        <file>icons/arrow_up.png</file>
+        <file>icons/arrow_up@2x.png</file>
+        <file>icons/arrow_up_hover.png</file>
+        <file>icons/arrow_up_hover@2x.png</file>
+    </qresource>
+</RCC>

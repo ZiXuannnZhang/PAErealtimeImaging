@@ -1,0 +1,6 @@
+/build/
+/verification/
+/release/
+/persistent/BOOT.bin
+/persistent/bootbin.bif
+/persistent/boot_image_check.json

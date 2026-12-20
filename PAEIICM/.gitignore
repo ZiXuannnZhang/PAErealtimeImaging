@@ -1,0 +1,26 @@
+# Build outputs and deployed runtime binaries
+build/
+build-*/
+bin/
+bin-*/
+
+# Firmware local build outputs and Windows transfer archives
+firmware_v6_8/build/
+firmware_v6_8/release/
+firmware_v6_8/vivado_proj/
+firmware_v6_8/sim_work/
+firmware_v6_8/logs/
+firmware_v6_8/*.zip
+
+# Compiler / IDE / transient artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.log
+.vs/
+.vscode/
+CMakeUserPresets.json
