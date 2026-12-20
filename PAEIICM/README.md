@@ -5,7 +5,7 @@
 
 ## Current status
 
-当前正式发布基线为 **`v1.0.0`**（对应硬件固件 **`PAF8 v6.8`**，标签 **`paeiicm/v1.0.0`**）。
+当前正式发布基线为 **`v1.1.0`**（对应硬件固件 **`PAF8 v6.8`**，标签 **`paeiicm/v1.1.0`**）。
 已完成上位机离线构建/自检、`PAF8 v6.8` 与采集程序 `PAimageReceiverDiagnostics.exe` 的采集卡实机联调，以及电机与两台激光器触发波形的示波器验证；物理电机与两台物理激光器待接入实机后复核带载转向与光强稳定时间。详见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。
 
 ## Canonical documentation
@@ -27,20 +27,22 @@ PAEIICM/
 ├── core/               纯 C++17 静态库 paf8_core（零 Qt 依赖，可供后续集成进采集端）
 │   ├── FpgaConfig.*        单电机 / 独立开关 / 64 位硬件定时预热参数与时序编译
 │   ├── Paf8Protocol.*      PAF8 v6.7/v6.8 串口帧编解码（含 0x27 蜂鸣器模式）
-│   ├── SerialTransport.*   Win32 串口抽象 + 离线 SimulatedPaf8Firmware
-│   ├── FpgaController.*    7 状态异步控制状态机（抢占式 STOP、代际防串帧、Uncertain 锁）
+│   ├── SerialTransport.*   Win32 串口抽象、宽字符 UTF-8 枚举与离线 SimulatedPaf8Firmware
+│   ├── FpgaController.*    7 状态异步控制状态机（原子 revision、START 计划摘要、抢占式 STOP）
 │   └── MultiAxisReference.h  #if 0 归档的三轴设计参考
 ├── ui/                 Qt 6 Widgets 界面层与本地 JSON 持久化
 │   ├── main.cpp            入口（--version / --test-ui / --screenshot / --config）
 │   ├── MainWindow.*        主窗口（左栏连接/运行/参数/日志，右栏输出通道/时序预览/运行状态）
-│   ├── TimingChart.*       纯鼠标水平滚轮缩放、左键水平拖动、双击复位的时序预览
+│   ├── PortComboBox.*      可编辑串口下拉框（展开即时刷新 + WM_DEVICECHANGE 热插拔感知）
+│   ├── TimingChart.*       鼠标横向滚轮缩放/左键拖动/双击复位、悬停游标读数与右键快捷跳转
+│   ├── RunStatusPage.*     4 列实测/计划计数对照与正式窗口计时
 │   ├── ConfigStore.*       %LOCALAPPDATA%\PAEIICM\config.json（支持 v1->v2 迁移）
 │   └── VersionInfo.h.in    CMake 注入的 SemVer + Git SHA + Dirty 标识模板
 ├── tests/              核心单测 paf8_core_tests 与离屏 UI 回归 UiSelfTest
 ├── resources/          图标、QSS 样式与自动生成的 app.rc.in
 ├── tools/              build.ps1 / check_firmware.ps1 / 图标与网卡辅助脚本
 ├── firmware_v6_8/      Zynq-7010 (XC7Z010CLG400-1) PAF8 v6.8 RTL、仿真、约束与打包脚本
-└── docs/               二级归档目录（检查点、v1~v2.4 过程计划/评审/回执、UI 截图）
+└── docs/               二级归档目录（版本演进方案/复核/回执、检查点、v1~v2.4 历史与 UI 截图）
 ```
 
 ## Build & Run
@@ -55,15 +57,15 @@ cmd /c build.cmd -Test
 构建产物默认部署至 `PAEIICM\bin\`（已被 `PAEIICM/.gitignore` 忽略，不入库）：
 
 ```text
-PAEIICM\bin\PAEIICM_v_1_0_0.exe
+PAEIICM\bin\PAEIICM_v_1_1_0.exe
 ```
 
 常用命令行参数：
 
 ```powershell
-.\bin\PAEIICM_v_1_0_0.exe --version
-.\bin\PAEIICM_v_1_0_0.exe --test-ui --config <path> --log <path>
-.\bin\PAEIICM_v_1_0_0.exe --screenshot <prefix>
+.\bin\PAEIICM_v_1_1_0.exe --version
+.\bin\PAEIICM_v_1_1_0.exe --test-ui --config <path> --log <path>
+.\bin\PAEIICM_v_1_1_0.exe --screenshot <prefix>
 ```
 
 ## Configuration & Firmware Compatibility
@@ -78,4 +80,4 @@ PAEIICM\bin\PAEIICM_v_1_0_0.exe
 
 - **分支**：`control/paeiicm` 从远端 `origin/main` 分出并作为独立维护线；不改动 `PAEIICM/` 之外的任何仓库文件。
 - **版本号**：单一真相源位于 `CMakeLists.txt` 的 `project(PAEIICM VERSION X.Y.Z)`，自动派生可执行文件名 `PAEIICM_v_X_Y_Z.exe`、`app.rc` 资源版本、窗口标题 `PAEIICM vX.Y.Z (<7位SHA>[-dirty])` 与 `--version` 输出。
-- **标签**：使用模块前缀标签 `paeiicm/vX.Y.Z`（如 `paeiicm/v1.0.0`），与采集端版本命名隔离。
+- **标签**：使用模块前缀标签 `paeiicm/vX.Y.Z`（如 `paeiicm/v1.1.0`），与采集端版本命名隔离。

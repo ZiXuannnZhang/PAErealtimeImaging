@@ -30,10 +30,10 @@ D:\Qt\Qt6.8.0\Tools\CMake_64
 
 1. **版本定义唯一入口**：`PAEIICM/CMakeLists.txt` 中的：
    ```cmake
-   project(PAEIICM VERSION 1.0.0 LANGUAGES CXX)
+   project(PAEIICM VERSION 1.1.0 LANGUAGES CXX)
    ```
 2. **自动派生项**（禁止在别处手工硬编码版本号）：
-   - 可执行文件名：`PAEIICM_v_<MAJOR>_<MINOR>_<PATCH>.exe`（当前为 `PAEIICM_v_1_0_0.exe`）；
+   - 可执行文件名：`PAEIICM_v_<MAJOR>_<MINOR>_<PATCH>.exe`（当前为 `PAEIICM_v_1_1_0.exe`）；
    - Windows 资源版本：`build/release/generated/app.rc`（由 `resources/app.rc.in` 渲染 `FILEVERSION` / `PRODUCTVERSION` / `OriginalFilename`）；
    - 运行时版本头：`build/release/generated/VersionInfo.h`（由 `ui/VersionInfo.h.in` 渲染 `PAEIICM_VERSION_STRING`、`PAEIICM_GIT_SHA`、`PAEIICM_TRACKED_DIRTY`、`PAEIICM_FIRMWARE_TARGET`）；
    - 主窗口标题：`PAEIICM v<X.Y.Z> (<7位SHA>[-dirty]) · 光声内窥控制模块`；
@@ -62,7 +62,7 @@ pwsh -NoProfile -File .\tools\build.ps1 -Test
 `build.ps1` 自动执行以下流程：
 1. 解析 `CMakeLists.txt` 中的 `VERSION`，推导出预期可执行文件名；
 2. 使用 Ninja 配置并构建 `Release`（`build/release`）；
-3. 部署所需 Qt 6 / MinGW 运行时 DLL 及 `qwindows.dll`、`qoffscreen.dll`、`qico.dll` 至 `bin/`（若 `bin/` 中残留旧版本 `PAEIICM_v_*.exe` 会打印警告）；
+3. 部署所需 Qt 6 / MinGW 运行时 DLL 及 `qwindows.dll`、`qoffscreen.dll`、`qico.dll` 至 `bin/`（不依赖 `Qt6SerialPort.dll`，串口枚举仅使用系统 `setupapi` / `advapi32`；若 `bin/` 中残留旧版本 `PAEIICM_v_*.exe` 会打印警告）；
 4. `-Test` 模式下依次运行：
    - `tools/check_firmware.ps1`（固件源码与 FSBL 静态校验）；
    - `build/release/paf8_core_tests.exe`（核心单测）；

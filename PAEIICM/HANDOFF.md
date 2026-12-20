@@ -1,6 +1,6 @@
 # HANDOFF — PAEIICM 当前接力入口
 
-> 更新时间：2026-12-20（UTC+8）。模块独立分支：`control/paeiicm`；当前版本：`v1.0.0`（标签 `paeiicm/v1.0.0`）。
+> 更新时间：2026-12-20（UTC+8）。模块独立分支：`control/paeiicm`；当前版本：`v1.1.0`（标签 `paeiicm/v1.1.0`）。
 
 本文件用于新电脑或新代理会话在几分钟内接手 `PAEIICM` 控制模块。完整状态见 [PROJECT_STATUS.md](PROJECT_STATUS.md)，构建与版本规则见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
 
@@ -40,8 +40,8 @@ cmd /c build.cmd -Test
 通过标准：
 - `check_firmware.ps1` 输出 `F08 static PASS` 与 `E10 static PASS`；
 - `paf8_core_tests.exe` 退出码 `0`；
-- `PAEIICM_v_1_0_0.exe --version` 输出 `PAEIICM v1.0.0 (...)`；
-- `PAEIICM_v_1_0_0.exe --test-ui` 输出 `T01..T10 PASS` 且退出码 `0`。
+- `PAEIICM_v_1_1_0.exe --version` 输出 `PAEIICM v1.1.0 (...)`；
+- `PAEIICM_v_1_1_0.exe --test-ui` 输出 `T01..T10 PASS` 且退出码 `0`。
 
 ## 4. 硬性工作边界
 
