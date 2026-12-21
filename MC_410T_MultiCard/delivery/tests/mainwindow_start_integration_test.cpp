@@ -9,6 +9,17 @@
 #include <QFontDatabase>
 #include <QMouseEvent>
 #include <QTableWidget>
+#include <QSplitter>
+#include <QHeaderView>
+
+struct ChartTestAccess
+{
+    static const paf8::Compiled &plan(const TimingChart &chart) { return chart.plan_.value(); }
+    static void scanWindow(TimingChart &chart)
+    {
+        chart.setWindow(plan(chart).warmupBoundaryTicks, 50000ull * paf8::kTicksPerUs);
+    }
+};
 #include <QtTest/qtestspontaneevent.h>
 #include <QScrollBar>
 #include "NetworkController.h"

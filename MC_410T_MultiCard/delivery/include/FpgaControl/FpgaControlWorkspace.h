@@ -14,7 +14,7 @@ class FpgaControlWorkspace : public QWidget
 {
   public:
     FpgaControlWorkspace(QString configPath, std::shared_ptr<paf8::SerialTransport>, bool fast = false,
-               PortEnumerator enumerate = paf8::enumerateSerialPorts);
+               PortEnumerator enumerate = paf8::enumerateSerialPorts, QString iniPath = {});
     PortComboBox *portCombo;
     std::mutex startGate;
     QtBridge bridge;
@@ -24,7 +24,7 @@ class FpgaControlWorkspace : public QWidget
     RunStatusPage *status;
     QTabWidget *tabs;
     QLineEdit *port;
-    QCheckBox *motorOn, *laser, *laser1, *laser2, *daq, *warmup;
+    QAbstractButton *motorOn, *laser, *laser1, *laser2, *daq, *warmup;
     QLineEdit *seconds;
     QPushButton *link, *start, *stop, *offline, *reset;
     QLabel *alert, *param;
@@ -48,7 +48,10 @@ class FpgaControlWorkspace : public QWidget
     void onPortEdited();
     void renderFormErrors(bool save);
     void scheduleEvaluate();
-    QString path;
+    QString path, iniPath_;
+    std::array<bool, 8> activeLowByChannel_{};
+    QStringList reloadActiveLowFromIni(const paf8::ControlConfig &seed);
+    void applyActiveLow(paf8::ControlConfig &) const;
     ConfigStore::Migration migration;
     QGroupBox *outputs;
     QCheckBox *buzzer;

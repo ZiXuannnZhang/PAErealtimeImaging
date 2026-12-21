@@ -82,6 +82,17 @@
                 const auto path=qEnvironmentVariable("FPGA_SHOTS");
                 if(path.isEmpty()) return;
                 QDir().mkpath(path);
+                QFile metadata(path+"/scenes.tsv");
+                check(metadata.open(QIODevice::Append | QIODevice::Text),"scene metadata");
+                QTextStream out(&metadata);
+                out << name << "\t" << w.width() << "x" << w.height() << "\tside="
+                    << (p.side->isVisible() ? p.side->width() : 0) << "\tdpi=" << w.logicalDpiX()
+                    << " DPR=" << w.devicePixelRatioF() << " renderDPR=2 font=" << w.font().toString()
+                    << " DAQ/Motor/Laser/L1/L2/heat/CW=";
+                for (auto b : {p.daq,p.motorOn,p.laser,p.laser1,p.laser2,p.warmup,p.motor->direction})
+                    out << int(b->isChecked());
+                out << " locked=" << !p.motor->isEnabled() << " window_ticks=" << p.chart->windowStart()
+                    << "+" << p.chart->windowSpan() << "\n";
                 QImage img(w.size()*2,QImage::Format_RGB32);
                 img.setDevicePixelRatio(2);
                 img.fill(QColor("#1E1E1E"));
@@ -105,11 +116,129 @@
                 for(auto b:{p.stop,widget<QPushButton>(w,"btnStartMeasure")})
                     check(w.rect().contains(rect(b)) && b->visibleRegion().contains(b->rect().center()),"visible stops");
             };
+            auto rect=[&](QWidget *a){return QRect(a->mapTo(&w,QPoint()),a->size());};
+            auto acq=widget<QScrollArea>(w,"leftScrollArea");
+            auto params=widget<QScrollArea>(w,"paramScroll");
+            auto verifyWidth=[&] {
+                check(p.width()==acq->width() && p.width()<=264,"paired widths");
+                for(auto name:{"label_5","label_6","edtPkStart","edtPkEnd","edtSaveDir","btnSelectDir",
+                               "chkAutoSave","btnToggleSave","chkRealtimeImaging","btnImagingConfig",
+                               "btnExportDiagnostic","chkDiagnosticMode"}) {
+                    const auto r=rect(widget<QWidget>(w,name));
+                    const auto viewport=rect(acq->viewport());
+                    if(r.left()<viewport.left() || r.right()>viewport.right()) throw std::runtime_error(name);
+                }
+                for(auto b:{p.daq,p.motorOn,p.laser,p.laser1,p.laser2,p.warmup,p.motor->direction}) {
+                    const auto viewport=rect(params->viewport());
+                    check(rect(b).left()>=viewport.left() && rect(b).right()<=viewport.right(),"switch width");
+                }
+                check(widget<QLabel>(w,"label_5")->text()=="刷新间隔:" &&
+                      widget<QLabel>(w,"label_6")->text()=="统计范围:","compact display labels");
+                check(p.stop->height()>=34 && p.start->height()>=34 && p.offline->height()>=34 &&
+                      rect(p.link).top()>rect(p.portCombo).bottom() &&
+                      rect(p.start).top()==rect(p.offline).top() && rect(p.stop).top()>rect(p.start).bottom() &&
+                      qAbs(rect(p.stop).left()-rect(p.start).left())<=1 &&
+                      qAbs(rect(p.stop).right()-rect(p.offline).right())<=1,"connection/run geometry");
+            };
+            auto *buzzer=widget<QCheckBox>(p,"checkBuzzerAlertOnly");
+            auto *direction=p.motor->direction;
+            auto plan=[&]() -> const paf8::Compiled& {return ChartTestAccess::plan(*p.chart);};
+            auto polarity=[&](int bits){
+                check(plan().config.at(2)==bits,"compiled polarity");
+                for(int g:ChannelTable::kIntegratedRowChannels)
+                    check(plan().pulses[g].activeLow==bool(bits & (1<<g)),"preview polarity");
+            };
+            auto setBits=[&](int bit){
+                QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
+                prefs.setValue("FpgaActiveLow/DAQ",bit);
+                prefs.setValue("FpgaActiveLow/Laser1_Q",bit);
+                prefs.sync();
+            };
+            p.laser2->setChecked(true);
+            p.warmup->setChecked(true);
+            p.motor->total->setText("4400");
+            const int channels[]={7,0,3,4,5,6};
+            const int delays[]={160,10,0,160,25000,160};
+            auto field=[&](int r,int j){return p.table->fields[r][j];};
+            for(int r=0;r<6;++r) {
+                field(r,0)->setText(r<2?"40":"20");
+                field(r,1)->setText("10");
+                field(r,2)->setText(QString::number(delays[r]));
+            }
             check(!p.side->isVisible(),"collapsed default");
             capture("01-collapsed");
             mouse(w.m_sideToggle);
             checkLayout();
             capture("02-channels");
+            verifyWidth();
+            check(w.size()==QSize(1920,1080) && p.side->width()==520,"wide allocation");
+            auto left=widget<QGroupBox>(w,"grpFpgaLog"),right=widget<QGroupBox>(w,"grpLog");
+            auto txt=widget<QTextEdit>(w,"txtLog");
+            std::cout<<"log edges "<<rect(p.log).top()<<" "<<rect(txt).top()<<" groups "
+                     <<rect(left).bottom()<<" "<<rect(right).bottom()<<std::endl;
+            check(left->title()=="控制日志" && right->title()=="采集日志" && p.log->height()==112 &&
+                  rect(buzzer).top()>rect(p.log).bottom() && !p.motor->summary->isVisible() &&
+                  qAbs(rect(p.log).top()-rect(txt).top())<=2 && qAbs(rect(p.log).bottom()-rect(txt).bottom())<=2 &&
+                  qAbs(rect(left).bottom()-rect(right).bottom())<=2,"paired logs");
+            int changes=0;
+            auto listener=QObject::connect(direction,&QAbstractButton::toggled,[&]{++changes;});
+            auto gesture=[&](int from,int to,bool expected,bool enabled=true) {
+                changes=0;
+                for(auto type:{QEvent::MouseButtonPress,QEvent::MouseMove,QEvent::MouseButtonRelease}) {
+                    QPoint pos(direction->width()*(type==QEvent::MouseButtonPress?from:to)/4,direction->height()/2);
+                    QMouseEvent e(type,pos,direction->mapToGlobal(pos),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                                  type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                    QApplication::sendEvent(direction,&e);
+                }
+                check(changes==int(enabled) && p.motor->read().clockwise==expected &&
+                      plan().clockwise==(enabled && expected),"direction gesture");
+            };
+            gesture(1,1,false);
+            gesture(3,3,true);
+            gesture(3,3,false);
+            gesture(1,3,true);
+            gesture(3,1,false);
+            changes=0;
+            for(auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                QKeyEvent key(type,Qt::Key_Space,Qt::NoModifier);
+                QApplication::sendEvent(direction,&key);
+            }
+            check(changes==1 && p.motor->read().clockwise && plan().clockwise,"space direction");
+            p.motorOn->click();
+            gesture(1,1,true,false);
+            QObject::disconnect(listener);
+            p.daq->click();
+            p.warmup->click();
+            capture("06-disabled");
+            p.motorOn->click();
+            p.daq->click();
+            p.warmup->setChecked(true);
+            p.laser->click();
+            check(!p.laser1->isEnabled() && !p.laser2->isEnabled() && p.laser1->isChecked() &&
+                  p.laser2->isChecked() && !p.seconds->isEnabled(),"master gating");
+            capture("07-master-off");
+            p.laser->click();
+            check(p.seconds->isEnabled() && p.laser1->isChecked() && p.laser2->isChecked(),"restore children");
+            p.laser2->click();
+            field(0,1)->setFocus();
+            check(field(0,1)->hasFocus(),"cell focus");
+            capture("08-cell-focus");
+            p.laser2->click();
+            check(p.table->columnCount()==4,"compact table");
+            const QStringList names={"DAQ","Motor1","Laser1 CLK","Laser1 Q","Laser2 CLK","Laser2 Q"};
+            for(int r=0;r<6;++r) {
+                int g=channels[r];
+                auto control=g==7?p.daq:g==0?p.motorOn:g<5?p.laser1:p.laser2;
+                for(bool enabled:{false,true}) {
+                    control->setChecked(enabled);
+                    const auto desc=names[r]+QString(" J3-%1 ").arg(paf8::pins[g])+(enabled?"已启用":"已关闭");
+                    check(p.table->item(r,0)->text().isEmpty() && p.table->item(r,0)->data(Qt::AccessibleTextRole)==desc &&
+                          p.table->cellWidget(r,0)->accessibleName()==desc,"channel identity");
+                    for(int j=0;j<3;++j)
+                        check(field(r,j)->isEnabled()==enabled && p.table->cellWidget(r,j+1)==field(r,j) &&
+                              field(r,j)->objectName()==QString("ch%1_%2").arg(g).arg(j),"editor mapping");
+                }
+            }
             auto dark=[](QWidget *pane){
                 auto image=pane->grab().toImage();
                 int n=0,dim=0;
@@ -123,10 +252,80 @@
             p.tabs->setCurrentIndex(1);
             capture("03-timing");
             dark(p.chart);
+            const QStringList chartNames={"DAQ","Motor1 STEP","Motor1 DIR","Laser1 CLK","Laser1 Q","Laser2 CLK","Laser2 Q"};
+            const int order[]={7,0,-1,3,4,5,6};
+            const char *colors[]={"#FFA657","#58A6FF","#58A6FF","#00D4B2","#00D4B2","#56D364","#56D364"};
+            for(int row=0;row<7;++row)
+                check(p.chart->channelForRow(row)==order[row] && p.chart->rowName(row)==chartNames[row] &&
+                      p.chart->channelColor(order[row])==QColor(colors[row]),"timing order/color");
+            check(p.chart->windowStart()==0 && p.chart->windowSpan()==plan().sequenceEnd &&
+                  plan().sequenceEnd==115ull*paf8::kClockHz,"true overview");
+            ChartTestAccess::scanWindow(*p.chart);
+            capture("09-scan-50ms");
+            for(int g:channels) {
+                auto edges=p.chart->visibleEdges(g);
+                check(!edges.empty() && edges[0]==plan().warmupBoundaryTicks+
+                      uint64_t(g==7?160:g==0?10:g==3?0:g==4?160:g==5?25000:25160)*50,"scan edges");
+                if(g==0 || g==7) check(edges.size()>=2 && edges[1]-edges[0]==1250000,"scan period");
+            }
+            setBits(1);
+            p.offline->click();
+            polarity(0x90);
+            ChartTestAccess::scanWindow(*p.chart);
+            capture("10-inverted-50ms");
+            for(int r=0;r<6;++r) {
+                field(r,0)->setText(QString::number(31+r));
+                field(r,1)->setText(QString::number(11+r));
+                field(r,2)->setText(QString::number(21+r));
+            }
+            polarity(0x90);
+            direction->click();
+            polarity(0x90);
+            direction->click();
+            p.offline->click();
+            auto loaded=ConfigStore::load(config);
+            for(int r=0;r<6;++r) {
+                const int g=channels[r];
+                const auto &c=loaded.channels[g];
+                const auto &pulse=plan().pulses[g];
+                check(c.frequencyHz==31+r && c.widthUs==11+r && c.delayUs==21+r &&
+                      pulse.width==uint64_t(11+r)*50 && pulse.period==std::llround(5e7/(31+r)) &&
+                      pulse.delay==(g==7||g==0?plan().warmupBoundaryTicks:0)+
+                                   uint64_t(21+r+((g==4||g==6)?20+r:0))*50,"six saved pulse values");
+                check(field(r,0)->toolTip().contains("周期") && field(r,1)->toolTip().contains("ticks"),"value tips");
+            }
+            check(field(3,2)->toolTip().contains("23 + 24 = 47") &&
+                  field(5,2)->toolTip().contains("25 + 26 = 51"),"laser Q offsets");
+            field(0,0)->setText("bad");
+            buzzer->click();
+            auto persisted=ConfigStore::load(config);
+            check(persisted.channels[7].frequencyHz==31 && persisted.channels[7].activeLow &&
+                  persisted.channels[4].activeLow && persisted.buzzerAlertOnly==buzzer->isChecked(),"buzzer isolated");
+            field(0,0)->setText("31");
+            polarity(0x90);
+            {
+                FpgaControlWorkspace restarted(config,std::make_shared<paf8::SimulatedPaf8Firmware>(),true,
+                                               paf8::enumerateSerialPorts,paimageSettingsPath());
+                check(ChartTestAccess::plan(*restarted.chart).config.at(2)==0x90,"restart polarity");
+                for(int r=0;r<6;++r)
+                    for(int j=0;j<3;++j)
+                        check(restarted.table->fields[r][j]->text()==field(r,j)->text(),"six channels restart");
+            }
+            p.warmup->setChecked(false);
+            p.chart->jumpOverview();
             p.tabs->setCurrentIndex(2);
             MainWindow::testSample={{10,0}};
             fw->delayNext(0x24,10);
             p.start->click(); wait(S::Running);
+            setBits(0);
+            check(!p.offline->isEnabled() && !p.daq->isEnabled(),"locked controls");
+            p.offline->click();
+            buzzer->click();
+            polarity(0x90);
+            check(ConfigStore::load(config).channels[7].activeLow,"locked INI isolation");
+            const auto frames=fw->frames();
+            auto last=std::find_if(frames.rbegin(),frames.rend(),[](const auto &b){return b.at(1)==0x21;});
+            check(last!=frames.rend() && last->at(5)==0x90,"wire polarity bits");
             fw->advance(50000000);
             MainWindow::testSample={{10,fw->status().counts[7]}};
             waitFor([&]{return w.m_fpgaRun.observation.paired;},"paired STATUS");
@@ -137,10 +336,42 @@
             w.resize(1280,768);
             w.m_nCards=1;
             w.rebuildDynamicUI();
+            checkLayout();
+            check(w.size()==QSize(1280,768) && w.m_sideWidth==520,"narrow preserves preference");
+            verifyWidth();
+            auto tabsAtWidth=[&](QString prefix) {
+                for(int tab=0;tab<3;++tab) {
+                    p.tabs->setCurrentIndex(tab);
+                    capture(prefix+QString::number(tab));
+                    checkLayout();
+                    if(tab==0) {
+                        check(p.table->horizontalScrollBar()->maximum()==0,"no horizontal scroll");
+                        for(int i=0;i<4;++i)
+                            check(p.table->columnWidth(i)>=p.table->horizontalHeader()->fontMetrics()
+                                  .horizontalAdvance(p.table->horizontalHeaderItem(i)->text())+2,"header fit");
+                        for(int r=0;r<6;++r) {
+                            auto cell=p.table->cellWidget(r,0);
+                            check(cell->height()>=cell->sizeHint().height() && cell->width()>=cell->sizeHint().width(),"channel fit");
+                        }
+                    } else if(tab==1) check(!p.chart->plotRect().isEmpty() &&
+                        p.tabs->rect().contains(QRect(p.chart->mapTo(p.tabs,QPoint()),p.chart->size())),"chart fit");
+                }
+            };
+            tabsAtWidth("11-auto-1280-");
+            w.m_rightSplitter->setSizes({w.m_rightSplitter->width()-w.m_rightSplitter->handleWidth()-360,360});
+            tabsAtWidth("12-minimum-");
+            p.motor->steps->setText("0");
+            p.offline->click();
+            capture("13-invalid");
+            check(p.motor->error->isVisible() && rect(params->viewport()).contains(rect(p.motor->error)),
+                  "invalid form scrolled into view");
+            p.motor->steps->setText("1");
+            p.offline->click();
+            polarity(0);
             widget<QCheckBox>(w,"chkTileView")->setChecked(true);
             checkLayout();
             auto *statusTable=widget<QTableWidget>(*p.status,"statusTable");
-            check(p.side->width()==360 && statusTable->isVisible(),"minimum width status pane");
+            check(statusTable->horizontalScrollBar()->maximum()==0 && p.side->width()==360 && statusTable->isVisible(),"minimum width status pane");
             for(int row=0;row<statusTable->rowCount();++row) {
                 const auto name=statusTable->item(row,0)->text();
                 check(statusTable->columnWidth(0)>=statusTable->fontMetrics().horizontalAdvance(name)+6,
@@ -206,6 +437,63 @@
             }
             check(!widget<QTextEdit>(w,"txtLog")->toPlainText().contains("参数已保存，准备下发"),"log separation");
             std::cout<<"V3 PASS 1920/1280, tabs/tile/groups, hotplug, real mouse STOP 0x23 x4"<<std::endl;
+        }
+        {
+            const auto ini=temp.filePath("polarity.ini"), json=temp.filePath("polarity.json");
+            auto seed=paf8::ControlConfig::makeDefault();
+            seed.channels[7].activeLow=true;
+            seed.switches.laser2=true;
+            ConfigStore::save(json,seed);
+            auto panel=[&] {
+                return std::make_unique<FpgaControlWorkspace>(json,std::make_shared<paf8::SimulatedPaf8Firmware>(),
+                                                              true,paf8::enumerateSerialPorts,ini);
+            };
+            {
+                auto first=panel();
+                QSettings prefs(ini,QSettings::IniFormat);
+                prefs.beginGroup("FpgaActiveLow");
+                check(prefs.childKeys().size()==6,"six initial keys");
+                for(auto key:{"DAQ","Motor1","Laser1_CLK","Laser1_Q","Laser2_CLK","Laser2_Q"})
+                    check(prefs.value(key).toString()==(QString(key)=="DAQ"?"1":"0"),"canonical defaults");
+            }
+            write(ini,"[FpgaActiveLow]\nMotor1=0\nLaser1 CLK=1\nLaser1Q=1\nLaser2_CLK=0\nLaser2CLK=1\nLaser2_Q=0\n");
+            {
+                auto alias=panel();
+                check(ChartTestAccess::plan(*alias->chart).config.at(2)==0x98,"aliases, canonical priority and JSON seed");
+                QSettings prefs(ini,QSettings::IniFormat);
+                check(!prefs.contains("FpgaActiveLow/Laser1_CLK") && !prefs.contains("FpgaActiveLow/Laser1_Q") &&
+                      prefs.value("FpgaActiveLow/Laser1 CLK").toInt()==1 &&
+                      prefs.value("FpgaActiveLow/DAQ").toInt()==1,"aliases not shadowed");
+            }
+            const QByteArray invalid="[FpgaActiveLow]\nDAQ=1,0\nMotor1=9\nLaser1_CLK=\nLaser1CLK=1\n"
+                                     "Laser1_Q=abc\nLaser2_CLK=0\nLaser2_Q=1\n";
+            write(ini,invalid);
+            {
+                auto bad=panel();
+                auto log=bad->log->toPlainText();
+                for(auto token:{"DAQ=1,0","Motor1=9","Laser1_CLK=","Laser1_Q=abc"})
+                    check(log.contains(QString("[FpgaActiveLow] %1 非法，回退 0").arg(token)),"startup warning");
+                bad->offline->click();
+                check(ChartTestAccess::plan(*bad->chart).config.at(2)==0x40 && read(ini)==invalid,"invalid fallback/preservation");
+                write(ini,"[FpgaActiveLow]\nDAQ=1\nMotor1=0\nLaser1_CLK=0\nLaser1_Q=1\nLaser2_CLK=0\nLaser2_Q=0\n");
+                bad->motor->steps->setText("0");
+                bad->offline->click();
+                widget<QCheckBox>(*bad,"checkBuzzerAlertOnly")->click();
+                const auto saved=ConfigStore::load(json);
+                check(saved.channels[7].activeLow && saved.channels[4].activeLow && !saved.channels[6].activeLow &&
+                      saved.motor.stepsPerCycle==1,"buzzer merges newest cache only");
+                bad->motor->steps->setText("1");
+                write(ini,"[broken\nDAQ=0\n");
+                bad->offline->click();
+                check(ChartTestAccess::plan(*bad->chart).config.at(2)==0x90 &&
+                      bad->log->toPlainText().contains("读取失败"),"failed reload keeps cache");
+            }
+            const auto host=read(paimageSettingsPath());
+            FpgaControlWorkspace sandbox(json,std::make_shared<paf8::SimulatedPaf8Firmware>(),true);
+            sandbox.offline->click();
+            check(read(paimageSettingsPath())==host && ChartTestAccess::plan(*sandbox.chart).config.at(2)==0x90,
+                  "empty INI path isolation");
+            std::cout<<"PASS INI migration, aliases, invalid, reload, buzzer and isolation"<<std::endl;
         }
         for(int version:{2,1,0}) {
             QTemporaryDir local;

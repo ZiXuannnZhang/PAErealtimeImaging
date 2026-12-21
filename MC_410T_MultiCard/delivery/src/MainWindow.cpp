@@ -1069,7 +1069,7 @@ void MainWindow::setupUI()
     // ══ 成像控制：两个独立按钮 + 状态 label，各占一行 ════════════════
     m_btnImagingConfig = new QPushButton("成像参数");
     m_btnImagingConfig->setObjectName("btnImagingConfig");
-    m_btnImagingConfig->setMinimumWidth(100);
+    m_btnImagingConfig->setMinimumWidth(80);
     m_btnImagingConfig->setAccessibleName("成像参数");
 
     m_lblFpgaWarmupStatus = new QLabel;
@@ -1119,7 +1119,14 @@ void MainWindow::setupUI()
     connect(m_cmbImagingMode, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
             this, &MainWindow::onImagingModeChanged);
 
-    ui->leftPanelLayout->addStretch(1);
+    auto column = ui->leftPanelLayout;
+    column->setContentsMargins(6,6,6,6);
+    column->insertStretch(column->indexOf(ui->grpLog), 1);
+    ui->horizontalLayout_2->setSpacing(3);
+    ui->edtPkEnd->setMinimumWidth(48);
+    ui->btnToggleSave->setStyleSheet("min-width:80px;padding:7px 8px;");
+    ui->verticalLayout_5->setContentsMargins(9,9,9,9);
+    ui->verticalLayout_5->setSpacing(6);
     ui->txtLog->document()->setMaximumBlockCount(500);
 
     // 工作七优化：左侧交互面板独立滚动，右侧信号显示区自适应窗口
@@ -1129,8 +1136,7 @@ void MainWindow::setupUI()
         leftScroll->setObjectName("leftScrollArea");
         leftScroll->setWidgetResizable(true);
         leftScroll->setFrameShape(QFrame::NoFrame);
-        leftScroll->setMinimumWidth(300);
-        leftScroll->setMaximumWidth(300);
+        leftScroll->setFixedWidth(256);
         // 左栏宽度固定，无需横向滚动
         leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         int idx = hl ? hl->indexOf(ui->leftPanel) : -1;
@@ -1159,8 +1165,11 @@ void MainWindow::setupUI()
         std::make_shared<paf8::Win32SerialTransport>()
 #ifdef MAINWINDOW_START_TEST_SEAM
         ,bool(testFirmware)
+#else
+        ,false
 #endif
-    );
+        ,paf8::enumerateSerialPorts, paimageSettingsPath());
+    m_fpga->findChild<QWidget *>("fpgaLogActions")->setFixedHeight(ui->logActionsLayout->sizeHint().height());
     auto layout = ui->horizontalLayout;
     layout->setContentsMargins(0,0,0,0);
     layout->setSpacing(0);
@@ -1199,8 +1208,15 @@ void MainWindow::setupUI()
     connect(m_sideToggle,&QToolButton::toggled,this,[this](bool open){
         m_fpga->side->setVisible(open);
         if (open) {
-            int width = qMax(360,qMin(m_sideWidth,this->width()-920));
-            m_rightSplitter->setSizes({qMax(300,this->width()-620-width),width});
+            auto applySideWidth = [this] {
+                if (!m_sideToggle->isChecked() || !m_fpga->side->isVisible()) return;
+                const int available = m_rightSplitter->contentsRect().width() - m_rightSplitter->handleWidth();
+                if (available <= 0) return;
+                const int side = qBound(360, m_sideWidth, qMax(360, available - 300));
+                m_rightSplitter->setSizes({qMax(300,available-side),side});
+            };
+            if (m_rightSplitter->contentsRect().width() > 0 && m_fpga->side->isVisible()) applySideWidth();
+            else QTimer::singleShot(0,this,applySideWidth);
         }
         QTimer::singleShot(0,this,&MainWindow::syncVisiblePlotsGeometry);
     });

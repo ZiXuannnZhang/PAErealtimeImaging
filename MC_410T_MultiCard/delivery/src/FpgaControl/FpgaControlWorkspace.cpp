@@ -1,5 +1,7 @@
 #include "FpgaControl/FpgaControlWorkspace.h"
 #include <QDir>
+#include <QPainter>
+#include <QSettings>
 #include <QFormLayout>
 #include <QFile>
 #include <QDateTime>
@@ -31,6 +33,78 @@ public:
         return io->exchange(frame,cancel);
     }
 };
+class OutputSwitch final : public QAbstractButton
+{
+public:
+    enum Kind { Main, Master, Child, Warmup };
+    OutputSwitch(QString title, Kind kind, QColor color, QString pin = {}, QAbstractButton *master = nullptr)
+        : kind_(kind), color_(color), pin_(pin), master_(master)
+    {
+        setText(title);
+        setAccessibleName(title + " " + pin);
+        setCheckable(true);
+        setFocusPolicy(Qt::StrongFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFixedHeight(kind == Main ? 38 : kind == Child ? 24 : 30);
+        setAttribute(Qt::WA_Hover);
+    }
+private:
+    Kind kind_;
+    QColor color_;
+    QString pin_;
+    QAbstractButton *master_;
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const bool available = !master_ || master_->isChecked();
+        const bool on = available && isChecked();
+        const bool hover = isEnabled() && underMouse();
+        if (!isEnabled()) p.setOpacity(available ? .82 : .55);
+        if (kind_ == Main || kind_ == Child || hasFocus() || hover) {
+            QColor bg(on ? (kind_ == Child ? "#103031" : "#142434") : "#18191C");
+            p.setBrush(hover ? bg.lighter(135) : bg);
+            p.setPen(hasFocus() ? QColor("#FFFFFF") : !on ? QColor("#383A40") :
+                     kind_ == Child ? color_ : QColor("#307ED0"));
+            const int radius = kind_ == Child ? 12 : 5;
+            p.drawRoundedRect(rect().adjusted(1,1,-1,-1),radius,radius);
+        }
+        const int mid = height()/2;
+        p.setPen(Qt::NoPen);
+        if (kind_ != Warmup) {
+            if (on) {
+                QColor glow = color_;
+                glow.setAlpha(55);
+                p.setBrush(glow);
+                p.drawEllipse(QPoint(13,mid),7,7);
+            }
+            p.setBrush(on ? color_ : QColor("#565C66"));
+            p.drawEllipse(QPoint(13,mid),4,4);
+        }
+        if (kind_ == Master || kind_ == Warmup) {
+            const int x = kind_ == Master ? width()-36 : 4;
+            p.setBrush(on ? color_ : QColor("#3A3E44"));
+            p.drawRoundedRect(x,mid-8,32,16,8,8);
+            p.setBrush(QColor(on ? "#FFFFFF" : "#AAAAAA"));
+            p.drawEllipse(QPoint(x+(on ? 24 : 8),mid),6,6);
+        }
+        QFont face = font();
+        face.setPixelSize(12);
+        face.setBold(kind_ != Warmup);
+        p.setFont(face);
+        p.setPen(QColor(on ? "#F3F8FF" : "#A0A6AF"));
+        const int x = kind_ == Warmup ? 42 : 23;
+        p.drawText(QRect(x,0,width()-x,kind_ == Main ? 22 : height()),Qt::AlignVCenter,text());
+        if (kind_ == Main) {
+            face.setPixelSize(10);
+            face.setBold(false);
+            p.setFont(face);
+            p.setPen(QColor(on ? "#A6C8E8" : "#858A91"));
+            p.drawText(QRect(x,19,width()-x,16),Qt::AlignVCenter,pin_);
+        }
+    }
+};
+
 template <class T> T *named(T *w, const char *name)
 {
     w->setObjectName(name);
@@ -43,15 +117,16 @@ QPushButton *button(const char *name, const char *text, const char *kind = "seco
     return b;
 }
 } // namespace
-FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<SerialTransport> io, bool fast, PortEnumerator enumerate)
-    : bridge(std::make_shared<SubmissionTransport>(io,startGate), fast), fastMode_(fast), path(configPath)
+FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<SerialTransport> io, bool fast, PortEnumerator enumerate, QString iniPath)
+    : bridge(std::make_shared<SubmissionTransport>(io,startGate), fast), fastMode_(fast), path(configPath), iniPath_(iniPath)
 {
     setObjectName("fpgaLeftPanel");
-    setFixedWidth(320);
+    setFixedWidth(256);
     setStyleSheet("QGroupBox{padding:5px;margin-top:12px;} QPushButton{padding:4px;} "
                   "QPushButton#btnStart:enabled,QPushButton[connState=connected]{background:#009999;color:white;}"
+                  "QPushButton#btnStart,QPushButton#btnStop,QPushButton#btnOfflineCheck{min-height:24px;} "
                   "QPushButton#btnStop:enabled{background:#D13438;color:white;}"
-                  "QPlainTextEdit{background:#1E1E1E;color:#ddd;} QLabel#lblRunAlert,QLabel#lblFormError{color:#FF7B72;}");
+                  "QGroupBox#grpFpgaLog{margin-top:10px;padding:12px 0px 0px 0px;}  QLabel#lblRunAlert,QLabel#lblFormError{color:#FF7B72;}");
     ControlConfig c = ControlConfig::makeDefault();
     QString loadError;
     try
@@ -76,6 +151,10 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         loadError = e.what();
         dirty = true;
     }
+    for (int g : ChannelTable::kIntegratedRowChannels)
+        activeLowByChannel_[g] = c.channels[g].activeLow;
+    const QStringList startupWarnings = reloadActiveLowFromIni(c);
+    applyActiveLow(c);
     auto stack = new QVBoxLayout(this);
     stack->setContentsMargins(6, 6, 6, 6);
     stack->setSpacing(5);
@@ -95,15 +174,14 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     port->setText(QString::fromStdString(c.port));
     row->addWidget(portCombo, 1);
     link = button("btnConnect", "未连接");
-    link->setFixedWidth(88);
-    row->addWidget(link);
+    link->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    conn->addWidget(link);
     savedConfig = c;
     savedConfig.port = normalizeComPort(c.port);
     canSaveBuzzer = !savedConfig.port.empty() && loadError.isEmpty() && !migration.requiresConfirm && !migration.backupFailed;
     buzzer = named(new QCheckBox("蜂鸣器仅故障/急停报警"), "checkBuzzerAlertOnly");
     buzzer->setChecked(c.buzzerAlertOnly);
     buzzer->setToolTip("运行中停止、断开、关窗、保护停机及板端故障或拒帧仍会鸣响");
-    conn->addWidget(buzzer);
     bridge.controller.setBuzzerAlertOnly(c.buzzerAlertOnly);
     connect(buzzer, &QCheckBox::toggled, this, [this](bool value) {
         bridge.controller.setBuzzerAlertOnly(value);
@@ -113,6 +191,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
             record("蜂鸣器设置将在离线检查保存参数时写入");
             return;
         }
+        applyActiveLow(savedConfig);
         savedConfig.buzzerAlertOnly = value;
         try
         {
@@ -131,11 +210,11 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     start = button("btnStart", "开始运行", "run");
     stop = button("btnStop", "停止运行", "stop");
     offline = button("btnOfflineCheck", "离线检查");
-    for (auto b : {start, stop, offline})
-    {
-        actions->addWidget(b);
-        b->setMinimumHeight(38);
-    }
+    actions->setSpacing(6);
+    actions->addWidget(start,1);
+    actions->addWidget(offline,1);
+    run->addWidget(stop);
+    for (auto b : {start, stop, offline}) b->setMinimumHeight(34);
     alert = named(new QLabel, "lblRunAlert");
     alert->setWordWrap(true);
     run->addWidget(alert);
@@ -161,7 +240,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     auto scroll = paramScroll_ = named(new QScrollArea, "paramScroll");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    motor = new MotorParamPanel(c.motor, edited, changed);
+    motor = new MotorParamPanel(c.motor, edited, changed, {true,false,true});
     static_cast<QFormLayout*>(motor->layout())->setRowWrapPolicy(QFormLayout::WrapLongRows);
     motor->total->setMinimumWidth(72);
     motor->steps->setMinimumWidth(72);
@@ -170,27 +249,54 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     form->setContentsMargins(0, 0, 0, 0);
     outputs = new QGroupBox("输出开关与预热");
     auto grid = new QGridLayout(outputs);
-    grid->setHorizontalSpacing(4);
-    auto add = [&](const char *name, QString text, bool checked, int r, int col, int span = 1) {
-        auto check = named(new QCheckBox(text), name);
-        check->setChecked(checked);
-        grid->addWidget(check, r, col, 1, span);
-        connect(check, &QCheckBox::toggled, this, changed);
-        return check;
+    grid->setContentsMargins(6,6,6,6);
+    grid->setSpacing(6);
+    grid->setColumnStretch(0,1);
+    grid->setColumnStretch(1,1);
+    using Switch = OutputSwitch;
+    auto add = [&](const char *name, Switch *control, bool checked) {
+        named(control,name);
+        control->setChecked(checked);
+        connect(control,&QAbstractButton::toggled,this,changed);
+        return control;
     };
-    auto sw = c.switches;
-    motorOn = add("checkMotor", "电机开关（电机 1 · J3-17）", sw.motor, 0, 0, 3);
-    laser = add("checkLaser", "激光器开关", sw.laser, 1, 0);
-    laser1 = add("checkLaser1", "Laser 1", sw.laser1, 1, 1);
-    laser2 = add("checkLaser2", "Laser 2", sw.laser2, 1, 2);
-    daq = add("checkDaq", "DAQ 开关（J3-21）", sw.daq, 2, 0, 3);
-    warmup = add("checkWarmup", "激光器预热", c.warmup.enabled, 3, 0);
+    const auto sw = c.switches;
+    daq = add("checkDaq",new Switch("DAQ",Switch::Main,QColor("#FFA657"),"J3-21"),sw.daq);
+    motorOn = add("checkMotor",new Switch("Motor1",Switch::Main,QColor("#58A6FF"),"J3-17"),sw.motor);
+    grid->addWidget(daq,0,0);
+    grid->addWidget(motorOn,0,1);
+    auto lasers = new QFrame;
+    lasers->setStyleSheet("QFrame{background:#101E24;border:1px solid #23525A;border-radius:6px;}");
+    auto pair = new QGridLayout(lasers);
+    pair->setContentsMargins(6,1,6,5);
+    pair->setHorizontalSpacing(6);
+    pair->setVerticalSpacing(3);
+    laser = add("checkLaser",new Switch("激光器总控",Switch::Master,QColor("#009E92")),sw.laser);
+    laser1 = add("checkLaser1",new Switch("Laser 1",Switch::Child,QColor("#00D4B2"),{},laser),sw.laser1);
+    laser2 = add("checkLaser2",new Switch("Laser 2",Switch::Child,QColor("#56D364"),{},laser),sw.laser2);
+    pair->addWidget(laser,0,0,1,2);
+    auto divider = new QFrame;
+    divider->setFixedHeight(1);
+    divider->setStyleSheet("background:#315055;border:none;");
+    pair->addWidget(divider,1,0,1,2);
+    pair->addWidget(laser1,2,0);
+    pair->addWidget(laser2,2,1);
+    grid->addWidget(lasers,1,0,1,2);
+    auto heat = named(new QFrame,"warmupRow");
+    heat->setStyleSheet("QFrame#warmupRow{background:#18191C;border:1px solid #383A40;border-radius:5px;}");
+    auto heatRow = new QHBoxLayout(heat);
+    heatRow->setContentsMargins(2,0,6,0);
+    heatRow->setSpacing(4);
+    grid->addWidget(heat,2,0,1,2);
+    warmup = add("checkWarmup",new Switch("激光预热",Switch::Warmup,QColor("#0078D4")),c.warmup.enabled);
+    heatRow->addWidget(warmup,1);
     lastSeconds = c.warmup.seconds;
     seconds = named(new QLineEdit(QString::number(lastSeconds, 'g', QLocale::FloatingPointShortest)), "editWarmupSeconds");
-    seconds->setMaximumWidth(76);
+    seconds->setFixedWidth(60);
+    seconds->setAlignment(Qt::AlignCenter);
     seconds->setAccessibleName("预热时间 (s)");
-    grid->addWidget(seconds, 3, 1);
-    grid->addWidget(new QLabel("s"), 3, 2);
+    heatRow->addWidget(seconds);
+    heatRow->addWidget(new QLabel("s"));
     connect(seconds, &QLineEdit::textChanged, this, edited);
     form->addWidget(outputs);
     form->addWidget(motor);
@@ -201,9 +307,18 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     log = named(new QPlainTextEdit, "fpgaLogView");
     log->setReadOnly(true);
     log->setMaximumBlockCount(500);
-    log->setFixedHeight(100);
-    stack->addWidget(new QLabel("事件日志"));
-    stack->addWidget(log, 1);
+    log->setFixedHeight(112);
+    auto logs = group("控制日志");
+    logs->parentWidget()->setObjectName("grpFpgaLog");
+    logs->setContentsMargins(9,9,9,9);
+    logs->setSpacing(6);
+    logs->addWidget(log);
+    auto footer = named(new QWidget, "fpgaLogActions");
+    auto bottom = new QHBoxLayout(footer);
+    bottom->setContentsMargins(0,0,0,0);
+    bottom->addWidget(buzzer,0,Qt::AlignVCenter);
+    logs->addWidget(footer);
+    for (const auto &warning : startupWarnings) record(warning);
     side = named(new QWidget(this), "fpgaSidePanel");
     side->setMinimumWidth(360);
     auto right = new QVBoxLayout(side);
@@ -214,17 +329,16 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     right->addWidget(tabs, 1);
     auto page = new QWidget;
     auto v = new QVBoxLayout(page);
-    v->setContentsMargins(12, 14, 12, 14);
+    v->setContentsMargins(4, 14, 4, 14);
     v->setSpacing(14);
-    table = new ChannelTable(c, edited, changed);
+    table = new ChannelTable(c, edited, changed, ChannelTable::Mode::Integrated);
     v->addWidget(table, 1);
-    table->verticalHeader()->setMinimumSectionSize(41);
     table->verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     auto hint = new QLabel("Q 延迟相对于同组外触发首沿。频率不同时，仅首沿按设定偏移，后续各自计时。");
     hint->setWordWrap(true);
     v->addWidget(hint);
     tabs->addTab(page, "输出通道");
-    chart = new TimingChart;
+    chart = new TimingChart(nullptr, TimingChart::Mode::Integrated);
     tabs->addTab(chart, "时序预览");
     status = new RunStatusPage;
     tabs->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);
@@ -289,9 +403,66 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         record(migration.warning);
     record(loadError.isEmpty() ? "参数已载入，可先离线检查" : "配置读取失败，已使用默认值：" + loadError);
 }
+void FpgaControlWorkspace::applyActiveLow(ControlConfig &c) const
+{
+    for (int g : ChannelTable::kIntegratedRowChannels)
+        c.channels[g].activeLow = activeLowByChannel_[g];
+}
+
+QStringList FpgaControlWorkspace::reloadActiveLowFromIni(const ControlConfig &seed)
+{
+    if (iniPath_.isEmpty()) return {};
+    QSettings ini(iniPath_, QSettings::IniFormat);
+    ini.sync();
+    ini.beginGroup("FpgaActiveLow");
+    const auto keys = ini.childKeys(); // Force lazy INI parsing before applying any changes.
+    auto failure = [&](QString action) {
+        return QString("[FpgaActiveLow] %1失败 %2 (%3)").arg(action, iniPath_,
+            ini.status() == QSettings::FormatError ? "格式错误" : "访问失败");
+    };
+    QFile source(iniPath_);
+    if (ini.status() != QSettings::NoError || (source.exists() && !source.open(QIODevice::ReadOnly)))
+        return {failure("读取")};
+    source.close();
+    constexpr const char *canonical[] = {"Motor1","","","Laser1_CLK","Laser1_Q","Laser2_CLK","Laser2_Q","DAQ"};
+    QStringList warnings;
+    auto next = activeLowByChannel_;
+    QStringList missing;
+    for (int g : ChannelTable::kIntegratedRowChannels) {
+        QString key = canonical[g];
+        if (!keys.contains(key)) {
+            const auto spaced = QString(key).replace('_',' ');
+            const auto joined = QString(key).remove('_');
+            if (keys.contains(spaced)) key = spaced;
+            else if (keys.contains(joined)) key = joined;
+            else {
+                next[g] = seed.channels[g].activeLow;
+                missing << key;
+                continue;
+            }
+        }
+        const auto value = ini.value(key);
+        const bool list = value.metaType().id() == QMetaType::QStringList;
+        const auto raw = list ? value.toStringList().join(",") : value.toString();
+        const auto token = raw.trimmed();
+        next[g] = !list && token == "1";
+        if (list || (token != "0" && token != "1"))
+            warnings << QString("[FpgaActiveLow] %1=%2 非法，回退 0").arg(key,raw);
+    }
+    if (ini.status() != QSettings::NoError) return {failure("读取")};
+    activeLowByChannel_ = next;
+    if (!missing.isEmpty()) {
+        for (int g : ChannelTable::kIntegratedRowChannels)
+            if (missing.contains(canonical[g])) ini.setValue(canonical[g], int(next[g]));
+        ini.sync();
+        if (ini.status() != QSettings::NoError) warnings << failure("补写");
+    }
+    return warnings;
+}
+
 void FpgaControlWorkspace::record(QString msg)
 {
-    log->appendPlainText(QTime::currentTime().toString("HH:mm:ss  ") + msg);
+    log->appendPlainText(QTime::currentTime().toString("[HH:mm:ss] ") + msg);
 }
 void FpgaControlWorkspace::parameters()
 {
@@ -332,7 +503,10 @@ void FpgaControlWorkspace::renderFormErrors(bool save)
         {
             motor->layout()->activate();
             paramScroll_->widget()->layout()->activate();
-            paramScroll_->ensureWidgetVisible(motor->error, 8, 12);
+            // Let QScrollArea update its range after the error row expands the form.
+            QTimer::singleShot(0, this, [this] {
+                if (motor->error->isVisible()) paramScroll_->ensureWidgetVisible(motor->error, 8, 12);
+            });
         }
     }
 }
@@ -356,7 +530,10 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
     portError_ = resolvedPort().empty() ? "请输入有效串口名（如 COM7）" : "";
     if (save)
         table->commitPendingEdit();
+    if (save && !locked && !iniPath_.isEmpty())
+        for (const auto &warning : reloadActiveLowFromIni(savedConfig)) record(warning);
     ControlConfig c = ControlConfig::makeDefault();
+    applyActiveLow(c);
     c.buzzerAlertOnly = buzzer->isChecked();
     c.switches = {motorOn->isChecked(), laser->isChecked(), laser1->isChecked(), laser2->isChecked(), daq->isChecked()};
     motor->direction->setEnabled(c.switches.motor);
@@ -385,49 +562,15 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
         timingError_.clear();
         lastValidPlan_ = p;
         chart->setPlan(lastValidPlan_);
-        auto n = c.motor.totalSteps;
         QStringList active;
-        if (p.hasMotor)
-            active << "电机 1";
-        if (c.channelActive(4))
-            active << "激光 1";
-        if (c.channelActive(6))
-            active << "激光 2";
-        if (p.hasDaq)
-            active << "DAQ";
+        if (p.hasDaq) active << "DAQ";
+        if (p.hasMotor) active << "Motor1";
+        if (c.channelActive(4)) active << "Laser1";
+        if (c.channelActive(6)) active << "Laser2";
         QString output = "实际输出：" + active.join(" + ");
-        QString summary = output + (n ? QString("\n全局周期 G = %1").arg(p.groups) : "\n连续无限运行（手动停止）");
-        if (n && p.hasMotor)
-            summary += QString("  ·  末组 %1 STEP").arg((n - 1) % p.groupSize + 1);
-        if (p.hasMotor)
-            summary += QString("\n组内 STEP  %1 Hz").arg(double(kClockHz) / p.pulses[0].period, 0, 'g', 8);
-        if (p.warmupBoundaryTicks)
-        {
-            auto sec = [](uint64_t ticks) { return QString::number(double(ticks) / kClockHz, 'f', 3); };
-            auto wait = p.warmupBoundaryTicks - p.laserRefTick;
-            bool aligned = wait > p.warmupRequestedTicks;
-            if (!p.laserRefTick && !aligned)
-                summary += "\n预热等待 B = " + sec(wait) + " s（自首路激光外触发 CLK 起算）";
-            else
-                summary += QString("\n首 CLK %1 s · 实际等待 %2 s · 正式窗口起点 B = %3 s")
-                    .arg(sec(p.laserRefTick), sec(wait), sec(p.warmupBoundaryTicks));
-            if (aligned)
-                summary += "（输入 " + seconds->text().trimmed() + " s，按基准周期向上对齐）";
-            if (p.pulses[3].period && p.pulses[5].period && p.pulses[3].delay != p.pulses[5].delay)
-                summary += "\n双激光首 CLK 存在偏置，以上等待以最早一路起算，较晚一路至 B 的等待略短。";
-        }
-        if (n)
-            summary += QString("\n扫描 %1 s  ·  总计 %2 s")
-                           .arg(double(p.sequenceEnd - p.warmupBoundaryTicks) / kClockHz, 0, 'f', 3)
-                           .arg(double(p.sequenceEnd) / kClockHz, 0, 'f', 3);
-        if (p.warmupBoundaryTicks)
-            summary += "\n定时到达不代表实测光强已稳定。";
-        if (p.asyncRates)
-            summary += "\n异步频率模式，仅按基准周期对齐边界 B，后续周期不锁相。";
-        motor->summary->setText(summary);
         previewText_ = migration.requiresConfirm ? migration.warning :
-                     output + QString("    |    基准周期 %1 μs").arg(p.baseCycleTicks / 50., 0, 'g', 9) +
-                     (p.asyncRates ? "    |    异步频率" : "");
+                     output + QString("  |  基准周期 %1 μs").arg(p.baseCycleTicks / 50., 0, 'g', 9) +
+                     (p.asyncRates ? "  |  异步频率" : "");
         renderFormErrors(save);
         if (save && portError_.isEmpty() && timingError_.isEmpty())
         {
@@ -472,7 +615,6 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
     catch (const std::exception &e)
     {
         timingError_ = QString::fromUtf8(e.what());
-        motor->summary->clear();
         chart->setPlan(std::nullopt);
         renderFormErrors(save);
     }

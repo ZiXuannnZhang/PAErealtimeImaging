@@ -10,7 +10,11 @@ class TimingChart final : public QWidget
     bool dark_ = false;
   public:
     void setDarkTheme(bool dark);
-    explicit TimingChart(QWidget *parent = nullptr);
+    enum class Mode { Standalone, Integrated };
+    explicit TimingChart(QWidget *parent = nullptr, Mode mode = Mode::Standalone);
+    int channelForRow(int row) const;
+    QString rowName(int row) const;
+    QColor channelColor(int g) const;
     void setPlan(const std::optional<paf8::Compiled> &plan);
     uint64_t windowStart() const { return start_; }
     uint64_t windowSpan() const { return span_; }
@@ -41,6 +45,7 @@ class TimingChart final : public QWidget
 
   private:
     friend struct ChartTestAccess;
+    const Mode mode_;
     PaintStats stats_;
     std::optional<int> hoverPx_;
     uint64_t tickAt(int px, int width) const;

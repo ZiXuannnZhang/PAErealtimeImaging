@@ -19,13 +19,13 @@
      <widget class="QWidget" name="leftPanel" native="true">
       <property name="minimumSize">
        <size>
-        <width>300</width>
+        <width>0</width>
         <height>0</height>
        </size>
       </property>
       <property name="maximumSize">
        <size>
-        <width>300</width>
+        <width>16777215</width>
         <height>16777215</height>
        </size>
       </property>
@@ -279,7 +279,7 @@
              <string>每隔多少个触发更新一次显示（值越大刷新越慢，CPU占用越低）</string>
             </property>
             <property name="text">
-             <string>刷新间隔(触发):</string>
+             <string>刷新间隔:</string>
             </property>
            </widget>
           </item>
@@ -309,7 +309,7 @@
 例如：0-50000表示使用前50000个采样点</string>
             </property>
             <property name="text">
-             <string>峰峰值统计范围:</string>
+             <string>统计范围:</string>
             </property>
            </widget>
           </item>
@@ -523,7 +523,7 @@
        <item>
         <widget class="QGroupBox" name="grpLog">
          <property name="title">
-          <string>运行日志</string>
+          <string>采集日志</string>
          </property>
          <layout class="QVBoxLayout" name="verticalLayout_5">
           <item>

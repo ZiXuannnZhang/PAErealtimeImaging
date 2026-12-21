@@ -40,7 +40,32 @@ uint64_t boundedTick(long double value, uint64_t maximum)
 }
 } // namespace
 
-TimingChart::TimingChart(QWidget *parent) : QWidget(parent)
+int TimingChart::channelForRow(int row) const
+{
+    constexpr int original[] = {0, -1, 3, 4, 5, 6, 7};
+    constexpr int kIntegratedOrder[] = {7, 0, -1, 3, 4, 5, 6};
+    return mode_ == Mode::Integrated ? kIntegratedOrder[row] : original[row];
+}
+
+QString TimingChart::rowName(int row) const
+{
+    const int g = channelForRow(row);
+    if (mode_ == Mode::Standalone)
+        return g == -1 ? "电机 1 DIR" : g ? paf8::names[g] : "电机 1 STEP";
+    if (g == -1) return "Motor1 DIR";
+    constexpr const char *labels[] = {"Motor1 STEP", "", "", "Laser1 CLK", "Laser1 Q", "Laser2 CLK", "Laser2 Q", "DAQ"};
+    return labels[g];
+}
+
+QColor TimingChart::channelColor(int g) const
+{
+    if (g == 7) return QColor(dark_ ? "#FFA657" : "#2653b5");
+    if (g == 0 || g == -1) return QColor(dark_ ? "#58A6FF" : "#006dc2");
+    if (g == 3 || g == 4) return QColor(dark_ ? "#00D4B2" : "#00826b");
+    return QColor(dark_ ? "#56D364" : "#258753");
+}
+
+TimingChart::TimingChart(QWidget *parent, Mode mode) : QWidget(parent), mode_(mode)
 {
     setObjectName("timingChart");
     auto layout = new QVBoxLayout(this);
@@ -319,7 +344,8 @@ void TimingChart::paintEvent(QPaintEvent *)
     p.drawText(QRect(16, bottom, left - 18, 28), Qt::AlignVCenter, "时间 μs");
     // Relative scale avoids identical labels when zooming far from t = 0.
     const bool relative = start_ / span_ > 1000;
-    const int divisions = w >= 840 ? 8 : w >= 465 ? 4 : 2;
+    const int divisions = w >= 840 ? 8 : w >= 465 ? 4 :
+                          mode_ == Mode::Integrated && w < 245 ? 1 : 2;
     for (int i = 0; i <= divisions; ++i)
     {
         const int x = left + w * i / divisions;
@@ -337,17 +363,16 @@ void TimingChart::paintEvent(QPaintEvent *)
                    label);
     }
 
-    constexpr int order[] = {0, -1, 3, 4, 5, 6, 7};
     for (int row = 0; row < 7; ++row)
     {
-        const int g = order[row], y = rowGeometry(row).top();
+        const int g = channelForRow(row), y = rowGeometry(row).top();
         const bool dir = g == -1;
         const auto &pulse = plan_->pulses[dir ? 0 : g];
         const bool enabled = pulse.period != 0;
-        const QColor line(row < 2 ? (dark_ ? "#58A6FF" : "#006dc2") : row < 4 ? (dark_ ? "#00D4B2" : "#00826b") : row < 6 ? (dark_ ? "#56D364" : "#258753") : (dark_ ? "#FFA657" : "#2653b5"));
+        const QColor line = channelColor(g);
         p.setFont(mainFont);
         p.setPen(enabled ? QColor((dark_ ? "#eeeeee" : "#162e48")) : QColor("#74889a"));
-        const QString name = dir ? "电机 1 DIR" : g ? paf8::names[g] : "电机 1 STEP";
+        const QString name = rowName(row);
         p.drawText(QRect(18, y, left - 20, rowH / 2), Qt::AlignBottom, name);
         p.setFont(small);
         p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
