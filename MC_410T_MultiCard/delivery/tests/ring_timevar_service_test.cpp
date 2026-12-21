@@ -14,7 +14,8 @@ struct RingTimevarServiceTest {
     static int base(int c,int w) { return (c==0 ? 339 : 389)+13*w; }
 
     // Preserve identical raw sentinels across the +5 delay change.
-    static std::vector<float> probe(QString path, bool cut, bool remove, int length, int delta) {
+    static std::vector<float> probe(QString path, bool cut, bool remove, int length, int delta,
+                                    int singlePos=-1, int singleOffset=0) {
         const bool fbp=path!="DAS", fused=path=="cuda";
         ring_input::NativeMapping shm;
         ring_input::Mutex mutex;
@@ -31,7 +32,7 @@ struct RingTimevarServiceTest {
             enabled.append(c==0||c==3?1:0);
             radii.append(.004);
         }
-        QJsonObject ring{{"sampDepth",depth},{"daqHz",10e6},{"alinesPerChannelPerBlock",6},
+        QJsonObject ring{{"sampDepth",depth},{"daqHz",singlePos>=0 && !cut ? 60e6 : 10e6},{"alinesPerChannelPerBlock",6},
             {"alinesPerChannelPerFrame",3},{"alinesPerFrame",lines},{"enabledChannels",enabled},
             {"sysDelayPerChannel",delays},{"fov",.02},{"gridSize",.001},{"radius",.004},
             {"radiusPerChannel",radii},{"multiRadius",1},{"sectorCcw",1},{"sectorStartDeg",180.},
@@ -51,6 +52,10 @@ struct RingTimevarServiceTest {
         for(int pos=0;pos<lines;++pos) {
             const int c=channels[pos]=(pos%2)*3,w=pos/2%2;
             angles[pos]=180+(pos%2)*180+(pos/4+w)*60;
+            if (singlePos>=0) {
+                if (pos==singlePos) raw[pos*depth+base(c,w)+singleOffset]=1024.f;
+                continue;
+            }
             for(int offset : {-1,0,19,20,24,25,30,35})
                 raw[pos*depth+base(c,w)+offset]=float(100*pos+offset+2);
         }
@@ -59,12 +64,18 @@ struct RingTimevarServiceTest {
              ==ring_input::Result::Ok,"DBR publish");
         svc.processRingPulse(1,1,{0,5,5});
         need(svc.m_running && h->frame_seq==1,"DBR frame not published");
-        for(int pos=lines-4;pos<lines;++pos) {
+        if (fused) {
+            need(svc.m_testLastRingProgress["preprocess_backend"]=="cuda" &&
+                 svc.m_testCudaMeta.size()==lines,"missing CUDA submission");
+        }
+        for(int pos=fused?0:lines-4;pos<lines;++pos) {
             const int c=channels[pos],w=pos/2%2;
             const int b=base(c,w)+(c==3&&w==1?delta:0),first=cut?b:0;
             const int end=remove?std::min(depth,b+length):0;
             if(fused) {
-                need(svc.m_testCudaZeroRows[c][w]==end,"fused endpoint mismatch");
+                const auto& m=svc.m_testCudaMeta[pos];
+                need(m.zeroRows==end && m.cut==first && !m.clipEnabled && m.shift==0,
+                     "expanded CUDA row metadata mismatch");
                 continue;
             }
             const auto& samples=svc.m_testDbrSamples[c][w];
@@ -72,11 +83,39 @@ struct RingTimevarServiceTest {
             for(int t=first;t<depth;++t)
                 need(samples[t-first]==(t<end?0:raw[pos*depth+t]),"DBR sample mismatch");
         }
-        std::cout<<"PASS path="<<path.toStdString()<<" cut="<<cut<<" remove="<<remove
+        if (singlePos<0) std::cout<<"PASS path="<<path.toStdString()<<" cut="<<cut<<" remove="<<remove
                  <<" L="<<length<<" Ch3/wl2 delta="<<delta<<'\n';
         auto image=svc.m_ringDisplay0;
         image.insert(image.end(),svc.m_ringDisplay1.begin(),svc.m_ringDisplay1.end());
         return image;
+    }
+
+    static void cudaSentinels() {
+        // A single impulse on one middle angular line. With no cut, sample
+        // faster to keep the uncut impulse inside this synthetic field of view.
+        for (bool cut : {false,true}) for (int c : {0,3}) for (int w : {0,1})
+        for (int offset : {19,20,24,25,30}) for (int delta : {0,5}) {
+            const int pos=4+2*w+(c==3);
+            const auto off=probe("cuda",cut,false,20,delta,pos,offset);
+            const auto on=probe("cuda",cut,true,20,delta,pos,offset);
+            need(off.size()==2*frame && on.size()==off.size(),"sentinel frame shape");
+            const bool masked=offset < 20+(c==3 && w==1 ? delta : 0);
+            double energy=0, result=0, diff=0;
+            for (int i=0;i<frame;++i) {
+                const auto other=(1-w)*frame+i;
+                need(off[other]==0 && on[other]==0,"sentinel leaked into other wavelength");
+                const double ref=off[w*frame+i], actual=on[w*frame+i];
+                energy+=ref*ref;
+                result+=actual*actual;
+                diff+=(actual-ref)*(actual-ref);
+            }
+            std::cout<<"CUDA sentinel cut="<<cut<<" ch="<<c<<" wl="<<w+1<<" b+"<<offset
+                     <<" Ch3/wl2 delta="<<delta<<" masked="<<masked<<" off="<<energy
+                     <<" on="<<result<<" diff="<<diff<<std::endl;
+            need(std::isfinite(energy) && energy>0,"impulse not observable with DBR off");
+            need(masked ? result==0 : diff<=1e-10*energy,"CUDA single impulse mismatch");
+        }
+        std::cout<<"PASS 80 isolated CUDA impulses, 160 submissions, 12 metadata rows each"<<std::endl;
     }
 
     static void relativeDbr() {
@@ -173,6 +212,7 @@ struct RingTimevarServiceTest {
     }
 };
 int main(int argc,char** argv) {QCoreApplication app(argc,argv);try {
+    if(app.arguments().contains("--cuda-sentinel")) {RingTimevarServiceTest::cudaSentinels();return 0;}
     if(app.arguments().contains("--relative-dbr")) {RingTimevarServiceTest::relativeDbr();return 0;}
     RingTimevarServiceTest::run();std::cout<<"PASS service config atomicity, failure whole-block barrier, raw isolation, round/stale/reset\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

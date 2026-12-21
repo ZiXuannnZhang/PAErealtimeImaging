@@ -22,15 +22,19 @@
         const bool applyWaiting = applyAt == "pending" || applyAt == "running" || applyAt == "retry" || applyAt == "rebuild";
         const int count = two ? 2 : 1;
         const int skip = imageEnd.startsWith("overlap-") ? 6 : 0;
-        const int logical = verifyImage ? 80 + skip : switchImage ? 16 : 8;
+        const bool revisions = imageEnd=="overlap-revisions";
+        const int logical = revisions ? 14 : verifyImage ? 80 + skip : switchImage ? 16 : 8;
         const int alines = logical * count;
         const int imageLogical = shorterImage ? logical-4 : logical;
-        const double timeoutSec = hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" || imageEnd=="overrun-race" ? 0 :
+        const double timeoutSec = revisions ? 1.5 : hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" || imageEnd=="overrun-race" ? 0 :
             verifyImage ? 0.8 : switchImage ? 7.0 : 0.4;
         constexpr int samples = 1000, duration = 4*samples, payload = 1440, delay = 1000;
         check(controls >= 0 && controls <= 3 && (!missing || two), "valid raw replay flags");
         QTemporaryDir temp;
-        const QString rootName=setting("--output",temp.path());
+        // Optional audit directory for the two-revision replay only. The
+        // existing empty-directory guard also protects this entry point.
+        const QString auditRoot=revisions ? qEnvironmentVariable("PAE_OVERLAP_REPLAY_OUTPUT") : QString{};
+        const QString rootName=setting("--output",auditRoot.isEmpty()?temp.path():auditRoot);
         check(!rootName.isEmpty() && QDir().mkpath(rootName), "replay output");
         const QDir root(rootName);
         check(root.entryList(QDir::AllEntries | QDir::NoDotAndDotDot).empty(), "new dedicated replay output only");
@@ -45,7 +49,7 @@
         prefs.beginGroup("RingConfigDialog/Defaults");
         prefs.setValue("totalAlines",alines-skip*count); prefs.setValue("scanOverlapAlines",skip*count); prefs.setValue("timeoutResetSec",timeoutSec);
         prefs.setValue("block",4); prefs.setValue("fovMm",4); prefs.setValue("gridMm",0.1);
-        prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage || (verifyImage && imageEnd!="video-off"));
+        prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage || (verifyImage && !revisions && imageEnd!="video-off"));
         prefs.setValue("ringVideoResolution",640);
         for(int c=0;c<8;++c) prefs.setValue(QString("ch%1").arg(c),c<count);
         prefs.endGroup(); prefs.sync();
@@ -99,6 +103,47 @@
                   w.m_acquisitionRoundPlan.acceptedRevision>0,"latest accepted policy stored");
         };
         if (applyAt=="pre") applyPolicy(timeoutOnly);
+#ifdef MAINWINDOW_START_TEST_SEAM
+        struct Deferred {
+            std::mutex mutex;
+            TriggerGroupConstPtr first, last;
+            FrontendPreprocessor::RingSink feed;
+            paimage::HostOutput::FrontendImagingGateClosedSink gate;
+            paimage::RoundIdentity old;
+            std::uint64_t threshold=0;
+            std::atomic<int> gates{0};
+            std::atomic<bool> validGate{true};
+        };
+        const auto deferred=std::make_shared<Deferred>();
+        if (revisions) NetworkController::testWrapRingCallbacks=[deferred](auto& feed,auto& gate) {
+            deferred->feed=feed;
+            deferred->gate=gate;
+            feed=[deferred](const TriggerGroupConstPtr& frame) {
+                if (frame && frame->roundGeneration==0) {
+                    std::lock_guard<std::mutex> lock(deferred->mutex);
+                    if (frame->logicalTriggerIndex==0) {
+                        deferred->first=frame; // hold one real prefix frame until revision 2
+                        return ImagingSubmitResult::Accepted;
+                    }
+                    if (frame->logicalTriggerIndex==13) deferred->last=frame;
+                }
+                return deferred->feed(frame);
+            };
+            gate=[deferred](paimage::RoundIdentity round,std::uint64_t cap) {
+                if (cap!=14 || round.roundGeneration!=std::uint64_t(deferred->gates.load()))
+                    deferred->validGate=false;
+                if (!round.roundGeneration) {
+                    deferred->old=round;
+                    deferred->threshold=cap;
+                } else {
+                    // Corrupt only the notification, after the real P+1 admission decision.
+                    const std::uint64_t caps[]={14,14,12,13,15};
+                    deferred->gate(round,round.roundGeneration<5 && cap==14 ? caps[round.roundGeneration] : 0);
+                }
+                ++deferred->gates;
+            };
+        };
+#endif
         w.startListeningWithIPs(two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
                                      QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"raw oracle listen");
@@ -279,7 +324,9 @@
         quint64 newSession=0;
         QJsonArray stops;
 #ifndef PAE_RAW_REPLAY_BASELINE
-        if (verifyImage) {
+        if (revisions) {
+#include "mainwindow_overlap_revisions.inc"
+        } else if (verifyImage) {
             expected.back().expectedL=logical;
             expected.back().variable=timeoutOnly;
             const auto firstRoundDir=expected.back().dir;
@@ -366,6 +413,12 @@
                     waitFor([&]{return finished()==2 &&
                         w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete;},
                         "FBP endsInput drains and binds PNG at P");
+                    if (imageEnd=="overlap-plus") {
+                        const auto text=w.m_lblImagingStatus->text();
+                        check(text.contains("新成像配置未生效") && text.contains("当前单圈 80，重叠 6") &&
+                              widget<QLabel>(*w.m_imagingDisplayWindow,"ringImagingStatus")->text()==text,
+                              "main and popup status must identify the still-active imaging split");
+                    }
                     const auto ui=w.m_roundUi.snapshot();
                     check(ui.previewGateClosed==(scans>logical) && ui.reconProgress.pendingRows==0 &&
                           ui.reconProgress.accumulated==20,"P/P+1 gate and FBP tail");

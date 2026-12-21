@@ -1369,8 +1369,7 @@ void ImagingSvc::processFbpDevice(const QVector<float>& raw,const QVector<float>
                                  m_fbpSettings.invert,m_ringTimevarGpu.handle()))
         throw std::runtime_error(ring_fbp_preprocess_error());
 #ifdef RING_TIMEVAR_TEST_SEAM
-    for (int c = 0; c < 8; ++c) for (int w = 0; w < 2; ++w)
-        m_testCudaZeroRows[c][w] = params[c][w].zeroRows;
+    m_testCudaMeta = meta; // Exact per-line arguments of the successful device call.
 #endif
     m_fbpPreprocessUs=ring_shm_obs::steadyNowUs()-preprocessStart;
     const auto accumulateStart=ring_shm_obs::steadyNowUs();

@@ -64,7 +64,7 @@ private:
     QJsonObject m_testLastRingProgress;
     // Test-only taps before angular processing and after successful fused submission.
     std::vector<float> m_testDbrSamples[8][2];
-    int m_testCudaZeroRows[8][2]{};
+    std::vector<RingFbpPreprocessLine> m_testCudaMeta;
 #endif
     void processMessage(const QJsonObject &msg);
     void processConfigure(const QJsonObject &params);

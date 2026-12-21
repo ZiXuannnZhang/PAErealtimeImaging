@@ -1,4 +1,5 @@
 #include "NetworkController.h"
+#include <utility>
 #include "FileSaver.h"
 #include "NetworkDiagnostics.h"
 #include <QtConcurrent/QtConcurrentRun>
@@ -413,6 +414,10 @@ NetworkController::~NetworkController() {
 // start()  根据 AcqConfig 创建全部线程
 // ─────────────────────────────────────────────────────────────────────
 bool NetworkController::start(const AcqConfig& config, std::function<void()> onStarted, std::function<void()> onFailed) {
+#ifdef MAINWINDOW_START_TEST_SEAM
+    if (auto wrap = std::exchange(testWrapRingCallbacks, {}))
+        wrap(m_ringFeedSink, m_frontendImagingGateClosedSink);
+#endif
     return startPaimage(config,std::move(onStarted),std::move(onFailed));
 }
 

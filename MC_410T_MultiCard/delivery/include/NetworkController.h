@@ -194,6 +194,9 @@ public:
     bool sendStartMeasure();
     bool sendStopMeasure();
 #ifdef MAINWINDOW_START_TEST_SEAM
+    // Install once before workers copy the real listener callbacks.
+    inline static std::function<void(FrontendPreprocessor::RingSink&,
+        paimage::HostOutput::FrontendImagingGateClosedSink&)> testWrapRingCallbacks;
     void failNextPaimageStopForTest(int cardsSent = 0, std::function<void()> duringSend = {}) {
         if (m_paimage) m_paimage->failNextStopForTest(cardsSent, std::move(duringSend));
     }

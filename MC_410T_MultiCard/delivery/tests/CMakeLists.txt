@@ -129,7 +129,9 @@ if(WIN32)
         "$<TARGET_FILE_DIR:ring_timevar_service_test>")
     add_test(NAME ring_timevar_service_test COMMAND ring_timevar_service_test)
     add_test(NAME ring_relative_dbr_service_test COMMAND ring_timevar_service_test --relative-dbr)
-    set_tests_properties(ring_timevar_service_test ring_relative_dbr_service_test PROPERTIES RUN_SERIAL TRUE)
+    add_test(NAME ring_relative_dbr_cuda_sentinel_test COMMAND ring_timevar_service_test --cuda-sentinel)
+    set_tests_properties(ring_timevar_service_test ring_relative_dbr_service_test
+        ring_relative_dbr_cuda_sentinel_test PROPERTIES RUN_SERIAL TRUE)
     add_executable(ring_timevar_ui_test ring_timevar_ui_test.cpp
         ../src/RingConfigDialog.cpp ../include/RingConfigDialog.h
         ../src/ImagingController.cpp ../include/ImagingController.h
