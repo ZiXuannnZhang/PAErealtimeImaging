@@ -6531,7 +6531,8 @@ void MainWindow::showParameterEditor(QDialog *dialog)
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
-    if (obj == m_editor && event->type() == QEvent::Hide) {
+    if (obj == m_editor && event->type() == QEvent::Hide &&
+        !event->spontaneous() && m_editor->isHidden()) {
         m_editor = nullptr;
         QTimer::singleShot(0,this,&MainWindow::applyPendingGeometry);
         m_chkRealtimeImaging->setEnabled(m_restoreRealtime && !m_closing);
@@ -6631,7 +6632,7 @@ void MainWindow::updateWarmup(const paf8::ControllerSnapshot &s)
 {
     const double remaining = double(s.warmupBoundaryTicks)/paf8::kClockHz -
         std::chrono::duration<double>(std::chrono::steady_clock::now()-s.runOrigin).count();
-    if (m_directionMode == 2 || s.state != paf8::ControllerState::Running || s.takeover ||
+    if (s.state != paf8::ControllerState::Running || s.takeover ||
         !s.warmupBoundaryTicks || remaining <= 0) {
         m_lblFpgaWarmupStatus->hide();
         m_warmupThrottle.invalidate();

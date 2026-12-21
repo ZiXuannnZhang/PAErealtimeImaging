@@ -51,7 +51,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     setStyleSheet("QGroupBox{padding:5px;margin-top:12px;} QPushButton{padding:4px;} "
                   "QPushButton#btnStart:enabled,QPushButton[connState=connected]{background:#009999;color:white;}"
                   "QPushButton#btnStop:enabled{background:#D13438;color:white;}"
-                  "QPlainTextEdit{background:#1E1E1E;color:#ddd;} QLabel#lblRunAlert{color:#FF7B72;}");
+                  "QPlainTextEdit{background:#1E1E1E;color:#ddd;} QLabel#lblRunAlert,QLabel#lblFormError{color:#FF7B72;}");
     ControlConfig c = ControlConfig::makeDefault();
     QString loadError;
     try

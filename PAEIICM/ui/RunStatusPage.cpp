@@ -147,6 +147,15 @@ void RunStatusPage::refresh(const paf8::ControllerSnapshot &s)
 
 void RunStatusPage::setDarkTheme(bool dark)
 {
+    if (dark != dark_) {
+        const int margin = dark ? 8 : 14;
+        layout()->setContentsMargins(margin, 12, margin, 12);
+        auto *header = table->horizontalHeader();
+        header->setSectionResizeMode(0, dark ? QHeaderView::ResizeToContents : QHeaderView::Stretch);
+        header->setSectionResizeMode(1, dark ? QHeaderView::ResizeToContents : QHeaderView::Fixed);
+        if (!dark)
+            table->setColumnWidth(1, 92);
+    }
     dark_ = dark;
     setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
     for (auto label : findChildren<QLabel*>())

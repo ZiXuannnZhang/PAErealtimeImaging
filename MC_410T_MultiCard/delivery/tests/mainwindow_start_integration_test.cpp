@@ -8,6 +8,8 @@
 #include <QToolButton>
 #include <QFontDatabase>
 #include <QMouseEvent>
+#include <QTableWidget>
+#include <QtTest/qtestspontaneevent.h>
 #include <QScrollBar>
 #include "NetworkController.h"
 #include "ImagingController.h"

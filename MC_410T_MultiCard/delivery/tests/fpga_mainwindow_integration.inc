@@ -82,11 +82,16 @@
                 const auto path=qEnvironmentVariable("FPGA_SHOTS");
                 if(path.isEmpty()) return;
                 QDir().mkpath(path);
-                QImage img(w.size()*2,QImage::Format_ARGB32_Premultiplied);
+                QImage img(w.size()*2,QImage::Format_RGB32);
                 img.setDevicePixelRatio(2);
-                img.fill(Qt::transparent);
+                img.fill(QColor("#1E1E1E"));
                 w.render(&img);
-                check(img.save(path+"/"+name+".png"),"screenshot");
+                const auto file=path+"/"+name+".png";
+                check(img.save(file),"screenshot");
+                const QImage saved(file);
+                check(saved.size()==img.size(),"screenshot readback");
+                const auto bg=saved.pixelColor(20,20);
+                check(bg.alpha()==255 && bg.lightness()<60,"opaque dark screenshot background");
             };
             auto checkLayout=[&] {
                 pump(80);
@@ -134,6 +139,13 @@
             w.rebuildDynamicUI();
             widget<QCheckBox>(w,"chkTileView")->setChecked(true);
             checkLayout();
+            auto *statusTable=widget<QTableWidget>(*p.status,"statusTable");
+            check(p.side->width()==360 && statusTable->isVisible(),"minimum width status pane");
+            for(int row=0;row<statusTable->rowCount();++row) {
+                const auto name=statusTable->item(row,0)->text();
+                check(statusTable->columnWidth(0)>=statusTable->fontMetrics().horizontalAdvance(name)+6,
+                      "status channel name clipped");
+            }
             capture("05-tile-1280");
             widget<QCheckBox>(w,"chkTileView")->setChecked(false);
             checkLayout();
@@ -159,6 +171,21 @@
                     w.m_cmbImagingMode->setCurrentIndex(mode);
                     w.onImagingConfigClicked();
                     check(w.m_editor && w.m_editor->isVisible() && !w.m_chkRealtimeImaging->isEnabled(),"editor open");
+                    if(mode==1) {
+                        auto *dialog=w.m_ringConfigDialog;
+                        w.showMinimized();
+                        pump(30);
+                        // Offscreen may omit the native Hide notification on minimize.
+                        QHideEvent hide;
+                        QSpontaneKeyEvent::setSpontaneous(&hide);
+                        w.eventFilter(dialog,&hide);
+                        check(w.isMinimized() && !dialog->isHidden() && w.m_editor==dialog &&
+                              !w.m_chkRealtimeImaging->isEnabled() && !w.m_btnImagingConfig->isEnabled() &&
+                              !w.m_cmbImagingMode->isEnabled(),"minimize released editor lock");
+                        w.showNormal();
+                        pump(30);
+                        check(w.m_editor==dialog && dialog->isVisible(),"editor lost on restore");
+                    }
                 } else if(mode==2) w.showRateWarning(800);
                 else w.onSelectDirClicked();
                 pump(30);
@@ -167,7 +194,14 @@
                 wait(S::ConnectedIdle);
                 const auto frames=fw->frames();
                 check(std::any_of(frames.begin()+before,frames.end(),[](auto &b){return b.at(1)==0x23;}),"wire STOP");
-                for(auto dialog:w.findChildren<QDialog*>()) if(dialog->isVisible()) dialog->reject();
+                if(mode==1) {
+                    w.m_ringConfigDialog->reject();
+                    check(!w.m_editor && w.m_chkRealtimeImaging->isEnabled() &&
+                          w.m_btnImagingConfig->isEnabled() && w.m_cmbImagingMode->isEnabled(),
+                          "reject did not release editor lock");
+                } else {
+                    for(auto dialog:w.findChildren<QDialog*>()) if(dialog->isVisible()) dialog->reject();
+                }
                 pump(20);
             }
             check(!widget<QTextEdit>(w,"txtLog")->toPlainText().contains("参数已保存，准备下发"),"log separation");
@@ -301,20 +335,29 @@
             pump(30);
             std::cout<<"V7 PASS timeout/count same-call boundary, late frame and session restart"<<std::endl;
             paf8::ControllerSnapshot snap;
-            snap.state=S::Running;
-            snap.runOrigin=std::chrono::steady_clock::now();
             snap.warmupBoundaryTicks=5*paf8::kClockHz;
-            w.m_lblImagingStatus->setText("缺少所选通道 / 触发顺序异常");
-            w.updateWarmup(snap);
-            check(!w.m_lblFpgaWarmupStatus->isHidden() && w.m_lblFpgaWarmupStatus->text().startsWith("激光预热中，剩余 ") &&
-                  w.m_lblImagingStatus->text()=="缺少所选通道 / 触发顺序异常","warmup isolation");
-            for(auto state:{S::Stopping,S::Disconnected,S::Running}) {
-                snap.state=state;
-                snap.takeover=state==S::Running;
-                w.updateWarmup(snap);
-                check(w.m_lblFpgaWarmupStatus->isHidden(),"hide estimate");
+            const QString fault="缺少所选通道 / 触发顺序异常";
+            w.m_lblImagingStatus->setText(fault);
+            const auto oldMode=w.m_directionMode;
+            for(int mode:{1,2,3}) {
+                w.m_directionMode=mode;
+                for(auto state:{S::Stopping,S::Disconnected,S::Running}) {
+                    snap.state=S::Running;
+                    snap.takeover=false;
+                    snap.runOrigin=std::chrono::steady_clock::now();
+                    w.updateWarmup(snap);
+                    check(!w.m_lblFpgaWarmupStatus->isHidden() &&
+                          w.m_lblFpgaWarmupStatus->text()=="激光预热中，剩余 5.0 s" &&
+                          w.m_lblImagingStatus->text()==fault,"warmup isolation");
+                    snap.state=state;
+                    snap.takeover=state==S::Running;
+                    w.updateWarmup(snap);
+                    check(w.m_lblFpgaWarmupStatus->isHidden() && w.m_lblImagingStatus->text()==fault,
+                          "hide estimate");
+                }
             }
-            std::cout<<"V8 PASS warmup separate from faults, stop/disconnect/takeover"<<std::endl;
+            w.m_directionMode=oldMode;
+            std::cout<<"V8 PASS modes 1/2/3, warmup separate from faults, stop/disconnect/takeover"<<std::endl;
             snap.takeover=false;
             snap.connectionGen=4;
             snap.activeRunId=7;
