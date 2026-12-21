@@ -1,5 +1,33 @@
 # PAERealtimeImaging 当前项目状态
 
+## 整合发布分支：release/fpga-integration-v1.0.0（2026-12-21，UTC+8）
+
+> 分支：`release/fpga-integration-v1.0.0`（从采集基线 `fa16bc8fa3b13678a85aadc46e194a0a6befd7f0` 分出，合入控制基线 `PAEIICM v1.1.0` `ada3c53946ecd8eb5a0540e88b6f78e7a0cccbc9`；未接入 `origin/main`）。分支治理见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建交付见 [BUILD_STANDARD.md](BUILD_STANDARD.md)，操作接力见 [HANDOFF.md](HANDOFF.md)。
+
+### 1. 集成范围与提交链
+
+- **基线合并与主整合**（`f65a15c` → `2aee218` → `73d87c4`）：以采集宿主 `MC_410T_MultiCard/delivery` 为主，直接复用 `PAEIICM/core` 纯 C++17 静态库 `paf8_core`（零 Qt 依赖），在宿主内集成独立的四区 FPGA 控制工作区与推拉侧面板、常驻停止入口、非模态环形成像参数弹窗、`MotorScanLinkage/DirControlMode` 迁移与首触发零竞态方向绑定、配对触发计数观察、按会话隔离诊断以及实时快照无死锁关窗；`73d87c4` 闭环独立复核检出的 4 项问题（`F-01` 预热提示解耦 `DirControlMode`、`M-01` 最小化自发 `Hide` 防误解锁、`M-02` 窄栏深色状态表与报错高亮、`M-03` 离屏截图不透明深色画布）。
+- **单源 `v1.0.0` 版本化**（`b75cd204c27450753dbbdf797b9f77bc51e72714`）：以 `MC_410T_MultiCard/delivery/CMakeLists.txt` 中 `project(MC410T_Receiver VERSION 1.0.0)` 为唯一真相源，派生可执行文件名 `PAimageReceiverDiagnostics_v_1_0_0.exe`、主窗口标题 `光声内窥实时成像系统 v1.0.0-<7位SHA>[-dirty]` 与 `BuildIdentity.h` 版本宏；`POST_BUILD` 自动清理遗留无版本号 `PAimageReceiverDiagnostics.exe`；`PAimageReceiverDiagnostics.ini` 与 `%LOCALAPPDATA%\PAEIICM\config.json` 保持无版本号路径以支持跨版本无缝继承。
+- **保护子树与文档收尾**：本轮文档收尾仅更新仓库一级目录文档，严格保持以下已验证源码/测试/固件子树不变，不重建二进制、不替换 `b75cd204` 的 BuildIdentity：
+  - 已验证源码 / BuildIdentity：`b75cd204c27450753dbbdf797b9f77bc51e72714`（`PAIMAGE_TRACKED_DIRTY=false`）
+  - `MC_410T_MultiCard` 子树：`e25625916dfb608fb604bc1e3a5f0281b62749a7`
+  - `PAEIICM/core` 子树：`90da6f75b26edf4b444dea0010a96de2cc661aa2`（相对 `PAEIICM v1.1.0` 零改动）
+  - `PAEIICM/firmware_v6_8` 子树：`ddf34fdede7813de9de1aa57b53e39d6eb0616d2`（相对 `PAEIICM v1.1.0` 零改动）
+
+### 2. 软件验证与实机边界（严格四层区分）
+
+- **源码与符号静态校验**：`PAEIICM/core` 与 `PAEIICM/firmware_v6_8` 树哈希零改动；`nm -C` 核验 `build/mingw_debug/libpaf8_core.a` 与 `build/tests/libpaf8_core.a` 均为 **0 个 Qt 符号**；本地交付目录 `artifacts/build-delivery/20261221-145210_b75cd204/bin`（38 文件，1,502,433,032 bytes）与原生 `build/mingw_debug/bin` 逐文件 SHA-256 100% 匹配，主程序 `PAimageReceiverDiagnostics_v_1_0_0.exe` SHA-256 为 `064f377d2996812f52fa6711ba62b6724b76e935e3c03b8aac2d5989182f4394`。
+- **自动化构建与测试（均在 exact SHA `b75cd204` 上实跑）**：
+  - `build_mingw_debug.cmd`（MinGW 13.1.0 / Qt 6.8.0 / Ninja / CUDA 12.8，洁净树完整 configure + build）：PASS；
+  - `delivery/tests`（含 `paf8_core_tests`）：**71/71 PASS**（136.10s）；
+  - `build/mingw_debug` 集成套件（43 项，含 `fpga_mainwindow_integration_test` `V1–V12`、`mainwindow_start_integration_test` 标题 `v1.0.0-b75cd20`、`mainwindow_png_shutdown_test` 真实子进程）：首次全量串行 **42/43 PASS**（`#13 mainwindow_policy_listen` 出现 1 次瞬态失败 `FAIL restart binds the existing reservation rather than allocating at START`），随后单独连续复跑 `--repeat until-fail:3` **3/3 PASS**（2.86s / 2.87s / 2.87s）；
+  - `ring_svc_selftest.exe --synthetic 1 --id 14 --svc ImagingSvc.exe --no-save 1`：**PASS**（exit 0，2 rounds / 10 blocks，`mismatch=0`）；
+  - 独立控制端 `PAEIICM_v_1_1_0.exe --test-ui`：**PASS**（exit 0）。
+- **实机验证范围**：用户已在前序提交 `73d87c4c` 上完成“联合采集卡实机测试 + 示波器查看电机与激光器触发波形”（未发现阻塞点）。`b75cd204` 仅在其上增加 8 文件版本化改动，**尚未在实机运行**；物理电机带载联调、物理 Laser 1 / Laser 2 带载联调、Layer 2b `T_arr` 测量与全孔径八通道性能校准均保持 `UNVERIFIED`。
+- **硬件根因归属**：额外 trigger 与前段解调坏点（`idx=1`）的底层硬件根因仍未证明。
+
+---
+
 ## 45013a6 后续：修复真实轮策略采用与成像产物收尾
 
 普通应用分别接收分轮策略和成像配置；源使用当前轮快照与最新值在首个 distinct、Count/Timeout 边界完成采用。包括只有 K 控制且有效计数为 0 的轮。关闭侧、旧迟到卡、A/B 保存回执沿旧轮身份，不随新策略改写。成像可在源轮未结束时提交有 FBP 覆盖证据的完整 PNG，优先保护旧轮的在途终图。两轨录像记录原始首尾时间、PTS 与 cutoff。用户报告的实机视频首段缺约一秒未作填补，待同机测试与时钟证据。

@@ -1,5 +1,23 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 当前整合发布分支接力：release/fpga-integration-v1.0.0（2026-12-21，UTC+8）
+
+> 分支：`release/fpga-integration-v1.0.0`（采集基线 `fa16bc8` + 控制基线 `PAEIICM v1.1.0` `ada3c53`；已验证源码/BuildIdentity：`b75cd204c27450753dbbdf797b9f77bc51e72714`；未接入 `origin/main`）。完整状态与验证矩阵见 [PROJECT_STATUS.md](PROJECT_STATUS.md)，分支谱系见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建与依赖规范见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。
+
+1. **双端控制权与配置继承**：内置 FPGA 控制区通过 `paf8_core` 与 `PAF8 v6.8` 串口通信，控制运行与原始采集 / 环形成像各自独立，主界面与侧栏均保留常驻停止入口。程序升级时沿用无版本号的 `PAimageReceiverDiagnostics.ini` 与 `%LOCALAPPDATA%\PAEIICM\config.json`（首次启动在目标缺失时只读迁移旧路径配置，不改写旧文件）。`MotorScanLinkage/DirControlMode` 仅决定扫描方向来源，不屏蔽内置 FPGA 预热倒计时提示。
+2. **构建与版本化产物**（本分支任务特定 override）：
+   - 先确认已按 `BUILD_STANDARD.md` §8.4 构建本地 Ring CUDA（`cmd /c build_ring_fbp_cuda.cmd`），再在 `MC_410T_MultiCard/delivery` 执行 `cmd /c build_mingw_debug.cmd`（最终交付 commit 须完整 configure + build）。
+   - 主程序产物名为 `PAimageReceiverDiagnostics_v_1_0_0.exe`（由 `CMakeLists.txt` `project(MC410T_Receiver VERSION 1.0.0)` 单源派生），主窗口标题为 `光声内窥实时成像系统 v1.0.0-<7位SHA>`，旧无版本号 `.exe` 由 `POST_BUILD` 自动清理。
+   - 配套 `ImagingSvc.exe` 须与主程序同源构建；若后续修改源码后需生成新交付包，须在新 exact commit 上重新 configure + build 并记录新 BuildIdentity。
+3. **软件复跑入口**（共享 UDP `8000/8080` 与 IPC 端口，请勿在实采期间或并发执行）：
+   - `build/tests`（需在测试环境 `PATH` 加入 Qt/MinGW/ZeroMQ/CUDA DLL 并设 `QT_QPA_PLATFORM=offscreen`）：`ctest --test-dir MC_410T_MultiCard/delivery/build/tests --output-on-failure`（71 项，含 `paf8_core_tests`）；
+   - `build/mingw_debug`（自包含部署，无需外部 Qt 环境变量）：`ctest --test-dir MC_410T_MultiCard/delivery/build/mingw_debug --output-on-failure`（43 项，含 `fpga_mainwindow_integration_test` `V1–V12`）；
+   - 合成服务自检：`ring_svc_selftest.exe --synthetic 1 --id 14 --svc ImagingSvc.exe --no-save 1`（在临时目录执行，避免污染 `bin/`）；
+   - 独立控制端自检：`PAEIICM/bin/PAEIICM_v_1_1_0.exe --test-ui`。
+4. **实机待验边界**：`73d87c4c` 已通过采集卡联调与示波器触发波形检查；下一步建议在实机核验 `b75cd204`（`PAimageReceiverDiagnostics_v_1_0_0.exe`）启动/标题/配置继承，以及物理电机带载转向步距与物理 Laser 1 / Laser 2 带载光强稳定时间。本轮文档收尾不改 `MC_410T_MultiCard` 与 `PAEIICM` 子树，不重建二进制。
+
+---
+
 ## 当前候选验收（45013a6 → 分轮采用与保存修复）
 
 - 使用配套主程序与 ImagingSvc。在同一次测量下分别验证：首触发前应用、轮内应用后到下一真实边界、以及禁 Count 且超时为 0 时不凭应用动作切目录。卡侧 CONFIG 不因应用而重发。

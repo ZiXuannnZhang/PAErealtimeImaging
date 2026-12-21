@@ -1,5 +1,7 @@
 # Repository Baseline and Branch Governance
 
+> Integration release branch, 2026-12-21 (UTC+8): `release/fpga-integration-v1.0.0` branches from acquisition baseline `fa16bc8fa3b13678a85aadc46e194a0a6befd7f0` (direct descendant of `origin/main` `cb04e9fa15b2dbf36069d8043e79cc0bf749d647`, 0 behind), merges control baseline `PAEIICM v1.1.0` (`ada3c53946ecd8eb5a0540e88b6f78e7a0cccbc9`) at `f65a15c`, and adds integration (`2aee218`), independent-audit remediation (`73d87c4`), and single-source `v1.0.0` versioning (`b75cd204c27450753dbbdf797b9f77bc51e72714`). Verified subtrees preserved unchanged by branch documentation closeout: `MC_410T_MultiCard` = `e25625916dfb608fb604bc1e3a5f0281b62749a7`, `PAEIICM/core` = `90da6f75b26edf4b444dea0010a96de2cc661aa2`, `PAEIICM/firmware_v6_8` = `ddf34fdede7813de9de1aa57b53e39d6eb0616d2`. Published as a standalone integration branch without advancing `origin/main` or rewriting historical refs; branch-specific naming override (`release/fpga-integration-v1.0.0` and `PAimageReceiverDiagnostics_v_1_0_0.exe`) is explicitly recorded per `BUILD_STANDARD.md` §1/§17. See [PROJECT_STATUS.md](PROJECT_STATUS.md) and [HANDOFF.md](HANDOFF.md).
+
 > Local candidate, 2026-12-16 (UTC+8): codex/raw-imaging-independent-20261216 continues from 45013a6ec36abc5657ab43bfc2d7790dc881b42b with be82b62c4c8e8289d39dd4c4d376070b50caddf1 as a field-behavior reference, not a source rollback. Round adoption and output settlement are validated independently of main; no push, merge or hardware acceptance. See [PROJECT_STATUS.md](PROJECT_STATUS.md) and [HANDOFF.md](HANDOFF.md).
 
 > Updated 2026-12-03 (UTC+8). The canonical source/docs and next development baseline are latest origin/main.
@@ -78,6 +80,7 @@ and the execution workstation's divergent local `main` (`d3054d51e19570a6ef38774
 
 | Branch | Role |
 |---|---|
+| release/fpga-integration-v1.0.0 | Acquisition (`fa16bc8`) + FPGA control (`PAEIICM v1.1.0` `ada3c53`) integration milestone v1.0.0; verified source/BuildIdentity `b75cd204c27450753dbbdf797b9f77bc51e72714` with versioned executable `PAimageReceiverDiagnostics_v_1_0_0.exe` and top-level doc closeout; independent branch (does not advance `origin/main`). See [PROJECT_STATUS.md](PROJECT_STATUS.md). |
 | main | Canonical source/docs; hardware-tested baseline covering ring exact FBP, R1–R8 reliability & diagnostic quotas, save/ring review fixes, operator log tiering, sidecar pause, frontend zero-phase filter / head-spike sanitization (`c6f8bc1`), versioned main window title, and dual-wavelength synchronized zoom (`0889454`) |
 | codex/ring-preview-status-20261214 | Originally based on `cb6af6a`; actual reconstruction feedback (`7bcab71`) followed by exact FBP per-stream settlement, ordering and save diagnostics (`130d711`), then same-card control anchoring and round status fixes (`bdebb04`) and whole-prefix validation (`70693de`). Not integrated or hardware accepted. See [PROJECT_STATUS.md](PROJECT_STATUS.md). |
 | codex/window-title-and-dual-sync-zoom-20261203 | Accepted UI/display integration branch (`0889454`); retained at the 2026-12-03 main closeout revision |

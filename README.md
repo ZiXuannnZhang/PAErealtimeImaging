@@ -1,5 +1,9 @@
 # PAERealtimeImaging
 
+## 整合发布分支：release/fpga-integration-v1.0.0（2026-12-21，UTC+8）
+
+分支：`release/fpga-integration-v1.0.0`（从采集基线 `fa16bc8` 分出并合入 `PAEIICM v1.1.0` `ada3c53`，未接入 `origin/main`）。在采集主程序 `MC_410T_MultiCard/delivery` 中通过单源纯 C++17 库 `PAEIICM/core`（`paf8_core`，零 Qt 依赖）集成独立四区 FPGA 控制面板、`PAF8 v6.8` 串口控制、首触发同步方向绑定与会话级触发计数观察，并自本分支起引入单源版本号管理（`v1.0.0` → 主程序 `PAimageReceiverDiagnostics_v_1_0_0.exe`、标题栏 `光声内窥实时成像系统 v1.0.0-<7位SHA>`，配置文件保持无版本号继承）。已验证源码 / BuildIdentity 为 `b75cd204c27450753dbbdf797b9f77bc51e72714`；完整验证结果与实机边界见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [HANDOFF.md](HANDOFF.md)。
+
 ## 持续测量时应用分轮与成像设置（本地候选）
 
 不需要停止再开始。未收到新轮首个不同的物理触发时，应用立即给该轮生效；已进入本轮后，当前轮仍用原来的触发数、起始控制过滤及 Count／Timeout，应用值从下一真实轮开始生效。第一枚起始控制触发也算已入轮。若当前同时禁用 Count 且超时为 0，应用不会替当前轮制造边界。
@@ -94,7 +98,7 @@ cmd /c build_mingw_debug.cmd
 主要产物：
 
 ```text
-PAimageReceiverDiagnostics.exe
+PAimageReceiverDiagnostics_v_1_0_0.exe  # release/fpga-integration-v1.0.0 版本化主程序（canonical main 为 PAimageReceiverDiagnostics.exe）
 ImagingSvc.exe
 ring_svc_selftest.exe
 ring_udp_replay.exe
@@ -105,6 +109,7 @@ ring_udp_replay.exe
 ## Repository layout
 
 - `MC_410T_MultiCard/delivery/` — production application / ImagingSvc / Ring reconstruction；
+- `PAEIICM/` — 独立 FPGA 控制模块（`core/` 纯 C++17 控制库 `paf8_core`、`ui/` Qt 6 独立程序与复用控件、`firmware_v6_8/` Zynq-7010 PAF8 v6.8 固件源码）；
 - `PALiveImagingSimSender/` — loopback simulator；
 - `RadiusCalibration/` — MATLAB offline radius calibration；
 - `实时重建脚本/` — historical MATLAB algorithm reference；
