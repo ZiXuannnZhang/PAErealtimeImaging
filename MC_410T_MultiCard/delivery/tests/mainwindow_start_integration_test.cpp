@@ -70,7 +70,7 @@ static void checkNoVideoFiles(const QString& root) {
 static void checkWindowTitle(const MainWindow& window) {
     const QString sha = QString::fromLatin1(PAIMAGE_GIT_SHA).trimmed();
     const QString head = sha.isEmpty() ? QStringLiteral("unknown") : sha.left(7);
-    QString expected = QStringLiteral("光声内窥实时成像系统-") + head;
+    QString expected = QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-") + head;
     if (PAIMAGE_TRACKED_DIRTY)
         expected += QStringLiteral("-dirty");
     check(window.windowTitle() == expected, "actual MainWindow title does not match BuildIdentity");
@@ -663,7 +663,7 @@ public:
         if (realExecutable) {
             const auto executable = qEnvironmentVariable("PAIMAGE_TEST_PNG_EXECUTABLE");
             const auto target = executable.isEmpty() ? QDir(QCoreApplication::applicationDirPath())
-                .absoluteFilePath("../bin/PAimageReceiverDiagnostics.exe") : executable;
+                .absoluteFilePath(QStringLiteral("../bin/" PAIMAGE_EXECUTABLE_NAME)) : executable;
             onWriter(writer, [&](auto& channel) { channel.setTestExecutable(target); });
         }
         const paimage::TimeoutPresentation::Target target{directory, scenario, 782};
@@ -1654,16 +1654,16 @@ public:
 
     static void run() {
         const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
-        check(MainWindow::formatWindowTitle(sha) == QStringLiteral("光声内窥实时成像系统-60ee19f"),
-              "title uses seven SHA characters");
-        check(MainWindow::formatWindowTitle(sha, true) == QStringLiteral("光声内窥实时成像系统-60ee19f-dirty"),
+        check(MainWindow::formatWindowTitle(sha) == QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-60ee19f"),
+              "title uses version and seven SHA characters");
+        check(MainWindow::formatWindowTitle(sha, true) == QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-60ee19f-dirty"),
               "title marks tracked-dirty builds");
-        check(MainWindow::formatWindowTitle(QStringView()) == QStringLiteral("光声内窥实时成像系统-unknown"),
+        check(MainWindow::formatWindowTitle(QStringView()) == QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-unknown"),
               "empty SHA falls back to unknown");
-        check(MainWindow::formatWindowTitle(u" \t\r\n") == QStringLiteral("光声内窥实时成像系统-unknown"),
+        check(MainWindow::formatWindowTitle(u" \t\r\n") == QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-unknown"),
               "whitespace-only SHA falls back to unknown");
         check(MainWindow::formatWindowTitle(QStringLiteral("  ") + sha + QStringLiteral("\r\n"))
-                  == QStringLiteral("光声内窥实时成像系统-60ee19f"),
+                  == QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-60ee19f"),
               "title trims leading and trailing whitespace from SHA");
         std::cout << "PASS MainWindow title formatting (clean, dirty, empty, whitespace)\n";
         check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),

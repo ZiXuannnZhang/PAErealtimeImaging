@@ -479,7 +479,8 @@
         }
         std::cout<<"V11 PASS repeated close in seven states, video/PNG pairs and uncertain recovery"<<std::endl;
         auto clean=[](QString root) {
-            check(QFileInfo::exists(root+"/PAimageReceiverDiagnostics.exe"),"native executable");
+            check(QFileInfo::exists(root+"/"+QStringLiteral(PAIMAGE_EXECUTABLE_NAME)),"native executable");
+            check(!QFileInfo::exists(root+"/PAimageReceiverDiagnostics.exe"),"legacy unversioned executable");
             QDirIterator it(root,QDir::Files|QDir::Dirs|QDir::NoDotAndDotDot,QDirIterator::Subdirectories);
             while(it.hasNext()) {
                 it.next();

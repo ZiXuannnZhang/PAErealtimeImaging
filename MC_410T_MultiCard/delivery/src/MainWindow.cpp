@@ -238,7 +238,7 @@ QString MainWindow::formatWindowTitle(QStringView gitSha, bool trackedDirty)
 {
     const QStringView sha = gitSha.trimmed();
     const QString head = sha.isEmpty() ? QStringLiteral("unknown") : sha.left(7).toString();
-    return QStringLiteral("光声内窥实时成像系统-") + head
+    return QStringLiteral("光声内窥实时成像系统 v" PAIMAGE_VERSION_STRING "-") + head
            + (trackedDirty ? QStringLiteral("-dirty") : QString());
 }
 

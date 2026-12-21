@@ -5,6 +5,7 @@ set "QT_BIN=%QT_DIR%\6.8.0\mingw_64\bin"
 set "MINGW_BIN=%QT_DIR%\Tools\mingw1310_64\bin"
 set "NINJA_BIN=%QT_DIR%\Tools\Ninja"
 set "CMAKE_EXE=%QT_DIR%\Tools\CMake_64\bin\cmake.exe"
+set "APP_EXE=PAimageReceiverDiagnostics_v_1_0_0.exe"
 set "CUDA_BLD=%~dp0build\ring_recon_cuda"
 set "CUDA_MIGRATION=%~dp0..\..\_migration_pack\prebuilt_cuda"
 set "CUDA_IMPORT=%CUDA_BLD%\libring_recon_cuda.dll.a"
@@ -30,7 +31,7 @@ if /I "%~1"=="build" goto :build
 if errorlevel 1 exit /b %errorlevel%
 "%CMAKE_EXE%" --build --preset mingw-debug-build
 if errorlevel 1 exit /b %errorlevel%
-if not exist "%~dp0build\mingw_debug\bin\PAimageReceiverDiagnostics.exe" exit /b 3
+if not exist "%~dp0build\mingw_debug\bin\%APP_EXE%" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ImagingSvc.exe" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ring_svc_selftest.exe" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ring_udp_replay.exe" exit /b 3
@@ -43,7 +44,7 @@ exit /b %errorlevel%
 :build
 "%CMAKE_EXE%" --build --preset mingw-debug-build
 if errorlevel 1 exit /b %errorlevel%
-if not exist "%~dp0build\mingw_debug\bin\PAimageReceiverDiagnostics.exe" exit /b 3
+if not exist "%~dp0build\mingw_debug\bin\%APP_EXE%" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ImagingSvc.exe" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ring_svc_selftest.exe" exit /b 3
 if not exist "%~dp0build\mingw_debug\bin\ring_udp_replay.exe" exit /b 3

@@ -545,7 +545,7 @@ int main(int argc, char* argv[]) {
     QApplication::setAttribute(Qt::AA_EnableAccessibility);   // Qt5: 启用 UIA 支持
 #endif
     app.setApplicationName("PAimage接收诊断版");
-    app.setApplicationVersion("1.1.0-receiver-diagnostics");
+    app.setApplicationVersion(QStringLiteral(PAIMAGE_VERSION_STRING));
     app.setOrganizationName("PAimageReceiverDiagnostics");
 
     configureStartupDiagnostics(startupPolicyValue,startupTrialIdValue.toStdString());

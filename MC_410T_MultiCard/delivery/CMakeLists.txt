@@ -19,6 +19,8 @@ option(USE_ZEROMQ "Enable ZeroMQ FramePublisher extension" OFF)
 # ============================================================
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets PrintSupport OpenGL OpenGLWidgets Svg Concurrent)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/DiagnosticZlib.cmake)
+set(PAIMAGE_OUTPUT_NAME
+    "PAimageReceiverDiagnostics_v_${PROJECT_VERSION_MAJOR}_${PROJECT_VERSION_MINOR}_${PROJECT_VERSION_PATCH}")
 execute_process(COMMAND git -c safe.directory=${CMAKE_CURRENT_SOURCE_DIR}/../.. rev-parse HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     OUTPUT_VARIABLE PAIMAGE_GIT_SHA OUTPUT_STRIP_TRAILING_WHITESPACE)
 execute_process(COMMAND git -c safe.directory=${CMAKE_CURRENT_SOURCE_DIR}/../.. status --porcelain --untracked-files=no WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -117,7 +119,6 @@ add_executable(${PROJECT_NAME}
     ${SOURCES}
     ${HEADERS}
 )
-set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME PAimageReceiverDiagnostics)
 target_sources(${PROJECT_NAME} PRIVATE
     src/StartupPolicy.cpp
     src/PaimageAcquisition/SourceCore.cpp
@@ -140,6 +141,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools"
     COMMAND ${CMAKE_COMMAND} -E rm -f
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/PAimageReceiverDiagnostics.exe"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/receiver_system_capture.ps1"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/startup_ingress_capture.ps1"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/startup_ingress_capture_stop.ps1"
@@ -304,7 +306,7 @@ endif()
 # ============================================================
 set_target_properties(${PROJECT_NAME} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    OUTPUT_NAME "PAimageReceiverDiagnostics"
+    OUTPUT_NAME "${PAIMAGE_OUTPUT_NAME}"
 )
 
 # ============================================================

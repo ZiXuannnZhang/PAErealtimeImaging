@@ -19,7 +19,8 @@ def main():
     if f'#define PAIMAGE_GIT_SHA "{sha}"' not in identity or '#define PAIMAGE_TRACKED_DIRTY false' not in identity:
         raise RuntimeError('reconfigure/rebuild committed sources first')
     out.mkdir(parents=True,exist_ok=True)
-    required_bins={'PAimageReceiverDiagnostics.exe','ImagingSvc.exe'}
+    exe_match=re.search(r'#define PAIMAGE_EXECUTABLE_NAME "([^"]+)"',identity)
+    required_bins={exe_match.group(1) if exe_match else 'PAimageReceiverDiagnostics_v_1_0_0.exe','ImagingSvc.exe'}
     built_bins={p.name for p in (build/'bin').glob('*.exe')}
     missing=sorted(required_bins-built_bins)
     if missing:
