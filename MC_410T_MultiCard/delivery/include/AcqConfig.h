@@ -1,6 +1,8 @@
 #pragma once
 #include "Constants.h"
 #include <cstdint>
+#include <climits>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -49,10 +51,19 @@ struct AcquisitionRoundPlan {
     double timeoutSec = 0.0;
     std::uint64_t acceptedRevision = 0;  // 0 = defaults / legacy numeric API
 
+    int overlapAlines = 0; // totalAlines = standard 360° + overlap
+
+    static bool validOverlap(int total, int channels, int overlap) noexcept {
+        return channels > 0 && channels <= 8 && overlap >= 0 &&
+               overlap % (2 * channels) == 0 && std::int64_t(total) + overlap <= INT_MAX;
+    }
+
     static AcquisitionRoundPlan ring(int alines, int channels, std::uint64_t controls,
-                                     bool disable, double timeout) noexcept {
-        return {alines, channels, channels <= 8 ? ringLogicalTriggersPerRound(alines, channels) : 0,
-                controls, disable, timeout};
+                                     bool disable, double timeout, int overlap = 0) noexcept {
+        if (!validOverlap(alines, channels, overlap) || !ringLogicalTriggersPerRound(alines, channels) ||
+            !std::isfinite(timeout) || timeout < 0) return {};
+        const int total = alines + overlap;
+        return {total, channels, total / channels, controls, disable, timeout, 0, overlap};
     }
     bool hasGeometry() const noexcept {
         return channelCount > 0 && channelCount <= 8 && logicalTriggers > 0 &&

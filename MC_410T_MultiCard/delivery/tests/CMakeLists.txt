@@ -91,6 +91,9 @@ target_include_directories(ring_timevar_lowpass_test PRIVATE ../include ../src/R
 target_link_libraries(ring_timevar_lowpass_test PRIVATE Qt6::Core)
 target_compile_definitions(ring_timevar_lowpass_test PRIVATE TIMEVAR_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/reference/fixtures")
 add_test(NAME ring_timevar_lowpass_test COMMAND ring_timevar_lowpass_test)
+add_executable(ring_relative_dbr_test ring_relative_dbr_test.cpp)
+target_include_directories(ring_relative_dbr_test PRIVATE ../include ../src/RingRecon)
+add_test(NAME ring_relative_dbr_test COMMAND ring_relative_dbr_test)
 
 # Run the same independent MATLAB fixture corpus against the CUDA path too.
 add_executable(ring_timevar_cuda_reference_test ring_timevar_lowpass_test.cpp
@@ -125,7 +128,8 @@ if(WIN32)
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/zeromq/bin/libzmq-v141-mt-4_3_5.dll"
         "$<TARGET_FILE_DIR:ring_timevar_service_test>")
     add_test(NAME ring_timevar_service_test COMMAND ring_timevar_service_test)
-    set_tests_properties(ring_timevar_service_test PROPERTIES RUN_SERIAL TRUE)
+    add_test(NAME ring_relative_dbr_service_test COMMAND ring_timevar_service_test --relative-dbr)
+    set_tests_properties(ring_timevar_service_test ring_relative_dbr_service_test PROPERTIES RUN_SERIAL TRUE)
     add_executable(ring_timevar_ui_test ring_timevar_ui_test.cpp
         ../src/RingConfigDialog.cpp ../include/RingConfigDialog.h
         ../src/ImagingController.cpp ../include/ImagingController.h
@@ -444,6 +448,8 @@ if(WIN32)
     add_test(NAME paimage_start_overflow COMMAND paimage_start_overflow_test)
     set_tests_properties(paimage_start_overflow PROPERTIES RUN_SERIAL TRUE)
     add_executable(paimage_host_output_test paimage_host_output_test.cpp
+        ../src/PaimageAcquisition/AutoSaveRoundCoordinator.cpp
+        ../src/RingBlockAssembler.cpp
         ../src/PaimageAcquisition/HostOutput.cpp
         ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
         ../src/PaimageAcquisition/Backend.cpp

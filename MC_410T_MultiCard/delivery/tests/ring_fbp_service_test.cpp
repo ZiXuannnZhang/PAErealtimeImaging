@@ -20,6 +20,16 @@ static int faultChild(QCoreApplication& app) {
     installImagingSvcFatalExit(svc,app);
     return app.exec();
 }
+// Physical trigger 2 was missing before normalization. The first retained
+// scan has index 6 but sequence origin+7, even though its geometry is valid.
+static paimage::RingBlockEvidence prefixLoss(int size){
+    paimage::RingTriggerOrder order;
+    for(int n=6;n<6+size;++n)
+        order.observe(n,uint16_t(65532+n+1),0,65532);
+    const auto proof=order.evidence(size-1,size+5,size);
+    need(proof.mismatch() && proof.logicalBlock==0,"missing prefix evidence");
+    return proof;
+}
 static void checkDasSectors(){
     constexpr int depth=512,nx=40,frame=nx*nx,perCh=4;
     constexpr double pi=3.14159265358979323846, first=180.;
@@ -87,6 +97,10 @@ static void checkDasSectors(){
             ++seen[rank];
         }
         need(std::all_of(seen.begin(),seen.end(),[](int n){return n>20;}),"DAS did not sample every sector");
+        publish(2,0,1,true,positive);
+        svc.processRingPulse(1,2,prefixLoss(perCh));
+        need(h->frame_seq==2 && svc.m_testLastRingProgress["physical_phase"]=="unverified",
+             "DAS prefix loss must leave phase unverified while rendering");
         std::cout<<"DAS sector ownership PASS M="<<M<<" sectorCcw="<<positive<<'\n';
     }
 }
@@ -170,7 +184,7 @@ static void run(bool twoOnly=false){
                 ring_fbp_stream::fractionalAdvance(uncut,svc.m_fbpSettings.delayOffset[c][w]);
                 need(referenceFilter.apply(uncut,&filterError),"reference STFT");
                 for(int t=cut;t<depth;++t){
-                    double v=mask&&t<56+2*w?0:uncut[t];
+                    double v=mask&&t<56+4+c+2*w?0:uncut[t];
                     if(clip){const double limit=w?.125:.25;v=std::clamp(v,-limit,limit);}
                     l.data.push_back(float(v));
                 }
@@ -229,6 +243,15 @@ static void run(bool twoOnly=false){
                  "the new round did not start its own one-line look-ahead");
             for (int c:physical) for (auto& a:svc.m_fbpHistoryAngle[c])
                 need(a.has_value(),"fresh GPU alignment history not retained");
+        }
+        if(!twoOnly && M==3 && ccw && !splice && !layered && !timevar) {
+            const auto previousFrame=h->frame_seq;
+            publish(4,0,1,false,ccw);
+            svc.processRingPulse(1,4,prefixLoss(perCh));
+            const auto& status=svc.m_testLastRingProgress;
+            need(h->frame_seq==previousFrame && status["order_fault"].toBool() &&
+                 status["physical_phase"]=="unverified" && !status["coverage_verified"].toBool() &&
+                 status["rows_per_stream"].toInt(-1)==0,"FBP accepted ambiguous phase");
         }
         auto* before=svc.m_fbp[0];auto invalid=ring;invalid["exactFbp"]=QJsonObject{{"enabled",true},{"angularSamples",1}};
         svc.processRingConfigure(invalid);need(svc.m_fbp[0]==before,"invalid config destroyed accepted context");

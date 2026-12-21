@@ -2410,8 +2410,10 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             // submitted below. Close only the preview gate, not video time.
             {
                 std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
-                if (!threshold || round.measurementSession != m_ringAdmissionSession ||
-                    !m_roundUi.closePreviewGate(round, threshold)) return;
+                const auto binding = m_ringRoundDirection.find(round);
+                if (!binding || round.measurementSession != m_ringAdmissionSession ||
+                    binding->window.revision != m_ringInputRevision ||
+                    !m_roundUi.closePreviewGate(round, binding->window.previewCap(threshold))) return;
             }
             QMetaObject::invokeMethod(this, [this, source] {
                 if (source && source.data() == m_netController && !m_closing)
@@ -3269,7 +3271,11 @@ bool MainWindow::prepareRingImaging(QString& error)
     }
     m_ringImageFrontend = filter;
     const auto& image = m_imagingController->ringConfig();
-    m_ringImagingTriggerLimit = ringLogicalTriggersPerRound(image.alinesPerFrame, image.enabledChannelCount);
+    const auto recon = ringLogicalTriggersPerRound(image.alinesPerFrame, image.enabledChannelCount);
+    const auto skip = m_imagingController->ringScanOverlapAlines() / image.enabledChannelCount;
+    const paimage::RingRoundDirection::Window window{std::uint64_t(skip), std::uint64_t(recon), revision};
+    m_ringRoundDirection.prepareWindow(window);
+    m_ringImagingTriggerLimit = window.triggerLimit();
     if (m_netController) m_netController->setRingImagingTriggerLimit(m_ringImagingTriggerLimit);
     m_preparedImageRevision = revision;
     {
@@ -3281,6 +3287,7 @@ bool MainWindow::prepareRingImaging(QString& error)
     m_measurementRingImagingAvailable.store(true, std::memory_order_release);
     recordDiagnosticAction(QStringLiteral("imaging_revision_prepared"),
         {{"revision",QString::number(revision)},{"channels",ringInputChannels()},
+         {"skipTriggers",skip},{"reconTriggers",recon},{"triggerLimit",skip+recon},
          {"samples",m_imagingController->ringConfig().sampDepth},
          {"measurementSession",QString::number(source ? source->measurementSession : 0)}});
     return true;
@@ -3703,6 +3710,7 @@ void MainWindow::onUpdateStatistics()
                  {QStringLiteral("blocksSubmitted"), QString::number(s.blocksSubmitted)},
                  {QStringLiteral("blocksSkipped"), QString::number(s.blocksSkipped)},
                  {QStringLiteral("blockExceptions"), QString::number(s.blockExceptions)},
+                 {QStringLiteral("skippedOverlapCardGroups"), QString::number(assembly.skippedOverlapCardGroups)},
                  {QStringLiteral("reorderPendingTriggers"), QString::number(assembly.pendingCount)},
                  {QStringLiteral("reorderEvictedTriggers"), QString::number(assembly.pendingEvictions)},
                  {QStringLiteral("reorderIncompleteBlocks"), QString::number(assembly.incompleteBlocks)},
@@ -4008,7 +4016,11 @@ void MainWindow::loadSettings()
         AcqConfig::kDefaultLogicalTriggersPerRound).toInt();
     if (m_logicalTriggersPerRound <= 0)
         m_logicalTriggersPerRound = AcqConfig::kDefaultLogicalTriggersPerRound;
-    m_acquisitionRoundPlan = RoundPolicySettings::loadRingPlan();
+    QString invalidReason;
+    m_acquisitionRoundPlan = RoundPolicySettings::loadRingPlan(&invalidReason);
+    if (!invalidReason.isEmpty())
+        logMessage(QStringLiteral("环形分轮配置无效：%1，回退为每轮 %2 次逻辑触发")
+                       .arg(invalidReason).arg(m_logicalTriggersPerRound));
     if (!m_acquisitionRoundPlan.hasGeometry()) {
         const auto policy = RoundPolicySettings::loadDefault();
         m_acquisitionRoundPlan = {0, 0, m_logicalTriggersPerRound,
@@ -4723,7 +4735,7 @@ void MainWindow::ensureRingConfigDialog()
         if (m_netController) m_netController->stageAcquisitionRoundPlan(plan);
         recordDiagnosticAction(QStringLiteral("round_policy_applied"), {
             {"policyRevision",QString::number(plan.acceptedRevision)},
-            {"plannedAlines",plan.totalAlines},{"plannedChannels",plan.channelCount},
+            {"plannedAlines",plan.totalAlines},{"scanOverlapAlines",plan.overlapAlines},{"plannedChannels",plan.channelCount},
             {"configuredLogicalTriggersPerRound",plan.logicalTriggers},
             {"startupFilterTriggerCount",QString::number(plan.startupControls)},
             {"disableCountBoundary",plan.disableCount},{"timeoutSec",plan.timeoutSec}});
@@ -5780,7 +5792,10 @@ ImagingSubmitResult MainWindow::ringFeedSink(const TriggerGroupConstPtr& frame, 
     if (!m_imagingBypass) return ImagingSubmitResult::Disabled;
     if (fromListener) {
         if (!frame || !frame->hasPhysicalRoundIdentity()) return ImagingSubmitResult::InvalidFrame;
-        const auto targetN=m_ringImagingTriggerLimit.load(std::memory_order_acquire);
+        const auto binding = m_ringRoundDirection.find(frame->physicalRoundIdentity());
+        if (!binding || binding->window.revision != frame->frontendFilterRevision)
+            return ImagingSubmitResult::ServiceNotReady;
+        const auto targetN = binding->window.triggerLimit();
         const bool atTarget=source && frame->logicalTriggerIndex>=0 &&
             std::uint64_t(frame->logicalTriggerIndex)+1==targetN;
         const paimage::RoundIdentity round{frame->measurementSession,frame->roundGeneration};
@@ -5822,7 +5837,9 @@ void MainWindow::configureRingAssembler()
     if (!m_imagingController || !m_ringAssembler) return;
     const auto configureBeginNs = paimage::SocketReceiver::now();
     const RingReconCudaConfig &cfg = m_imagingController->ringConfig();
+    const int overlap = m_imagingController->ringScanOverlapAlines();
     const bool roundConfigValid =
+        AcquisitionRoundPlan::validOverlap(cfg.alinesPerFrame, cfg.enabledChannelCount, overlap) &&
         cfg.enabledChannelCount > 0 && cfg.alinesPerChannelPerBlock > 0 &&
         cfg.sampDepth > 0 && cfg.alinesPerChannelPerFrame > 0 &&
         cfg.alinesPerFrame > 0 && cfg.alinesPerFrame % cfg.enabledChannelCount == 0 &&
@@ -5866,7 +5883,7 @@ void MainWindow::configureRingAssembler()
                                  cfg.sampDepth, cfg.sectorStartDeg, sectorWidth,
                                  step, cfg.alinesPerChannelPerFrame,
                                  cfg.triggerWlOdd, cfg.timeoutResetSec,
-                                 cfg.sectorCcw);
+                                 cfg.sectorCcw, overlap / cfg.enabledChannelCount);
       m_assemblerMeasurementSession = physicalRound.measurementSession;
       if (m_assemblerMeasurementSession)
           m_ringAssembler->beginMeasurementSession(m_assemblerMeasurementSession); }
@@ -5884,7 +5901,9 @@ void MainWindow::configureRingAssembler()
          {"channels", ringInputChannels()},
          {"feedMask", m_imagingBypass ? int(m_imagingBypass->snapshot().configuredMask) : -1},
          {"alinesPerChannelPerBlock", cfg.alinesPerChannelPerBlock},
-         {"configuredLogicalTriggersPerRound", logicalTriggersPerRound},
+         {"scanOverlapAlines", overlap}, {"skipTriggers", overlap / cfg.enabledChannelCount},
+         {"reconTriggers", logicalTriggersPerRound},
+         {"configuredLogicalTriggersPerRound", logicalTriggersPerRound + overlap / cfg.enabledChannelCount},
          {"logicalRoundConfigSource", QStringLiteral(
              "RingReconCudaConfig.alinesPerFrame/enabledChannelCount")}});
     logDiagnosticMessage(QString("[环形采集] 组包器已配置: 通道=%1 每块=%2 step=%3°")
@@ -6115,6 +6134,10 @@ void MainWindow::updateRingImagingStatus()
         status = withCount(QStringLiteral("环形成像校时中"));
     if (progress.calibrationFallback)
         status += QStringLiteral(" · 标定文件未应用");
+    if (m_ringConfigDialog && m_ringConfigDialog->hasPendingMeasurementConfig())
+        status += QStringLiteral(" · 新成像配置未生效，当前单圈 %1，重叠 %2 A-line")
+                      .arg(m_imagingController->ringConfig().alinesPerFrame)
+                      .arg(m_imagingController->ringScanOverlapAlines());
     setRingImagingStatusText(status);
     m_lblImagingStatus->setStyleSheet(amberStyle);
 }
@@ -6159,11 +6182,14 @@ void MainWindow::bindTerminalPngLocked(paimage::RoundIdentity round, paimage::Ti
     m_lastPngBinding = round;
     constexpr qint64 kTerminalWaitNs = 30'000'000'000LL;
     const auto revision = m_ringInputRevision;
-    QMetaObject::invokeMethod(this,[this,round,target,revision] {
+    const auto binding = m_ringRoundDirection.find(round);
+    QMetaObject::invokeMethod(this,[this,round,target,revision,binding] {
         recordDiagnosticAction(QStringLiteral("ring_image_intent"), {
             {"measurementSession",QString::number(round.measurementSession)},
             {"roundGeneration",QString::number(round.roundGeneration)},
             {"revision",QString::number(revision)},{"requestId",QString::number(target.requestId)},
+            {"skipTriggers",binding ? int(binding->window.skipTriggers) : -1},
+            {"reconTriggers",binding ? int(binding->window.reconTriggers) : -1},
             {"listenId",target.listenId},{"directory",target.directory},
             {"result",target ? "bound" : "not_saving"}});
     }, Qt::QueuedConnection);

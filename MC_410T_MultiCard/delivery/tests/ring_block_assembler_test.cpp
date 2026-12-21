@@ -68,7 +68,8 @@ struct Fixture {
                    double stepDeg = 1.0,
                    int perChannelFrame = 32,
                    int triggerWlOdd = 1,
-                   double timeoutResetSec = 0.0)
+                   double timeoutResetSec = 0.0,
+                   int skip = 0)
     {
         int channels[8] = {0};
         int index = 0;
@@ -88,7 +89,7 @@ struct Fixture {
         assembler.setTimeoutCallback([this] { ++timeouts; });
         assembler.configure(channels, perChannelBlock, sampDepth,
                             sectorStartDeg, sectorWidthDeg, stepDeg,
-                            perChannelFrame, triggerWlOdd, timeoutResetSec);
+                            perChannelFrame, triggerWlOdd, timeoutResetSec, 1, skip);
     }
 
     void line(int channel, uint16_t trigger, std::initializer_list<float> samples)
@@ -494,6 +495,92 @@ bool testNormalGoldenRegression(Runner &r)
     return true;
 }
 
+bool testOverlap(Runner &r)
+{
+    Fixture a, b, cropped;
+    constexpr int skip = 6;
+    for (auto *f : {&a, &b, &cropped})
+        f->configure({1,1,1,1}, 4, 2, 15., 90., 22.5, 4, 1, 0., f == &cropped ? 0 : skip);
+
+    auto group = [](int round, int card, int n, int marker, int start) {
+        auto g = std::make_shared<TriggerGroup>();
+        g->measurementSession = 4;
+        g->roundGeneration = round;
+        g->logicalTriggerIndex = n - start;
+        g->isFinalLogicalTrigger = n == 13;
+        g->cardId = card;
+        g->ringSequenceOrigin = uint16_t(65528 + start);
+        g->triggerSeq = uint16_t(65528 + n);
+        const float value = float((n < skip ? marker : round) * 1000 + n * 10 + card * 2);
+        g->freqA = {value, float(n%2)};
+        g->freqB = {value+1, float(n%2)};
+        return g;
+    };
+
+    for (int round : {0,1}) {
+        for (int n = 0; n < 14; ++n) {
+            for (int card : {n%2, 1-n%2}) {
+                r.check(a.assembler.pushCardGroup(group(round, card, n, -1, 0), round), "prefix A");
+                r.check(b.assembler.pushCardGroup(group(round, card, n, -2, 0), round), "prefix B");
+                if (n >= skip)
+                    r.check(cropped.assembler.pushCardGroup(group(round, card, n, 0, skip), round), "cropped");
+            }
+            if (n < skip) {
+                const auto s = a.assembler.snapshot();
+                r.check(!s.pendingCount && !s.blockTriggers && a.progress == round*8, "prefix leaked");
+            } else if (n == 9 || n == 13) {
+                const auto e = a.assembler.blockEvidence();
+                r.check(e.logicalBlock == (n-6)/4 && e.ordered() && !e.relativeOnly &&
+                        e.expected == uint16_t(65528+n) && e.endsInput(2) == (n == 13), "dual indices");
+            }
+        }
+    }
+    r.check(a.assembler.snapshot().skippedOverlapCardGroups == 24 && a.progress == 16, "per-card counter");
+    for (auto *f : {&a, &b, &cropped}) {
+        if (f->blocks.size() != 4) {
+            r.check(false, "two rounds of two blocks expected");
+            return false;
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        const auto &ref = cropped.blocks[i];
+        for (auto *f : {&a, &b}) {
+            const auto &out = f->blocks[i];
+            r.check(out.round == ref.round && out.blockSeq == ref.blockSeq, "block identity");
+            r.rawBytesEqual(out.raw, ref.raw, "prefix changed reconstructed bytes");
+            r.equal(out.channels, ref.channels, "channel vs cropped");
+            r.equal(out.angles, ref.angles, "angle vs cropped");
+        }
+        for (int row = 0; row < 16; ++row) {
+            const int ch = row%4, n = (i%2)*4 + row/4;
+            const float angle = 15.f + (i<2 ? -1 : 1)*(90.f*ch + 22.5f*(n/2+n%2));
+            r.check(ref.channels.at(row) == ch && ref.angles.at(row) == angle &&
+                    ref.raw.at(2*row+1) == n%2, "sector/wavelength/step");
+        }
+    }
+
+    a.assembler.reset();
+    r.check(!a.assembler.snapshot().skippedOverlapCardGroups, "reset skip counter");
+    r.check(a.assembler.pushCardGroup(group(0,0,1,-1,0),1), "prefix timeout setup");
+    r.check(!a.assembler.pushCardGroup(group(0,1,1,-1,0),0), "prefix direction mismatch");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    r.check(a.assembler.idleSeconds()>0, "prefix did not refresh idle clock");
+    a.assembler.resetAfterPhysicalTimeout();
+    r.check(a.timeouts==1 && !a.assembler.pushCardGroup(group(0,1,1,-1,0),1), "stale after timeout");
+    for (int n=0;n<10;++n) for (int card : {0,1})
+        r.check(a.assembler.pushCardGroup(group(1,card,n,-1,0),1), "post-timeout admission");
+    r.check(a.blocks.size()==5 && a.blocks.back().raw.front()==1060.f, "timeout residual");
+
+    Fixture single;
+    single.configure({1}, 2, 1, 15., 90., 1., 4, 1, 0., 2);
+    float shortLine = -1;
+    single.assembler.pushChannelLine(0,0,{1,0},&shortLine,1,true);
+    for (int n=0;n<4;++n) single.lineForRound(0,n,{1,1},{float(n)});
+    r.check(single.blocks.size()==1 && single.blocks.front().raw==std::vector<float>{2,3} &&
+            single.blocks.front().angles.front()==15.f, "short round or channel skip");
+    return r.ok;
+}
+
 bool testOrderedCardGroups(Runner &r)
 {
     Fixture f;
@@ -565,6 +652,7 @@ int main()
         {"R3 stale round drop", testStaleRoundDrop},
         {"R4 generation gap/session floor", testGenerationGapAndSessionFloor},
         {"R10 measurement session restart", testMeasurementSessionRestart},
+        {"two-round overlap A/B vs cropped, wrap and timeout", testOverlap},
         {"multi-card order, ownership, gap and reverse", testOrderedCardGroups},
     };
 

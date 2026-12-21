@@ -60,21 +60,39 @@ inline Policy loadDefault()
 }
 
 // Preserve the stored round geometry, without a confirmation or migration step.
-inline AcquisitionRoundPlan loadRingPlan()
+inline AcquisitionRoundPlan loadRingPlan(QString *invalidReason = nullptr)
 {
     QSettings settings(paimageSettingsPath(), QSettings::IniFormat);
     const auto policy = load(settings);
     settings.beginGroup(groupName());
-    int count = 0;
+    if (invalidReason) invalidReason->clear();
+    AcquisitionRoundPlan fallback;
+    auto invalid = [&](const QString& reason) {
+        if (invalidReason) *invalidReason = reason;
+        return fallback;
+    };
+    bool configured = settings.contains("totalAlines") || settings.contains("scanOverlapAlines");
+    int count = 0, present = 0;
     for (int i = 0; i < 8; ++i) {
         const auto key = QStringLiteral("ch%1").arg(i);
-        if (!settings.contains(key)) { count = 0; break; }
+        if (!settings.contains(key)) continue;
+        ++present;
         if (settings.value(key).toBool()) ++count;
     }
-    const auto timeout = settings.value(QStringLiteral("timeoutResetSec"), 0.0).toDouble();
-    return AcquisitionRoundPlan::ring(settings.value(QStringLiteral("totalAlines")).toInt(),
-        count, policy.startupFilterTriggerCount, policy.disableCountBoundary,
-        std::isfinite(timeout) && timeout > 0.0 ? timeout : 0.0);
+    bool ok = false;
+    const auto timeout = settings.value("timeoutResetSec", 0.0).toDouble(&ok);
+    if (!ok || !std::isfinite(timeout) || timeout < 0) return invalid("超时值无效");
+    fallback.timeoutSec = timeout;
+    if (!configured && !present) return fallback;
+    if (present != 8 || !count) return invalid("通道配置不完整或未启用通道");
+    const auto total = settings.value("totalAlines").toLongLong(&ok);
+    if (!ok || total <= 0 || total > INT_MAX || total % count)
+        return invalid("单圈 A-line 数无效或不能整除通道数");
+    const auto overlap = settings.value("scanOverlapAlines", 0).toLongLong(&ok);
+    if (!ok || overlap < 0 || overlap > INT_MAX - total || overlap % (2 * count))
+        return invalid(QStringLiteral("扫描重叠区域须为 %1 的非负整数倍且合计不能超过 INT_MAX").arg(2 * count));
+    return AcquisitionRoundPlan::ring(int(total), count, policy.startupFilterTriggerCount,
+                                      policy.disableCountBoundary, timeout, int(overlap));
 }
 
 } // namespace RoundPolicySettings

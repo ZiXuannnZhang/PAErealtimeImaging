@@ -61,7 +61,10 @@ private:
     friend struct RingTimevarServiceTest;
     bool m_testSnapshotFailure=false, m_testResetFailure=false, m_testPreviewTimeout=false;
     bool m_testDropFatalDatagram=false;
-    // Test-only observation of actual post-filter, pre-WL2 lines. Absent in production.
+    QJsonObject m_testLastRingProgress;
+    // Test-only taps before angular processing and after successful fused submission.
+    std::vector<float> m_testDbrSamples[8][2];
+    int m_testCudaZeroRows[8][2]{};
 #endif
     void processMessage(const QJsonObject &msg);
     void processConfigure(const QJsonObject &params);

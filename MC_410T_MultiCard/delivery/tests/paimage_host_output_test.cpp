@@ -3,6 +3,8 @@
 #include "PaimageAcquisition/HostOutput.h"
 #include "FrontendPreprocessor.h"
 #include "AcqConfig.h"
+#include "RingBlockAssembler.h"
+#include "PaimageAcquisition/AutoSaveRoundCoordinator.h"
 #include "FramePublisher.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
@@ -54,7 +56,214 @@ void wireFrontends(HostOutput& output,std::vector<std::unique_ptr<FrontendPrepro
 void stopFrontends(std::vector<std::unique_ptr<FrontendPreprocessor>>& frontends){
     for(auto& stage:frontends)stage->stop();
 }
+namespace {
+constexpr int depth = 16, skip = 6, limit = 14;
+
+// Each non-marker sample encodes its round, physical channel and trigger.
+// Card 1/B at the sector end and card 2/A in the prefix share a landmark.
+int sample(int round, int ch, int n, int i, int variant)
+{
+    if (i == 9 && ((ch == 1 && n == 12) || (ch == 2 && n == 4)))
+        return 1900 + round;
+    return 100 + 700 * round + 150 * ch + 8 * n + i % 8
+        + (n < skip ? 200 * variant : 0);
+}
+
+struct Capture {
+    std::vector<float> raw, angles;
+    std::vector<std::uint8_t> channels;
+    QByteArray prefix, body;
+};
+
+Capture overlapCapture(bool automatic, bool disableCount, int variant, bool missing)
+{
+    const int length = limit + (disableCount ? 3 : 0);
+    QTemporaryDir root;
+    require(root.isValid(), "overlap temporary directory");
+    AutoSaveRoundCoordinator coordinator;
+    QString initial = root.path();
+    if (automatic) {
+        coordinator.configure(initial, 0);
+        initial = coordinator.beginSession(0).directory;
+        require(!initial.isEmpty(), "automatic session directory");
+    }
+
+    Capture result;
+    RingBlockAssembler assembler;
+    const int enabled[8] = {1,1,1,1};
+    assembler.configure(enabled, 4, depth, 0, 90, 22.5, 4, 1, 0, 1, skip);
+    std::mutex guard;
+    std::atomic<int> arrivals{0};
+    bool valid = true;
+    int blocks = 0;
+    assembler.setBlockCallback([&](auto&& raw, auto&& angles, auto&& channels, int,
+                                   const RoundIdentity& id, bool terminal) {
+        const auto evidence = assembler.blockEvidence();
+        valid &= id == RoundIdentity{77, std::uint64_t(blocks / 2)} &&
+                 evidence.logicalBlock == blocks % 2 && evidence.ordered() &&
+                 !evidence.relativeOnly && evidence.endsInput(2) == (blocks % 2 == 1) &&
+                 terminal == (!disableCount && blocks % 2 == 1);
+        result.raw.insert(result.raw.end(), raw.begin(), raw.end());
+        result.angles.insert(result.angles.end(), angles.begin(), angles.end());
+        result.channels.insert(result.channels.end(), channels.begin(), channels.end());
+        ++blocks;
+    });
+
+    DisplayBuffer displays[2];
+    FileSaver first(0), second(1);
+    std::vector<std::unique_ptr<FrontendPreprocessor>> stages;
+    std::vector<std::unique_ptr<DataProcessor>> processors;
+    AcqConfig config;
+    config.acqTimeNs = depth * 4;
+    for (int c = 0; c < 2; ++c) {
+        stages.push_back(makeFrontend(c, &displays[c], [&](const TriggerGroupConstPtr& g) {
+            std::lock_guard<std::mutex> lock(guard);
+            valid &= g->physicalDecision == PhysicalTriggerDecision::LogicalScan &&
+                     g->logicalTriggerIndex >= 0 && g->logicalTriggerIndex < limit &&
+                     g->triggerSeq == 101 + 50 * g->roundGeneration + g->logicalTriggerIndex &&
+                     assembler.pushCardGroup(g, 1);
+            ++arrivals;
+            return ImagingSubmitResult::Accepted;
+        }));
+        processors.push_back(std::make_unique<DataProcessor>(c, nullptr, nullptr, config,
+            [stage=stages.back().get()](const TriggerGroupPtr& g) { return stage->submit(g); }));
+    }
+    int gates = 0, boundaries = 0;
+    HostOutput output(32, 50, {processors[0].get(), processors[1].get()}, {&first,&second},
+        nullptr, nullptr, limit, [&](const PhysicalRoundEvent& event) {
+            const bool timeout = event.kind == PhysicalRoundEvent::Kind::TimeoutBoundary;
+            if (!timeout && event.kind != PhysicalRoundEvent::Kind::CountBoundary) return;
+            require(timeout == disableCount, "physical boundary type");
+            ++boundaries;
+            if (automatic)
+                require(coordinator.commitBoundary(event.measurementSession, event.roundGeneration,
+                    timeout ? AutoSaveBoundaryKind::Timeout : AutoSaveBoundaryKind::Count,
+                    "overlap").committed, "automatic boundary binding");
+        }, 0.1, 1, disableCount, [&](RoundIdentity id, std::uint64_t cap) {
+            require(id == RoundIdentity{77, std::uint64_t(gates)} && cap == limit, "gate identity");
+            ++gates;
+        });
+    wireFrontends(output, stages);
+    output.setRingImagingTriggerLimit(limit);
+    if (automatic) {
+        output.setMeasurementSessionBinder([&](auto session) {
+            return coordinator.bindMeasurementSession(session).newSessionGen;
+        });
+        output.setSaveSessionResolver([&](auto session, auto round) {
+            return coordinator.resolveRound(session, round).sessionGen;
+        });
+    }
+    output.beginSession(77);
+    output.start();
+    const auto request = output.startSaving(initial, 100, "overlap",
+        automatic ? coordinator.directoryResolver() : AutoSaveRoundCoordinator::DirectoryResolver{});
+    require(until([&] { return output.savingApplied(request); }), "overlap saving applied");
+    int expectedArrivals = 0;
+    for (int r = 0; r < 2; ++r) {
+        const Time base = (r + 1) * 500000000LL;
+        for (int n = -1; n < length; ++n) {
+            const int seq = 101 + r * 50 + n;
+            std::vector<Frame> pair(2);
+            for (int j = 0; j < 2; ++j) {
+                const int c = j ^ ((seq + r) & 1);
+                if (missing && r == 0 && n == 2 && c == 1) continue;
+                auto f = std::make_shared<CardFrame>();
+                f->card = c;
+                f->trigger = seq;
+                f->first = f->closed = base + (n + 1) * 1000000LL;
+                f->measurementSession = 77;
+                f->complete = true;
+                f->reason = Decision::Complete;
+                f->bytes.resize(depth * 8);
+                for (int i = 0; i < depth; ++i) {
+                    const std::int32_t ba[] = {sample(r, c*2+1, n, i, variant),
+                                               sample(r, c*2, n, i, variant)};
+                    std::memcpy(f->bytes.data() + i*8, ba, 8);
+                }
+                pair[c] = f;
+                output.card(f);
+            }
+            if (!pair[1]) continue; // no sync group for a missing card
+            output.sync(seq, pair, false);
+            if (n < 0) continue;
+            if (n < limit) expectedArrivals += 2;
+            require(until([&] { return arrivals == expectedArrivals; }), "frontend imaging count");
+            require(gates == (disableCount ? r + (n >= limit) : 0), "gate only after P");
+            for (int c = 0; c < 2; ++c) {
+                DisplayBuffer::Snapshot snap;
+                require(until([&] { return displays[c].peekLatest(snap) && snap.triggerSeq == seq; }),
+                        "display refreshed during prefix, body and tail");
+                require(snap.freqA.size() == depth && snap.freqB.size() == depth,
+                        "both waveform and FFT inputs present");
+                for (int i = 0; i < depth; ++i)
+                    require(snap.freqA[i] == sample(r,c*2,n,i,variant) &&
+                            snap.freqB[i] == sample(r,c*2+1,n,i,variant), "display input values");
+            }
+        }
+        if (disableCount)
+            require(output.pollPhysicalRoundTimeout(base + 200000000LL), "tail timeout");
+    }
+    require(until([&] { return first.acceptedCount() == 2u * length &&
+                               second.acceptedCount() == 2u * length - missing; }), "save drain");
+    const auto stop = output.stopSaving();
+    require(until([&] { return output.savingApplied(stop); }), "save sealed");
+    output.stop();
+    stopFrontends(stages);
+    require(valid && blocks == 4 && boundaries == 2 && arrivals == expectedArrivals &&
+            assembler.snapshot().skippedOverlapCardGroups == 24u - 2u * missing,
+            "two complete ordered images despite prefix-only loss");
+    require(result.raw.size() == 2*8*4*depth, "R=8 each round");
+    for (int row = 0; row < 64; ++row)
+        for (int i = 0; i < depth; ++i)
+            require(result.raw[row*depth+i] == sample(row/32,row%4,skip+(row/4)%8,i,variant),
+                    "exact reconstructed body");
+
+    // FileSaver stores headerless binary16 samples in individual .dat files.
+    // Read independently of saver counters and reconstruction completion.
+    int incomplete = 0;
+    for (int r = 0; r < 2; ++r) {
+        const QString dir = automatic ? coordinator.resolveRound(77,r).directory : initial;
+        for (int ch = 0; ch < 4; ++ch) {
+            QFile file(QDir(dir).filePath(QString("Card%1_Ch%2_overlap_%3.dat")
+                .arg(ch/2+1).arg(ch%2 ? "B" : "A").arg(automatic ? 0 : r,3,10,QChar('0'))));
+            require(file.open(QIODevice::ReadOnly), "open sealed round");
+            const auto bytes = file.readAll();
+            if (bytes.size() != length * depth * 2) ++incomplete;
+            int offset = 0;
+            for (int n = 0; n < length; ++n) {
+                if (missing && !r && ch >= 2 && n == 2) continue;
+                require(offset + depth*2 <= bytes.size(), "raw record available");
+                (n < skip ? result.prefix : result.body).append(bytes.constData()+offset,depth*2);
+                for (int i = 0; i < depth; ++i) {
+                    qfloat16 value;
+                    std::memcpy(&value,bytes.constData()+offset,2);
+                    require(float(value) == sample(r,ch,n,i,variant), "raw marker/order/value");
+                    offset += 2;
+                }
+            }
+            require(offset == bytes.size(), "no startup or stray records");
+        }
+    }
+    require(incomplete == (missing ? 2 : 0), "missing card detected in both files independently");
+    return result;
+}
+
+void overlapReadback()
+{
+    for (bool automatic : {false,true}) for (bool tail : {false,true}) {
+        const auto a = overlapCapture(automatic,tail,0,false);
+        const auto b = overlapCapture(automatic,tail,1,false);
+        require(a.prefix != b.prefix && a.body == b.body && a.raw == b.raw &&
+                a.angles == b.angles && a.channels == b.channels, "prefix A/B isolation");
+    }
+    overlapCapture(false,false,0,true);
+    std::cout << "PASS overlap readback: manual/auto x count/timeout x A/B, 2 rounds, 4 channels, "
+                 "6+8(+3), registration markers, display, gate, missing prefix card\n";
+}
+} // namespace
+
 int main(int argc,char** argv){QCoreApplication app(argc,argv);
+    overlapReadback();
     for(int samples:{5000,12500}){
         QTemporaryDir dir(QDir::currentPath()+"/host-output-XXXXXX");require(dir.isValid());
         std::vector<std::unique_ptr<DisplayBuffer>> displays;

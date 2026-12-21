@@ -41,6 +41,13 @@ inline int dbrZeroRows(int depth, int maskLength, std::int64_t extra) noexcept {
     return static_cast<int>(std::int64_t(maskLength) + extra);
 }
 
+// Real-time DBR length starts at each channel/wavelength's one-based delay.
+inline int relativeDbrZeroRows(int depth, int systemDelay, int maskLength) noexcept {
+    if (depth <= 0 || maskLength < 0) return 0;
+    const std::int64_t base = systemDelay > 1 ? std::int64_t(systemDelay) - 1 : 0;
+    return dbrZeroRows(depth, maskLength, base);
+}
+
 struct PreprocessParams {
     int    systemDelay = 171;       // 本波长延时截断起点（1-based，对应 MATLAB sysDelay(w)）
     std::int64_t dbrmaskExtra = 0;  // wl2 额外扣除行数 = sysDelay(2)-sysDelay(1)

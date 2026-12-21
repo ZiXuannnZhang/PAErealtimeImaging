@@ -109,16 +109,17 @@ static void replay(Scenario scenario, int odd, int direction, bool median, int b
 // Exercise the actual wire -> normalization -> converter -> fan-in boundary.
 // A full 200 blocks still arrive after a missing first trigger; never infer
 // phase from those dimensions or let the first valid scan self-anchor.
-static void wireAnchor(int cards, int controls, bool dropFirst)
+static void wireAnchor(int cards, int controls, bool dropFirst, int skip = 0)
 {
-    constexpr int N = 2000, start = 65000;
+    constexpr int start = 65000;
+    const int N = 2000 + skip;
     int enabled[8] = {1,1,cards==2,cards==2};
     PhysicalRoundNormalizer norm(N);
     norm.setStartupFilterTriggerCount(controls);
     norm.beginSession(1);
     FrameConverter converter(16,1,0);
     RingBlockAssembler assembler;
-    assembler.configure(enabled,10,128,180.,180./cards,.18/cards,1000,1,0.,1);
+    assembler.configure(enabled,10,128,180.,180./cards,.18/cards,1000,1,0.,1,skip);
     int blocks[2]{}, markers[2]{};
     assembler.setBlockCallback([&](auto&&, auto&&, auto&&, int, auto const& r, bool final) {
         const auto e=assembler.blockEvidence();
@@ -127,8 +128,8 @@ static void wireAnchor(int cards, int controls, bool dropFirst)
         const bool fault=controls && dropFirst && !round;
         need(e.mismatch()==fault && e.ordered()!=fault,"wire order decision");
         need(e.relativeOnly==!controls,"no-control disclosure");
-        if (fault) need(e.expected==start+controls && e.observed==start+controls+1,
-                        "missing first wire ID");
+        if (fault) need(e.expected==start+controls+skip && e.observed==start+controls+skip+1,
+                        "missing wire ID before first reconstructed sample");
         if (final) ++markers[round];
     });
     SourceCore source({cards,128,16,0},[&](Frame f) {
@@ -143,7 +144,7 @@ static void wireAnchor(int cards, int controls, bool dropFirst)
     });
     source.prepareStart(1); source.completeStart(true,1);
     for(int i=0;i<2*(N+controls)+int(dropFirst);++i) {
-        if(dropFirst && i==controls) continue;
+        if(dropFirst && i==controls+skip/2) continue;
         const auto t=std::uint16_t(start+i);
         std::array<std::uint8_t,516> packet{};
         packet[2]=std::uint8_t(t); packet[3]=std::uint8_t(t>>8);
@@ -295,7 +296,8 @@ static void directionWarnings()
 int main()
 {
     for (int cards : {1,2}) for (int controls : {0,1,3}) for (bool drop : {false,true})
-        wireAnchor(cards,controls,drop);
+        for (int skip : {0,6})
+            wireAnchor(cards,controls,drop,skip);
     independentDomains();
     allPrefixes();
     directionWarnings();
@@ -327,5 +329,5 @@ int main()
         ui.beginPreviewRound({1,1});
         need(!ui.noteReconProgress({1,0},{200,200,10,true,true}),"stale result");
     }
-    std::cout << "PASS 12 two-round wire replays, independent domains, direction visibility, 112 FBP component replays, cap mismatch, prefix, order, resets and odd block\n";
+    std::cout << "PASS 24 two-round wire replays including overlap losses, independent domains, direction visibility, 112 FBP component replays, cap mismatch, prefix, order, resets and odd block\n";
 }

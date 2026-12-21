@@ -522,7 +522,7 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
     cfg.fovTheta0Deg           = ring["fovTheta0Deg"].toDouble(cfg.fovTheta0Deg);
     cfg.interpolation          = ring["interpolation"].toInt(cfg.interpolation);
     cfg.dbrSigRemove           = ring["dbrSigRemove"].toInt(cfg.dbrSigRemove);
-    cfg.maskLength             = ring["maskLength"].toInt(cfg.maskLength);
+    cfg.maskLength             = std::max(0, ring["maskLength"].toInt(20));
     cfg.delayCut               = ring["delayCut"].toInt(cfg.delayCut);
     cfg.singalImpair           = ring["singalImpair"].toInt(cfg.singalImpair);
 
@@ -596,8 +596,18 @@ void ImagingSvc::processRingConfigure(const QJsonObject &ring)
         sendError("时变低通准备失败: " + QString::fromStdString(planError), 2012);
         return;
     }
-    if(!ring_sample_window::validate(cfg.sampDepth,cfg.delayCut!=0,nextSysDelayCh,cfg.enabledChannels,&planError)) {
+    if(!ring_sample_window::validate(cfg.sampDepth,cfg.delayCut!=0,nextSysDelayCh,cfg.enabledChannels,&planError,cfg.dbrSigRemove!=0)) {
         sendError(QString::fromStdString(planError),2014);return;
+    }
+    if (cfg.dbrSigRemove) {
+        for (int c = 0; c < 8; ++c) if (cfg.enabledChannels[c]) {
+            for (int w = 0; w < 2; ++w) {
+                if (std::int64_t(nextSysDelayCh[c][w]) - 1 + cfg.maskLength >= cfg.sampDepth)
+                    qWarning() << "DBR: entire A-line will be zero, channel" << c
+                               << "wavelength" << w + 1 << "delay" << nextSysDelayCh[c][w]
+                               << "maskLength" << cfg.maskLength << "depth" << cfg.sampDepth;
+            }
+        }
     }
     const auto fbpPrepareStart=ring_shm_obs::steadyNowUs();
     RingFbpSettings fbpSettings;QString fbpError;
@@ -886,8 +896,10 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
             const int phCh = static_cast<int>(ch[pos]);   // 该 A-line 的物理通道号
             const int phIdx = (phCh >= 0 && phCh < 8) ? phCh : 0;
             pp.systemDelay = m_ringSysDelayCh[phIdx][w];
-            pp.dbrmaskExtra = w == 1 ? int64_t(m_ringSysDelayCh[phIdx][1]) - m_ringSysDelayCh[phIdx][0] : 0;
-            pp.maskLength = m_ringConfig.maskLength;
+            const int zr = m_ringConfig.dbrSigRemove
+                ? ringrecon::relativeDbrZeroRows(sampDepth, pp.systemDelay, m_ringConfig.maskLength) : 0;
+            pp.dbrmaskExtra = 0;
+            pp.maskLength = zr;
             pp.dbrRemove = m_ringConfig.dbrSigRemove != 0;
             pp.delayCut = m_ringConfig.delayCut != 0;
             pp.signalImpair = m_ringConfig.singalImpair != 0;
@@ -904,6 +916,9 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
                 sendError("Invalid DAS preprocessing shape or delay", 2008);
                 return;
             }
+#ifdef RING_TIMEVAR_TEST_SEAM
+            m_testDbrSamples[phIdx][w] = processed;
+#endif
             lists[w].push_back(std::move(processed));
             angs[w].push_back(ang[pos]);
             rads[w].push_back(static_cast<float>(
@@ -1021,6 +1036,7 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
                            {"coverage_verified", coverage},
                            {"source_ended", sourceRoundComplete}};
         ring_round_identity::add(status, round);
+        status["physical_phase"] = "unverified";
         if (fbp) {
             status["recon_algorithm"] = "exact_fbp";
             status["fbp_received"] = m_ringBlockIndex;
@@ -1036,7 +1052,6 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
             status["order_verified"] = m_fbpLedger.orderVerified;
             status["relative_order_only"] = m_fbpLedger.relativeOnly;
             status["control_anchor_missing"] = m_fbpLedger.anchorMissing;
-            status["physical_phase"] = "unverified";
             status["calibration"] = m_fbpCalibration;
             status["timing_ready"] = m_fbpTimingReady;
             QJsonArray shifts;
@@ -1057,6 +1072,9 @@ void ImagingSvc::processRingPulse(uint64_t epoch, uint64_t publicationId, paimag
                 qInfo().noquote() << "[RingFbpSettlement]" <<
                     QString::fromUtf8(QJsonDocument(status).toJson(QJsonDocument::Compact));
         }
+#ifdef RING_TIMEVAR_TEST_SEAM
+        m_testLastRingProgress = status;
+#endif
         const auto bytes = QJsonDocument(status).toJson(QJsonDocument::Compact);
         // One bounded retry slot, only for settlement. The original epoch and
         // round travel with the receipt; newer rounds must not inherit it.
@@ -1249,13 +1267,19 @@ bool ImagingSvc::processFbpBlock(const QVector<float>& input,const QVector<float
                 std::copy_n(batch.data()+size_t(l)*depth,depth,d.begin());
                 ringrecon::PreprocessParams pp;
                 pp.systemDelay=m_ringSysDelayCh[c][w];
-                pp.dbrmaskExtra=w?int64_t(m_ringSysDelayCh[c][1])-m_ringSysDelayCh[c][0]:0;
-                pp.maskLength=m_ringConfig.maskLength;pp.dbrRemove=m_ringConfig.dbrSigRemove!=0;
+                const int zr = m_ringConfig.dbrSigRemove
+                    ? ringrecon::relativeDbrZeroRows(depth, pp.systemDelay, m_ringConfig.maskLength) : 0;
+                pp.dbrmaskExtra = 0;
+                pp.maskLength = zr;
+                pp.dbrRemove = m_ringConfig.dbrSigRemove != 0;
                 pp.delayCut=m_ringConfig.delayCut!=0;pp.signalImpair=m_ringConfig.singalImpair!=0;pp.imValue=m_ringConfig.imValue[w];
                 ring_fbp_stream::Line line;std::string error;
                 if(m_ringTimevarGpu.active())line.data=ringrecon::preprocessBlock(d,depth,1,pp);
                 else if(!ringTimevarPreprocess(m_ringTimevar,d,pp,line.data,&error))throw std::runtime_error(error);
                 if(line.data.empty())throw std::runtime_error("Invalid FBP preprocessing shape or delay");
+#ifdef RING_TIMEVAR_TEST_SEAM
+                m_testDbrSamples[c][w] = line.data;
+#endif
                 line.angle=float(angles[pos]+m_fbpSettings.angleOffset[c]);
                 staged[c][w].push(std::move(line),step,m_fbpSettings.median,ready[c][w]);
             }
@@ -1314,9 +1338,9 @@ void ImagingSvc::processFbpDevice(const QVector<float>& raw,const QVector<float>
             auto& p=params[c][w];
             p.shift=m_fbpSettings.delayOffset[c][w]+m_fbpCardShift[c/2];
             p.cut=m_ringConfig.delayCut?m_ringSysDelayCh[c][w]-1:0;
-            const auto extra=w?int64_t(m_ringSysDelayCh[c][1])-m_ringSysDelayCh[c][0]:0;
-            p.zeroRows=m_ringConfig.dbrSigRemove
-                ?ringrecon::dbrZeroRows(depth,m_ringConfig.maskLength,extra):0;
+            const int zr = m_ringConfig.dbrSigRemove
+                ? ringrecon::relativeDbrZeroRows(depth, m_ringSysDelayCh[c][w], m_ringConfig.maskLength) : 0;
+            p.zeroRows = zr;
             p.clip=float(m_ringConfig.imValue[w]);p.clipEnabled=m_ringConfig.singalImpair!=0;
         }
     }
@@ -1344,6 +1368,10 @@ void ImagingSvc::processFbpDevice(const QVector<float>& raw,const QVector<float>
     if(ring_fbp_preprocess_block(device,raw.constData(),meta.data(),int(meta.size()),
                                  m_fbpSettings.invert,m_ringTimevarGpu.handle()))
         throw std::runtime_error(ring_fbp_preprocess_error());
+#ifdef RING_TIMEVAR_TEST_SEAM
+    for (int c = 0; c < 8; ++c) for (int w = 0; w < 2; ++w)
+        m_testCudaZeroRows[c][w] = params[c][w].zeroRows;
+#endif
     m_fbpPreprocessUs=ring_shm_obs::steadyNowUs()-preprocessStart;
     const auto accumulateStart=ring_shm_obs::steadyNowUs();
     for(int k=0;k<M;++k){

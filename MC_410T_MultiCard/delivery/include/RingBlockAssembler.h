@@ -73,6 +73,7 @@ public:
         std::uint64_t blockIdentityViolations = 0;
         std::uint64_t pendingEvictions = 0;
         std::uint64_t incompleteBlocks = 0;
+        std::uint64_t skippedOverlapCardGroups = 0;
     };
 
     // sourceRoundComplete: the block contains the final logical trigger of its
@@ -94,7 +95,7 @@ public:
     void configure(const int enabledChannels[8], int perChannelBlock,
                    int sampDepth, double sectorStartDeg, double sectorWidthDeg,
                    double stepDeg, int perChannelFrame, int triggerWlOdd,
-                   double timeoutResetSec, int sectorCcw = 1);
+                   double timeoutResetSec, int sectorCcw = 1, int skipTriggers = 0);
 
     void reset();
 
@@ -231,6 +232,8 @@ private:
     std::uint64_t m_blockIdentityViolations = 0;
     std::uint64_t m_pendingEvictions = 0;
     std::uint64_t m_incompleteBlocks = 0;
+    std::uint64_t m_skipTriggers = 0;
+    std::uint64_t m_skippedOverlapCardGroups = 0;
 
     std::vector<float> m_raw;
     std::vector<float> m_angles;

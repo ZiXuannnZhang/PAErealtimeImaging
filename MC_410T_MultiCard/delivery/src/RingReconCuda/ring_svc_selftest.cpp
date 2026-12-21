@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
     ring["fovTheta0Deg"] = 0.0;
     ring["interpolation"] = 0;
     ring["dbrSigRemove"] = 1;
-    ring["maskLength"] = argInt(args,"--mask-length",300);
+    ring["maskLength"] = std::max(0, argInt(args,"--mask-length",20));
     ring["delayCut"] = 1;
     ring["singalImpair"] = 0;
     QJsonArray imv; imv.append(2000.0); imv.append(400.0);

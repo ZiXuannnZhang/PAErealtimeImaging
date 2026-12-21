@@ -4,11 +4,99 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <cstring>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 void need(bool b,const char* m){if(!b)throw std::runtime_error(m);}
 struct RingTimevarServiceTest {
+    static constexpr int depth=640, lines=12, nx=20, frame=nx*nx;
+    static int base(int c,int w) { return (c==0 ? 339 : 389)+13*w; }
+
+    // Preserve identical raw sentinels across the +5 delay change.
+    static std::vector<float> probe(QString path, bool cut, bool remove, int length, int delta) {
+        const bool fbp=path!="DAS", fused=path=="cuda";
+        ring_input::NativeMapping shm;
+        ring_input::Mutex mutex;
+        need(shm.create(ringImagingShmTotalSizeV3(depth*lines,frame,lines,frame))==ring_input::Result::Ok,"DBR mapping");
+        std::memset(shm.data(),0,shm.capacity());
+        auto* h=static_cast<RingImagingShmHeader*>(shm.data());
+        h->magic=0x52494e47; h->version=2; h->block_size=depth*lines; h->alines=lines;
+        h->frame_size=frame; h->nx=nx; h->ny=nx; h->display_nx=nx; h->display_ny=nx;
+        h->display_frame_size=frame; h->snapshot_step=1;
+        need(ring_input::initialize(mutex,shm.data(),shm.capacity(),1,20)==ring_input::Result::Ok,"DBR initialize");
+        QJsonArray delays, enabled, radii;
+        for(int c=0;c<8;++c) {
+            delays.append(QJsonArray{base(c,0)+1,base(c,1)+1+(c==3?delta:0)});
+            enabled.append(c==0||c==3?1:0);
+            radii.append(.004);
+        }
+        QJsonObject ring{{"sampDepth",depth},{"daqHz",10e6},{"alinesPerChannelPerBlock",6},
+            {"alinesPerChannelPerFrame",3},{"alinesPerFrame",lines},{"enabledChannels",enabled},
+            {"sysDelayPerChannel",delays},{"fov",.02},{"gridSize",.001},{"radius",.004},
+            {"radiusPerChannel",radii},{"multiRadius",1},{"sectorCcw",1},{"sectorStartDeg",180.},
+            {"triggerWlOdd",1},{"delayCut",int(cut)},{"shiftWL2",0},{"dbrSigRemove",int(remove)},
+            {"singalImpair",0},{"soundSpeedRadiiCount",0},{"soundSpeeds",QJsonArray{1490.}},
+            {"timevarLowpass",QJsonObject{{"enabled",false},{"fcMaxMhz",4.}}},
+            {"fbpPreprocessBackend",fused?"cuda":"staged"},
+            {"exactFbp",QJsonObject{{"enabled",fbp},{"invert",false},{"median",false},{"angularSamples",129}}}};
+        if(length!=20) ring["maskLength"]=length; // exercise the wire default
+        ImagingSvc svc;
+        svc.processRingConfigure(ring);
+        need((fbp ? svc.m_fbp[0]&&svc.m_fbp[1] : svc.m_ringCuda[0]&&svc.m_ringCuda[1])
+             && bool(svc.m_fbpDevice)==fused && svc.m_ringConfig.maskLength==length,"wrong DBR backend/config");
+        svc.m_running=true;
+        std::vector<float> raw(lines*depth),angles(lines);
+        std::vector<uint8_t> channels(lines);
+        for(int pos=0;pos<lines;++pos) {
+            const int c=channels[pos]=(pos%2)*3,w=pos/2%2;
+            angles[pos]=180+(pos%2)*180+(pos/4+w)*60;
+            for(int offset : {-1,0,19,20,24,25,30,35})
+                raw[pos*depth+base(c,w)+offset]=float(100*pos+offset+2);
+        }
+        ring_input::Identity id{1,1,1,0,0,0,1,true,0};
+        need(ring_input::publish(mutex,shm.data(),shm.capacity(),id,raw.data(),angles.data(),channels.data(),20)
+             ==ring_input::Result::Ok,"DBR publish");
+        svc.processRingPulse(1,1,{0,5,5});
+        need(svc.m_running && h->frame_seq==1,"DBR frame not published");
+        for(int pos=lines-4;pos<lines;++pos) {
+            const int c=channels[pos],w=pos/2%2;
+            const int b=base(c,w)+(c==3&&w==1?delta:0),first=cut?b:0;
+            const int end=remove?std::min(depth,b+length):0;
+            if(fused) {
+                need(svc.m_testCudaZeroRows[c][w]==end,"fused endpoint mismatch");
+                continue;
+            }
+            const auto& samples=svc.m_testDbrSamples[c][w];
+            need(int(samples.size())==depth-first,"preprocessed length");
+            for(int t=first;t<depth;++t)
+                need(samples[t-first]==(t<end?0:raw[pos*depth+t]),"DBR sample mismatch");
+        }
+        std::cout<<"PASS path="<<path.toStdString()<<" cut="<<cut<<" remove="<<remove
+                 <<" L="<<length<<" Ch3/wl2 delta="<<delta<<'\n';
+        auto image=svc.m_ringDisplay0;
+        image.insert(image.end(),svc.m_ringDisplay1.begin(),svc.m_ringDisplay1.end());
+        return image;
+    }
+
+    static void relativeDbr() {
+        for(bool cut : {false,true}) for(bool remove : {false,true})
+        for(int length : {0,20,700}) for(int delta : {0,5}) {
+            if(delta && (!remove || length!=20)) continue;
+            probe("DAS",cut,remove,length,delta);
+            const auto reference=probe("staged",cut,remove,length,delta);
+            const auto actual=probe("cuda",cut,remove,length,delta);
+            need(actual.size()==2*frame && reference.size()==actual.size(),"DBR snapshot shape");
+            double diff=0,energy=0;
+            for(size_t i=0;i<actual.size();++i) {
+                diff+=std::pow(double(actual[i])-reference[i],2);
+                energy+=double(reference[i])*reference[i];
+            }
+            need((remove&&length>=depth ? energy==0 : energy>0) && diff<=1e-10*energy,
+                 "fused output disagrees with sample-verified staged reference");
+        }
+    }
+
     static void run() {
         ImagingSvc svc;
         svc.m_ringConfig.sampDepth=987;
@@ -85,5 +173,6 @@ struct RingTimevarServiceTest {
     }
 };
 int main(int argc,char** argv) {QCoreApplication app(argc,argv);try {
+    if(app.arguments().contains("--relative-dbr")) {RingTimevarServiceTest::relativeDbr();return 0;}
     RingTimevarServiceTest::run();std::cout<<"PASS service config atomicity, failure whole-block barrier, raw isolation, round/stale/reset\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -50,7 +50,7 @@ public:
     int requestedMotorSectorCcw() const { return m_motorSectorCcw; }
     quint32 draftChannelMask() const;
     quint32 acceptedChannelMask() const { return m_acceptedChannels; }
-    bool hasPendingMeasurementConfig() const { return m_measurementConfigPending; }
+    bool hasPendingMeasurementConfig() const { return m_measurementConfigPending || m_rawOnlyApply; }
     // Only the imaging request uses this entry. A frozen source contract is
     // read-only; mismatches reject imaging without touching acquisition.
     bool prepareImaging(int addressableSlots,
@@ -122,6 +122,7 @@ private:
     QDoubleSpinBox  *m_spnSpliceBlend;   // 拼接羽化宽度（°，0=硬切；仅拼接模式可用）
     QDoubleSpinBox  *m_spnRadiusCh[8];   // 每通道重建半径(mm)，勾选通道生效可写
     QSpinBox        *m_spnSysDelayCh[8][2]; // 每通道双波长延时截断：[ch][0]=wl1(532nm)，[ch][1]=wl2(1064nm)
+    QSpinBox        *m_spnScanOverlapAlines;
     QSpinBox        *m_spnTotalAlines;    // 单圈总A线数（含双波长）
     QLabel          *m_lblMotorLinkage;   // 电机联动状态行（LabVIEW 参数文件消费状态）
     QDoubleSpinBox  *m_spnSectorStart;
@@ -172,6 +173,7 @@ private:
         quint64 startupFilterCount;
         bool disableCountBoundary;
         frontend_filter::Config frontend;
+        int scanOverlapAlines = 0;
         bool operator==(const MeasurementConfig& other) const;
     };
     MeasurementConfig captureDraft() const;
@@ -181,6 +183,7 @@ private:
     std::optional<MeasurementConfig> m_requestedMeasurementConfig;
     std::optional<MeasurementConfig> m_preparedImagingConfig;
     bool m_measurementConfigPending = false;
+    bool m_rawOnlyApply = false;
     bool m_hasExplicitImagingApply = false;
     bool m_displayMaskAccepted = false;
     double m_displayMaskRadiusAccepted = 6.57;

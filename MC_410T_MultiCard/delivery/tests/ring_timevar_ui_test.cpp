@@ -109,6 +109,59 @@ int main(int argc,char** argv) {
         // Dedicated executable directory: never shares the production INI path.
         check(QCoreApplication::applicationDirPath().endsWith("ui-isolated"),"unsafe settings path");
         QFile::remove(paimageSettingsPath());
+        {
+            QSettings ini(paimageSettingsPath(),QSettings::IniFormat);
+            const auto group = RoundPolicySettings::groupName()+"/";
+            ini.setValue(group+"maskLen",300);
+            ini.sync();
+            QString error;
+            check(!RoundPolicySettings::loadRingPlan(&error).hasGeometry() && error.isEmpty(),"unset geometry");
+            ImagingController ctrl;
+            RingConfigDialog d(&ctrl);
+            d.setAcquisitionParams(4,4000);
+            auto *o=widget<QSpinBox>(d,"ringScanOverlapAlines"), *t=widget<QSpinBox>(d,"ringTotalAlines");
+            auto *l=widget<QSpinBox>(d,"ringDbrMaskLen");
+            check(!o->value() && o->singleStep()==16 && l->value()==20,"legacy absolute mask ignored");
+            o->stepUp();
+            auto *ch=widget<QCheckBox>(d,"ringChannel7");
+            ch->setChecked(false);
+            check(o->value()==16 && o->singleStep()==14 && !d.applyConfig(&error) &&
+                  error.contains("重叠"),"channel change must revalidate without rewriting overlap");
+            dismissMessage();click(d,"设为默认");ini.sync();
+            check(!ini.contains(group+"scanOverlapAlines"),"invalid overlap saved");
+            ch->setChecked(true);
+            l->setValue(630);
+            check(!d.applyConfig(&error) && error.contains("波长2") && error.contains("全零"),"b+L=D accepted");
+            l->setValue(21);
+            check(d.applyConfig(&error) && ctrl.ringScanOverlapAlines()==16,"valid overlap");
+            click(d,"设为默认");ini.sync();
+            RingConfigDialog restart(&ctrl);
+            check(!ini.contains(group+"maskLen") && ini.value(group+"dbrMaskRelLen").toInt()==21 &&
+                  widget<QSpinBox>(restart,"ringDbrMaskLen")->value()==21 &&
+                  widget<QSpinBox>(restart,"ringScanOverlapAlines")->value()==16 &&
+                  RoundPolicySettings::loadRingPlan().logicalTriggers==1002,"relative INI restart");
+            AcquisitionRoundPlan raw;
+            QObject::connect(&d,&RingConfigDialog::acquisitionRoundsApplied,[&](auto p){raw=p;});
+            t->setValue(7984);o->setValue(32);
+            check(!d.applyConfig(&error) && raw.totalAlines==8016 && raw.overlapAlines==32 &&
+                  raw.logicalTriggers==1002 && d.hasPendingMeasurementConfig(),"raw-only same P");
+            t->setValue(6000);o->setValue(48);d.reject();
+            frontend_filter::Config filter;
+            check(t->value()==7984 && o->value()==32 && d.prepareImaging(4,filter,&error) &&
+                  ctrl.ringScanOverlapAlines()==16 && ctrl.ringConfig().alinesPerFrame==8000 &&
+                  d.hasPendingMeasurementConfig(),"cancel T/O or stale window promotion");
+            for (int bad : {-16,1,INT_MAX}) {
+                ini.setValue(group+"scanOverlapAlines",bad);ini.sync();
+                check(!RoundPolicySettings::loadRingPlan(&error).hasGeometry() && error.contains("重叠"),"bad cold INI");
+            }
+            RingConfigDialog invalid(&ctrl);
+            invalid.setAcquisitionParams(4,4000);
+            check(!invalid.prepareImaging(4,filter,&error) && invalid.hasPendingMeasurementConfig(),
+                  "invalid stored overlap must not become an accepted clamped draft");
+            check(!AcquisitionRoundPlan::ring(INT_MAX-1,1,0,false,0,2).hasGeometry(),"wide overflow");
+            ini.clear();ini.sync();
+            std::cout<<"PASS O/L migration, dynamic step, all-zero, raw-only rollback, same P old window, bad INI"<<std::endl;
+        }
         {QSettings old(paimageSettingsPath(),QSettings::IniFormat);
             old.setValue("RingConfigDialog/Defaults/apod",2);
             old.setValue("RingConfigDialog/Defaults/distWeight",8);

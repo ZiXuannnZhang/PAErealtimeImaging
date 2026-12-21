@@ -69,7 +69,8 @@ public:
     bool configureRing(const RingReconCudaConfig &ringCfg,
                        const RingTimevarLowpassConfig &timevarCfg,
                        const int (*sysDelayCh)[2] = nullptr,
-                       const RingFbpSettings &fbp = RingFbpSettings{});
+                       const RingFbpSettings &fbp = RingFbpSettings{}, int scanOverlapAlines = 0);
+    int ringScanOverlapAlines() const { return m_ringScanOverlapAlines; }
     bool isRingMode() const { return m_ringMode; }
     void applyPlanGeometry(int direction, double origin);
     void applyMotorRingDirection(int sectorCcw, bool updateOrigin = true);
@@ -197,6 +198,7 @@ private:
     ReconParams    m_reconParams;
 
     // 环形扫描并行分支
+    int m_ringScanOverlapAlines = 0;
     RingReconCudaConfig m_ringConfig; // pending settings, owner thread only
     RingLayout m_pendingRingLayout;
     RingLayout m_ringLayout; // installed under queue lock; immutable until worker joins

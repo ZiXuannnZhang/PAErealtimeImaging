@@ -1412,13 +1412,14 @@ public:
     static void startWithoutAcquisitionConfirmation() {
         const auto group=RoundPolicySettings::groupName()+"/";
         LoopbackCard card;
-        for (int variant : {0,1,2,3,4}) {
+        for (int variant : {0,1,2,3,4,5,6}) {
             QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
             prefs.clear();
             prefs.setValue("AcquisitionParams/LogicalTriggersPerRound",37);
             prefs.setValue("DisplayParams/ImagingViewMode",variant==3 ? 0 : 1);
             RoundPolicySettings::save(prefs,{3,true});
-            if (variant==1 || variant==3) {
+            if (variant==1 || variant==3 || variant>=5) {
+                if (variant>=5) prefs.setValue(group+"scanOverlapAlines",variant==5 ? -4 : 12);
                 prefs.setValue(group+"totalAlines",16);
                 for (int c=0;c<8;++c) prefs.setValue(group+QString("ch%1").arg(c),c<2);
             }
@@ -1432,6 +1433,10 @@ public:
             prefs.setValue(group+"timeoutResetSec",0.8);
             prefs.sync();
             MainWindow w;
+            if (variant==5) {
+                const auto log=widget<QTextEdit>(w,"txtLog")->toPlainText();
+                check(log.contains("扫描重叠区域") && log.contains("回退为每轮 37"),"explicit invalid cold geometry fallback");
+            }
             w.m_localBindIP="127.0.0.1";
             widget<QLineEdit>(w,"edtDataTime")->setText("4000");
             widget<QLineEdit>(w,"edtADelay")->setText("1000");
@@ -1444,7 +1449,7 @@ public:
             waitFor([&]{return w.m_isMeasuring;},"raw START needs no preset operation");
             card.expectCommand(paimage::startCommand());
             const auto snap=w.m_netController->physicalRoundSnapshot();
-            check(snap.configuredLogicalTriggersPerRound==quint64(variant==1||variant==3 ? 8 : 37) &&
+            check(snap.configuredLogicalTriggersPerRound==quint64(variant==6 ? 14 : variant==1||variant==3 ? 8 : 37) &&
                 snap.startupFilterTriggerCount==3 && snap.disableCountBoundary &&
                 snap.timeoutResetSec==0.8 &&
                 !w.m_imagingController->hasActiveService(),

@@ -19,8 +19,9 @@ void RingBlockAssembler::configure(const int enabledChannels[8],
                                    double sectorStartDeg, double sectorWidthDeg,
                                    double stepDeg, int perChannelFrame,
                                    int triggerWlOdd, double timeoutResetSec,
-                                   int sectorCcw)
+                                   int sectorCcw, int skipTriggers)
 {
+    m_skipTriggers = static_cast<std::uint64_t>(std::max(0, skipTriggers));
     m_channelCount = 0;
     m_allMask = 0;
     m_cardMask = 0;
@@ -75,6 +76,7 @@ void RingBlockAssembler::reset()
     m_blockIdentityViolations = 0;
     m_pendingEvictions = 0;
     m_incompleteBlocks = 0;
+    m_skippedOverlapCardGroups = 0;
     if (m_configured) {
         const size_t alines = static_cast<size_t>(m_channelCount) * m_perChannelBlock;
         m_raw.assign(alines * static_cast<size_t>(m_sampDepth), 0.0f);
@@ -283,7 +285,16 @@ bool RingBlockAssembler::pushCardGroup(const TriggerGroupConstPtr &group, int se
         return false;
     if (!sameRound) m_sectorCcw = sectorCcw;
     else if (m_sectorCcw != sectorCcw) return false;
-    const auto index = static_cast<std::uint64_t>(group->logicalTriggerIndex);
+    const auto rawIndex = static_cast<std::uint64_t>(group->logicalTriggerIndex);
+    if (rawIndex < m_skipTriggers) {
+        m_lastTriggerUs.store(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+        ++m_skippedOverlapCardGroups;
+        if (group->isFinalLogicalTrigger)
+            resetPhaseAndResidual(true);
+        return true;
+    }
+    const auto index = rawIndex - m_skipTriggers;
     if (index < m_nextLogicalTrigger)
         return false; // Duplicate or arrived after the reorder window closed.
     auto &pending = m_orderedPending[index];
@@ -316,14 +327,15 @@ void RingBlockAssembler::drainOrderedTriggers()
                 const auto &data = ch % 2 ? card.freqB : card.freqA;
                 lines[ch] = {data.data(), data.size()};
             }
-            const auto index = m_nextLogicalTrigger++;
+            const auto reconIndex = m_nextLogicalTrigger++;
+            const auto rawIndex = reconIndex + m_skipTriggers;
             for (const auto& card : trigger.cards)
-                if (card) m_triggerOrder.observe(index, card->triggerSeq, card->cardId,
+                if (card) m_triggerOrder.observe(rawIndex, card->triggerSeq, card->cardId,
                                                  card->ringSequenceOrigin,
                                                  card->ringControlFault.observed,
                                                  card->ringControlFault.expected);
-            m_blockEvidence = m_triggerOrder.evidence(index, m_perChannelBlock);
-            appendCompletedTrigger(*m_activeRound, lines, index, trigger.sourceRoundComplete);
+            m_blockEvidence = m_triggerOrder.evidence(reconIndex, rawIndex, m_perChannelBlock);
+            appendCompletedTrigger(*m_activeRound, lines, reconIndex, trigger.sourceRoundComplete);
             if (trigger.sourceRoundComplete)
                 return;
             continue;
@@ -422,7 +434,13 @@ void RingBlockAssembler::pushChannelLine(int channelId, uint16_t triggerSeq,
         for (int c = 0; c < 8; ++c)
             lines[c] = {done.lines[c].data(), done.lines[c].size()};
         m_blockEvidence = {}; // Unnormalized fixture: no absolute order proof.
-        appendCompletedTrigger(done.round, lines, m_globalTrigger++, done.sourceRoundComplete);
+        const auto g = m_globalTrigger++;
+        if (g < m_skipTriggers) {
+            if (done.sourceRoundComplete)
+                resetPhaseAndResidual(true);
+            return;
+        }
+        appendCompletedTrigger(done.round, lines, g - m_skipTriggers, done.sourceRoundComplete);
     }
 }
 
@@ -522,5 +540,6 @@ RingBlockAssembler::Snapshot RingBlockAssembler::snapshot() const
     result.blockIdentityViolations = m_blockIdentityViolations;
     result.pendingEvictions = m_pendingEvictions;
     result.incompleteBlocks = m_incompleteBlocks;
+    result.skippedOverlapCardGroups = m_skippedOverlapCardGroups;
     return result;
 }

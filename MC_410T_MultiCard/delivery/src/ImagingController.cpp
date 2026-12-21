@@ -1,6 +1,7 @@
 #include "ImagingController.h"
 #include "ChannelNaming.h"
 #include "RingSampleWindow.h"
+#include "AcqConfig.h"
 #include "RingSectorGeometry.h"
 #include "RingTimevarLowpassSettings.h"
 #include "ImagingSharedMemory.h"
@@ -337,8 +338,13 @@ void ImagingController::configure(const GeneralParams &general,
 bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
                                       const RingTimevarLowpassConfig &timevarCfg,
                                       const int (*sysDelayCh)[2],
-                                      const RingFbpSettings &fbp)
+                                      const RingFbpSettings &fbp, int scanOverlapAlines)
 {
+    if (!AcquisitionRoundPlan::validOverlap(ringCfg.alinesPerFrame, ringCfg.enabledChannelCount,
+                                             scanOverlapAlines)) {
+        emit svcError(QStringLiteral("扫描重叠区域无效"));
+        return false;
+    }
     std::string timevarError;
     if (!ring_timevar::validate(timevarCfg, ringCfg.daqHz, ringCfg.sampDepth, &timevarError)) {
         emit svcError(QString::fromStdString(timevarError));
@@ -346,7 +352,7 @@ bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
     }
     int delays[8][2];
     for(int c=0;c<8;++c)for(int w=0;w<2;++w) delays[c][w]=sysDelayCh?sysDelayCh[c][w]:ringCfg.sysDelay[w];
-    if(!ring_sample_window::validate(ringCfg.sampDepth,ringCfg.delayCut!=0,delays,ringCfg.enabledChannels,&timevarError)) {
+    if(!ring_sample_window::validate(ringCfg.sampDepth,ringCfg.delayCut!=0,delays,ringCfg.enabledChannels,&timevarError,ringCfg.dbrSigRemove != 0)) {
         emit svcError(QString::fromStdString(timevarError));return false;
     }
     auto preparedFbp = fbp;
@@ -397,6 +403,7 @@ bool ImagingController::configureRing(const RingReconCudaConfig &ringCfg,
         {"fallback", calibrationFallback}, {"reason", calibrationFallback ? fbpError : QString{}},
         {"effective_sha256", QString::fromLatin1(QCryptographicHash::hash(effective, QCryptographicHash::Sha256).toHex())}};
     m_ringConfig = ringCfg;
+    m_ringScanOverlapAlines = scanOverlapAlines;
     m_ringTimevarConfig = timevarCfg;
     if (sysDelayCh) {
         for (int c = 0; c < 8; ++c)

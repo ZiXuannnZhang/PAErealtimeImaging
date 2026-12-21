@@ -21,7 +21,8 @@
         const bool applyNow = applyAt == "pre" || applyAt == "listen" || applyAt == "image-fail";
         const bool applyWaiting = applyAt == "pending" || applyAt == "running" || applyAt == "retry" || applyAt == "rebuild";
         const int count = two ? 2 : 1;
-        const int logical = verifyImage ? 80 : switchImage ? 16 : 8;
+        const int skip = imageEnd.startsWith("overlap-") ? 6 : 0;
+        const int logical = verifyImage ? 80 + skip : switchImage ? 16 : 8;
         const int alines = logical * count;
         const int imageLogical = shorterImage ? logical-4 : logical;
         const double timeoutSec = hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" || imageEnd=="overrun-race" ? 0 :
@@ -42,7 +43,7 @@
         prefs.clear();
         RoundPolicySettings::save(prefs,{quint64(controls),(applyNow || applyWaiting) ? !timeoutOnly : timeoutOnly});
         prefs.beginGroup("RingConfigDialog/Defaults");
-        prefs.setValue("totalAlines",alines); prefs.setValue("timeoutResetSec",timeoutSec);
+        prefs.setValue("totalAlines",alines-skip*count); prefs.setValue("scanOverlapAlines",skip*count); prefs.setValue("timeoutResetSec",timeoutSec);
         prefs.setValue("block",4); prefs.setValue("fovMm",4); prefs.setValue("gridMm",0.1);
         prefs.setValue("exactFbpEnabled",true); prefs.setValue("ringVideoEnabled",switchImage || (verifyImage && imageEnd!="video-off"));
         prefs.setValue("ringVideoResolution",640);
@@ -283,7 +284,22 @@
             expected.back().variable=timeoutOnly;
             const auto firstRoundDir=expected.back().dir;
             const bool hold=imageEnd=="late-timeout" || imageEnd=="late-stop" || imageEnd=="late-video" || imageEnd=="change";
-            const auto target=imageEnd=="over" || imageEnd=="under" ? 84 : imageEnd=="short" ? 76 : 80;
+            const auto target=imageEnd=="over" || imageEnd=="under" ? 84 : imageEnd=="short" ? 76 : 80 + skip;
+            if (imageEnd=="overlap-plus") {
+                // Same P, different split. Only the raw projection is valid.
+                w.ensureRingConfigDialog();
+                auto& d=*w.m_ringConfigDialog;
+                d.setAcquisitionParams(4,duration);
+                widget<QSpinBox>(d,"ringTotalAlines")->setValue(84);
+                widget<QSpinBox>(d,"ringScanOverlapAlines")->setValue(2);
+                widget<QSpinBox>(d,"ringAlinesPerBlock")->setValue(3);
+                QString error;
+                check(!d.applyConfig(&error) && d.hasPendingMeasurementConfig() &&
+                      net.physicalRoundSnapshot().policy.revision==w.m_acquisitionRoundPlan.acceptedRevision &&
+                      w.m_acquisitionRoundPlan.overlapAlines==2 && w.m_acquisitionRoundPlan.logicalTriggers==86,
+                      "live raw P=86 adopted (2,84) despite invalid imaging block");
+                d.reject();
+            }
             if (target != logical) {
                 // Establish independent source and imaging ranges without
                 // changing the already-accepted raw cadence.
@@ -302,14 +318,36 @@
             const bool overrunRace=imageEnd=="overrun-race";
             if (overrunRace) w.m_testPauseInputTail.store(true);
             const auto releasePause=std::shared_ptr<void>(nullptr,[&w](void*){w.m_testPauseInputTail.store(false);});
+            if (skip) {
+                check(w.m_ringImagingTriggerLimit==86 && w.m_expectedImageBlocks==20,"frozen P and R/B");
+                if (imageEnd=="overlap-plus")
+                    check(w.m_ringConfigDialog->hasPendingMeasurementConfig() &&
+                          w.m_imagingController->ringScanOverlapAlines()==6 &&
+                          w.m_imagingController->ringConfig().alinesPerFrame==80,"old image split stays active");
+                w.show();
+                widget<QTabWidget>(w,"tabWidget")->setCurrentIndex(0);
+                w.m_plotsFrequency[0][0]->graph(0)->data()->clear();
+                w.m_plotsSpectrum[0][0]->graph(0)->data()->clear();
+            }
             next=120;
             prefix(next);
-            const int scans=imageEnd=="long" ? 390 : imageEnd=="stop" || imageEnd=="wait" ||
+            const int scans=skip ? logical+(imageEnd=="overlap-minus" ? -1 : imageEnd=="overlap-plus" ? 1 : 0) :
+                      imageEnd=="long" ? 390 : imageEnd=="stop" || imageEnd=="wait" ||
                       imageEnd=="over" || overrunRace ? 84 : 80;
             for (int j=0;j<scans;++j) {
                 if (imageEnd=="gap" && j==76) w.m_imagingBypass->setServiceReady(false);
                 emitTrigger(next++,true);
                 if (imageEnd=="long" || j<target) pump(17);
+                if (skip && j==skip-1) {
+                    waitFor([&] {
+                        w.m_forceRefreshOnce=true;
+                        w.onDisplayRefresh();
+                        return w.m_plotsFrequency[0][0]->graph(0)->dataCount()>0 &&
+                               w.m_plotsSpectrum[0][0]->graph(0)->dataCount()>0;
+                    },"prefix updates real waveform and FFT");
+                    check(!w.m_imagingBypass->snapshot().blocksSubmitted,"prefix produced a block");
+                    w.hide();
+                }
             }
             if (overrunRace) {
                 waitFor([&]{return w.m_testInputTailPaused.load() &&
@@ -323,6 +361,21 @@
                 const QDir files(QDir(firstRoundDir).filePath("recon_png"));
                 return files.entryList({"*_session*_round0_frame*.png"},QDir::Files).size();
             };
+            if (skip) {
+                if (scans>=logical) {
+                    waitFor([&]{return finished()==2 &&
+                        w.m_roundUi.snapshot().reconProgressState==paimage::RingReconProgressState::Complete;},
+                        "FBP endsInput drains and binds PNG at P");
+                    const auto ui=w.m_roundUi.snapshot();
+                    check(ui.previewGateClosed==(scans>logical) && ui.reconProgress.pendingRows==0 &&
+                          ui.reconProgress.accumulated==20,"P/P+1 gate and FBP tail");
+                }
+                waitFor([&]{return net.physicalRoundSnapshot().timeoutBoundaryResets==1;},"overlap physical timeout");
+                if (scans<logical) check(!finished() &&
+                    w.m_roundUi.snapshot().reconProgressState!=paimage::RingReconProgressState::Complete,
+                    "P-1 cannot complete");
+                std::cout<<"PASS prefix waveform + FFT, S=6 R=80 P=86 scans="<<scans<<" then timeout"<<std::endl;
+            }
             if (hold) waitFor([&]{return bool(w.m_testReleaseRingTerminal);},"GPU terminal protected before GUI delivery");
             if (imageEnd=="wait" || imageEnd=="gap" || imageEnd=="late-timeout") {
                 waitFor([&]{return net.physicalRoundSnapshot().timeoutBoundaryResets==1;},
@@ -350,7 +403,7 @@
                 auto release=std::exchange(w.m_testReleaseRingTerminal,{});
                 release();
             }
-            const bool full=imageEnd!="under" && imageEnd!="gap";
+            const bool full=imageEnd!="under" && imageEnd!="gap" && imageEnd!="overlap-minus";
             if (full) waitFor([&]{return finished()==2;},"exactly two matching complete PNGs");
             const QDir png(QDir(firstRoundDir).filePath("recon_png"));
             if (imageEnd=="gap") waitFor([&]{return png.entryList({"*.png"},QDir::Files).size()==2;},

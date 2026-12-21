@@ -51,12 +51,15 @@ public:
         }
     }
     RingBlockEvidence evidence(std::uint64_t last, int size) const noexcept {
+        return evidence(last, last, size);
+    }
+    RingBlockEvidence evidence(std::uint64_t reconLast, std::uint64_t rawLast, int size) const noexcept {
         if (lastCard_ < 0 || size <= 0) return {};
-        const auto block = last / std::uint64_t(size);
+        const auto block = reconLast / std::uint64_t(size);
         if (block > std::uint64_t((std::numeric_limits<int>::max)())) return {};
         if (actual_ >= 0) return {int(block), actual_, expected_, relativeOnly_};
         if (unknown_) return {int(block), -1, -1};
-        const auto seq = std::uint16_t(origin_[lastCard_] + std::uint16_t(last));
+        const auto seq = std::uint16_t(origin_[lastCard_] + std::uint16_t(rawLast));
         return {int(block), seq, seq, relativeOnly_};
     }
 };

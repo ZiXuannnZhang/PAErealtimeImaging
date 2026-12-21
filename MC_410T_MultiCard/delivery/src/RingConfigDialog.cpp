@@ -36,6 +36,7 @@
 #include <tuple>
 
 namespace {
+const auto kKeyDbrMaskRelLen = QStringLiteral("dbrMaskRelLen");
 
 // 双声速模型参数解析（与 Handoff/Ringscan_DAS_loop_realtime_dual.m 定义一致）：
 //   分层声速边界 [mm]：空/0=单一声速，可多个（上限 8），逗号/空格分隔；
@@ -152,7 +153,12 @@ RingConfigDialog::RingConfigDialog(ImagingController *controller, QWidget *paren
     m_timevarAccepted = timevarConfig();
     m_videoRecordAccepted = videoRecordConfig();
     m_acceptedOffset = m_spnSectorStart->value();
-    m_requestedMeasurementConfig = captureDraft();
+    // A spin box clamps malformed stored values. Do not implicitly accept that
+    // different geometry for imaging while acquisition is using its fallback.
+    QString invalidReason;
+    RoundPolicySettings::loadRingPlan(&invalidReason);
+    if (invalidReason.isEmpty()) m_requestedMeasurementConfig = captureDraft();
+    else m_rawOnlyApply = true;
     m_displayMaskAccepted = m_chkDisplayMask->isChecked();
     m_displayMaskRadiusAccepted = m_spnDisplayMaskRadiusMm->value();
     captureAcceptedWidgets();
@@ -320,6 +326,20 @@ void RingConfigDialog::buildUi()
     m_spnSectorStart->setDecimals(1); m_spnSectorStart->setValue(0.0);
     m_spnSectorStart->setToolTip("手动设置：0° = 九点钟，正值在画面中顺时针偏转。电机联动时固定从九点钟开始。");
     fCh->addRow("单圈总A-line数(含双波长)", m_spnTotalAlines);
+    m_spnScanOverlapAlines = new QSpinBox;
+    m_spnScanOverlapAlines->setObjectName("ringScanOverlapAlines");
+    m_spnScanOverlapAlines->setRange(0, 1000000);
+    m_spnScanOverlapAlines->setSuffix(" A-line");
+    m_spnScanOverlapAlines->setToolTip("在单圈总数之外另加，全启用通道 × 双波长合计。须为启用通道数 × 2 的非负整数倍。"
+                                       "仅实时重建跳过前段，原始数据完整保存。0 表示不跳过。");
+    const auto syncOverlapStep = [this] {
+        int count = 0;
+        for (auto *box : m_chkCh) count += box->isChecked();
+        m_spnScanOverlapAlines->setSingleStep(std::max(2, 2 * count));
+    };
+    for (auto *box : m_chkCh) connect(box, &QCheckBox::toggled, this, syncOverlapStep);
+    syncOverlapStep();
+    fCh->addRow("扫描重叠区域(含双波长)", m_spnScanOverlapAlines);
     fCh->addRow("电机联动(方向/步数)", motorLinkageRow);
     fCh->addRow("首通道扇区起点(°,0=9点钟)", m_spnSectorStart);
     m_spnTimeoutReset = new QDoubleSpinBox; m_spnTimeoutReset->setRange(0, 3600);
@@ -558,13 +578,16 @@ void RingConfigDialog::buildUi()
 
     auto *grpPre = new QGroupBox("预处理");
     auto *fPre = new QFormLayout(grpPre);
-    m_spnMaskLen = new QSpinBox; m_spnMaskLen->setRange(0, 100000); m_spnMaskLen->setValue(300);
+    m_spnMaskLen = new QSpinBox; m_spnMaskLen->setRange(0, 100000); m_spnMaskLen->setValue(20);
+    m_spnMaskLen->setObjectName("ringDbrMaskLen");
+    m_spnMaskLen->setToolTip("以扫描参数页各通道的波长1延时 / 波长2延时为零点向后置零，默认 20 点。"
+                             "关闭延时截断时，L=0 仍清零延时前段。完全关闭请取消勾选「扣除DBR强信号」。");
     m_chkDbr = new QCheckBox("扣除DBR强信号"); m_chkDbr->setChecked(true);
     m_chkDelayCut = new QCheckBox("延时截断"); m_chkDelayCut->setChecked(true);
     m_chkImpair = new QCheckBox("阈值削顶"); m_chkImpair->setChecked(false);
     m_spnImValue1 = new QDoubleSpinBox; m_spnImValue1->setRange(0, 1e7); m_spnImValue1->setValue(2000);
     m_spnImValue2 = new QDoubleSpinBox; m_spnImValue2->setRange(0, 1e7); m_spnImValue2->setValue(400);
-    fPre->addRow("DBR mask长度", m_spnMaskLen);
+    fPre->addRow("DBR mask长度(相对延时,点)", m_spnMaskLen);
     fPre->addRow("", m_chkDbr);
     fPre->addRow("", m_chkDelayCut);
     fPre->addRow("", m_chkImpair);
@@ -659,6 +682,7 @@ void RingConfigDialog::restoreDefaults()
     m_spnSpliceBlend->setValue(val("spliceBlendDeg", 1.5).toDouble());
     for (int c = 0; c < 8; ++c)
         m_spnRadiusCh[c]->setValue(val(QString("radiusCh%1").arg(c), defaultRadiusMm).toDouble());
+    m_spnScanOverlapAlines->setValue(val("scanOverlapAlines", 0).toInt());
     m_spnTotalAlines->setValue(val("totalAlines", 8000).toInt());
     m_spnSectorStart->setValue(val("sectorStart", 0.0).toDouble());
     m_spnTimeoutReset->setValue(val("timeoutResetSec", 0.0).toDouble());
@@ -694,7 +718,7 @@ void RingConfigDialog::restoreDefaults()
         m_spnSysDelayCh[c][0]->setValue(val(QString("sysDelayCh%1Wl1").arg(c), legacyDelay1).toInt());
         m_spnSysDelayCh[c][1]->setValue(val(QString("sysDelayCh%1Wl2").arg(c), legacyDelay2).toInt());
     }
-    m_spnMaskLen->setValue(val("maskLen", 300).toInt());
+    m_spnMaskLen->setValue(val(kKeyDbrMaskRelLen, 20).toInt());
     m_chkDbr->setChecked(val("dbr", true).toBool());
     m_chkDelayCut->setChecked(val("delayCut", true).toBool());
     m_chkImpair->setChecked(val("impair", false).toBool());
@@ -755,7 +779,9 @@ void RingConfigDialog::saveDefaults()
         s.setValue(QString("sysDelayCh%1Wl1").arg(c), m_spnSysDelayCh[c][0]->value());
         s.setValue(QString("sysDelayCh%1Wl2").arg(c), m_spnSysDelayCh[c][1]->value());
     }
-    s.setValue("maskLen", m_spnMaskLen->value());
+    s.setValue("scanOverlapAlines", m_spnScanOverlapAlines->value());
+    s.setValue(kKeyDbrMaskRelLen, m_spnMaskLen->value());
+    s.remove(QStringLiteral("maskLen"));
     s.setValue("dbr", m_chkDbr->isChecked());
     s.setValue("delayCut", m_chkDelayCut->isChecked());
     s.setValue("impair", m_chkImpair->isChecked());
@@ -959,6 +985,8 @@ bool RingConfigDialog::validateMeasurementConfig(const MeasurementConfig& reques
                                           [](int enabled) { return enabled != 0; }));
     if (!channels || channels != cfg.enabledChannelCount)
         return fail(QStringLiteral("请至少勾选一个通道"));
+    if (!AcquisitionRoundPlan::validOverlap(cfg.alinesPerFrame, channels, request.scanOverlapAlines))
+        return fail(QStringLiteral("扫描重叠区域须为 %1 的非负整数倍且合计不能超过 INT_MAX").arg(2 * channels));
     if (!paimage::evenRingBlock(cfg.alinesPerChannelPerBlock))
         return fail(QStringLiteral("每通道每块 A-line 数须为正偶数"));
     const int total = cfg.alinesPerFrame, block = cfg.alinesPerChannelPerBlock / 2;
@@ -970,9 +998,23 @@ bool RingConfigDialog::validateMeasurementConfig(const MeasurementConfig& reques
     const auto fe = frontend_filter::validate(request.frontend);
     if (fe != frontend_filter::Validation::Ok)
         return fail(QString::fromUtf8(frontend_filter::validationMessage(fe)));
+    if (cfg.dbrSigRemove) {
+        for (int c = 0; c < 8; ++c) {
+            if (!cfg.enabledChannels[c]) continue;
+            for (int w = 0; w < 2; ++w) {
+                const int delay = request.delays[c][w];
+                if (delay < 1 || delay > cfg.sampDepth)
+                    return fail(QStringLiteral("%1 波长%2 的延时须在 1 到 %3 点之间")
+                                    .arg(ChannelNaming::channelShortName(c)).arg(w + 1).arg(cfg.sampDepth));
+                if (std::int64_t(delay) - 1 + cfg.maskLength >= cfg.sampDepth)
+                    return fail(QStringLiteral("%1 波长%2 的 DBR 遮盖将导致整条 A-line 全零")
+                                    .arg(ChannelNaming::channelShortName(c)).arg(w + 1));
+            }
+        }
+    }
     std::string message;
     if (!ring_timevar::validate(request.timevar,cfg.daqHz,cfg.sampDepth,&message) ||
-        !ring_sample_window::validate(cfg.sampDepth,cfg.delayCut != 0,request.delays,cfg.enabledChannels,&message))
+        !ring_sample_window::validate(cfg.sampDepth,cfg.delayCut != 0,request.delays,cfg.enabledChannels,&message,cfg.dbrSigRemove != 0))
         return fail(QString::fromStdString(message));
     return ring_fbp_settings::validate(request.fbp, cfg, request.delays, error);
 }
@@ -998,7 +1040,7 @@ bool RingConfigDialog::MeasurementConfig::operator==(const MeasurementConfig& ot
     const auto equalArray = [](const auto& a, const auto& b) {
         return std::equal(std::begin(a), std::end(a), std::begin(b));
     };
-    if (fields(ring) != fields(other.ring) ||
+    if (scanOverlapAlines != other.scanOverlapAlines || fields(ring) != fields(other.ring) ||
         !equalArray(ring.enabledChannels, other.ring.enabledChannels) ||
         !equalArray(ring.radiusPerChannel, other.ring.radiusPerChannel) ||
         !equalArray(ring.soundSpeedRadii, other.ring.soundSpeedRadii) ||
@@ -1019,6 +1061,7 @@ RingConfigDialog::MeasurementConfig RingConfigDialog::captureDraft() const
 {
     MeasurementConfig requested{config(), timevarConfig(), fbpSettings(), {},
         startupFilterTriggerCount(), disableCountBoundary(), frontendFilterConfig()};
+    requested.scanOverlapAlines = m_spnScanOverlapAlines->value();
     sysDelayPerChannel(requested.delays);
     return requested;
 }
@@ -1039,18 +1082,25 @@ bool RingConfigDialog::applyConfig(QString *error)
     // required to publish a valid raw cadence. Cancel restores these controls
     // even if the independently accepted imaging request is still the old one.
     auto requested = captureDraft();
-    const auto plan = AcquisitionRoundPlan::ring(requested.ring.alinesPerFrame,
+    const int total = requested.ring.alinesPerFrame;
+    const int overlap = requested.scanOverlapAlines;
+    const int channels = requested.ring.enabledChannelCount;
+    if (channels && !AcquisitionRoundPlan::validOverlap(total, channels, overlap))
+        return rejectConfig(QStringLiteral("扫描重叠区域须为 %1 的非负整数倍且合计不能超过 INT_MAX").arg(2 * channels));
+    const auto plan = AcquisitionRoundPlan::ring(total,
         requested.ring.enabledChannelCount, requested.startupFilterCount,
-        requested.disableCountBoundary, m_spnTimeoutReset->value());
+        requested.disableCountBoundary, m_spnTimeoutReset->value(), overlap);
     if (!plan.hasGeometry() || !std::isfinite(plan.timeoutSec) || plan.timeoutSec < 0)
         return rejectConfig(QStringLiteral("单圈 A-line 数与通道数不匹配或超时值无效"));
-    m_restoreAppliedRounds = [this, plan, mask=draftChannelMask()] {
-        m_spnTotalAlines->setValue(plan.totalAlines);
+    m_restoreAppliedRounds = [this, plan, total, overlap, mask=draftChannelMask()] {
+        m_spnTotalAlines->setValue(total);
+        m_spnScanOverlapAlines->setValue(overlap);
         for (int i=0; i<8; ++i) m_chkCh[i]->setChecked(mask & (1u<<i));
         m_spnStartupFilterTriggers->setValue(int(plan.startupControls));
         m_chkDisableCountBoundary->setChecked(plan.disableCount);
         m_spnTimeoutReset->setValue(plan.timeoutSec);
     };
+    m_rawOnlyApply = true;
     emit acquisitionRoundsApplied(plan);
     const auto imageError = [&](const QString& reason) {
         return rejectConfig(QStringLiteral("分轮设置已接收，成像设置未应用：") + reason);
@@ -1070,6 +1120,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     if (!defer) m_preparedImagingConfig = requested;
     m_hasExplicitImagingApply = true;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
+    m_rawOnlyApply = false;
     m_measurementConfigPending = defer;
     m_timevarAccepted = requested.timevar;
     captureAcceptedWidgets();
@@ -1084,7 +1135,7 @@ bool RingConfigDialog::activateMeasurementConfig(const MeasurementConfig &reques
                                                  QString *error)
 {
     if (!m_controller->configureRing(requested.ring, requested.timevar,
-                                     requested.delays, requested.fbp)) {
+                                     requested.delays, requested.fbp, requested.scanOverlapAlines)) {
         if (error) *error = QStringLiteral("成像服务拒绝联动配置，保留当前配置");
         return false;
     }

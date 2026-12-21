@@ -10,6 +10,7 @@
 // plus the reset lifecycle (imaging start / assembler reconfigure).
 
 #include "RingRoundUiState.h"
+#include "RingRoundDirection.h"
 
 #include <cstdint>
 #include <iostream>
@@ -32,6 +33,28 @@ void check(bool condition, const char* what)
 int main()
 {
     using paimage::RingRoundUiState;
+    {
+        paimage::RingRoundDirection bindings;
+        bindings.prepareWindow({6,8,1});
+        bindings.bind({1,0});
+        bindings.prepareWindow({2,12,2});
+        bindings.request(0);
+        const auto next=bindings.bind({1,1}).window;
+        const auto old=bindings.find({1,0})->window;
+        check(old.revision==1 && next.revision==2 && old.previewCap(14)==8 &&
+              next.previewCap(14)==12, "same P, frozen S/R per round and revision");
+        for (auto threshold : {0,8,13,14,15}) {
+            RingRoundUiState ui;
+            ui.beginPreviewRound({1,0});
+            check(ui.closePreviewGate({1,0},old.previewCap(threshold)), "gate closed");
+            ui.noteReconProgress({1,0},{2,2,4,true,false});
+            check((ui.snapshot().reconProgressState==paimage::RingReconProgressState::Complete)==
+                  (threshold==14), "contradictory raw cap cannot confirm coverage");
+            ui.onTimeoutBoundary();
+            if (threshold!=14) check(ui.snapshot().reconProgressState==
+                paimage::RingReconProgressState::Unconfirmed, "timeout cannot erase contradictory cap");
+        }
+    }
 
     // ── T6: TimeoutBoundary resets per-round UI counters ────────────────
     {
