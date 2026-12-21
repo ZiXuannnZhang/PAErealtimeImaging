@@ -121,6 +121,16 @@
             auto params=widget<QScrollArea>(w,"paramScroll");
             auto verifyWidth=[&] {
                 check(p.width()==acq->width() && p.width()<=264,"paired widths");
+                auto viewport=rect(acq->viewport());
+                const int expected=widget<QGroupBox>(p,"grpFpgaLog")->width();
+                std::cout<<"group widths control="<<expected<<" acquisition="<<widget<QGroupBox>(w,"grpAcquisition")->width()
+                         <<" viewport="<<viewport.width()<<" scrollbar="<<acq->verticalScrollBar()->isVisible()<<std::endl;
+                check(acq->verticalScrollBar()->isVisible()==(w.height()==768),"acquisition scrollbar state");
+                for(auto name:{"grpNetwork","grpAcquisition","grpDisplay","grpImaging","grpSave","grpLog"}) {
+                    auto frame=rect(widget<QGroupBox>(w,name));
+                    check(frame.width()==expected && frame.left()>=viewport.left() && frame.right()<=viewport.right(),
+                          "visible group width differs from control");
+                }
                 for(auto name:{"label_5","label_6","edtPkStart","edtPkEnd","edtSaveDir","btnSelectDir",
                                "chkAutoSave","btnToggleSave","chkRealtimeImaging","btnImagingConfig",
                                "btnExportDiagnostic","chkDiagnosticMode"}) {
@@ -329,6 +339,30 @@
             fw->advance(50000000);
             MainWindow::testSample={{10,fw->status().counts[7]}};
             waitFor([&]{return w.m_fpgaRun.observation.paired;},"paired STATUS");
+            auto *statusTable=widget<QTableWidget>(*p.status,"statusTable");
+            check(statusTable->columnCount()==3 && statusTable->horizontalHeaderItem(1)->text()=="实测计数" &&
+                  statusTable->horizontalHeaderItem(2)->text()=="计划计数","merged status columns");
+            auto verifyCounts=[&](const paf8::ControllerSnapshot &snapshot) {
+                check(snapshot.report && snapshot.hasPlanSummary && snapshot.plannedFinite,"finite report");
+                p.status->refresh(snapshot);
+                for(int r=0;r<6;++r) {
+                    const int g=channels[r];
+                    auto cell=statusTable->cellWidget(r,0);
+                    const auto desc=names[r]+QString(" J3-%1").arg(paf8::pins[g]);
+                    check(cell && cell->accessibleName()==desc && statusTable->item(r,0)->text().isEmpty() &&
+                          statusTable->item(r,0)->data(Qt::AccessibleTextRole)==desc,"status channel and pin");
+                    check(statusTable->item(r,1)->text()==QString::number(snapshot.report->counts[g]) &&
+                          statusTable->item(r,2)->text()==QString::number(snapshot.plannedCounts[g]),"status counts by hardware channel");
+                }
+            };
+            auto distinct=p.bridge.controller.snapshot();
+            check(distinct.report.has_value(),"live status available");
+            for(int g:channels) {
+                distinct.report->counts[g]=101+g;
+                distinct.plannedCounts[g]=10001+g;
+            }
+            verifyCounts(distinct);
+            verifyCounts(p.bridge.controller.snapshot());
             capture("04-status");
             dark(p.status);
             p.stop->click(); wait(S::ConnectedIdle);
@@ -370,14 +404,17 @@
             polarity(0);
             widget<QCheckBox>(w,"chkTileView")->setChecked(true);
             checkLayout();
-            auto *statusTable=widget<QTableWidget>(*p.status,"statusTable");
             check(statusTable->horizontalScrollBar()->maximum()==0 && p.side->width()==360 && statusTable->isVisible(),"minimum width status pane");
             for(int row=0;row<statusTable->rowCount();++row) {
-                const auto name=statusTable->item(row,0)->text();
-                check(statusTable->columnWidth(0)>=statusTable->fontMetrics().horizontalAdvance(name)+6,
-                      "status channel name clipped");
+                auto cell=statusTable->cellWidget(row,0);
+                check(cell->width()>=cell->sizeHint().width() && cell->height()>=cell->sizeHint().height(),
+                      "status channel or pin clipped");
             }
             capture("05-tile-1280");
+            acq->verticalScrollBar()->setValue(acq->verticalScrollBar()->maximum());
+            capture("14-acquisition-scroll");
+            verifyWidth();
+            acq->verticalScrollBar()->setValue(0);
             widget<QCheckBox>(w,"chkTileView")->setChecked(false);
             checkLayout();
             w.m_nCards=8;

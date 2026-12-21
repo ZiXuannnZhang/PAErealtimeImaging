@@ -1,4 +1,5 @@
 #include "RunStatusPage.h"
+#include "ChannelTable.h"
 #include <QDateTime>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -7,7 +8,12 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
-RunStatusPage::RunStatusPage(QWidget *parent) : QWidget(parent)
+int RunStatusPage::channelForRow(int row) const
+{
+    return mode_ == Mode::Integrated ? ChannelTable::kIntegratedRowChannels[row] : paf8::visible[row];
+}
+
+RunStatusPage::RunStatusPage(QWidget *parent, Mode mode) : QWidget(parent), mode_(mode)
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(14, 12, 14, 12);
@@ -36,29 +42,55 @@ RunStatusPage::RunStatusPage(QWidget *parent) : QWidget(parent)
         grid->setColumnStretch(col, 1);
     }
     layout->addLayout(grid);
-    table = new QTableWidget(6, 4, this);
+    const bool integrated = mode_ == Mode::Integrated;
+    table = new QTableWidget(6, integrated ? 3 : 4, this);
     table->setObjectName("statusTable");
-    table->setHorizontalHeaderLabels({"输出通道", "引脚", "实测计数", "计划计数"});
-    table->horizontalHeaderItem(3)->setToolTip("有限运行的计划计数包含预热脉冲");
+    if (integrated)
+        table->setHorizontalHeaderLabels({"输出通道", "实测计数", "计划计数"});
+    else
+        table->setHorizontalHeaderLabels({"输出通道", "引脚", "实测计数", "计划计数"});
+    table->horizontalHeaderItem(table->columnCount() - 1)->setToolTip("有限运行的计划计数包含预热脉冲");
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionMode(QAbstractItemView::NoSelection);
     table->setFocusPolicy(Qt::NoFocus);
     table->verticalHeader()->hide();
-    table->verticalHeader()->setMinimumSectionSize(26);
+    table->verticalHeader()->setMinimumSectionSize(integrated ? 42 : 26);
     table->verticalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    table->setColumnWidth(1, 92);
+    if (!integrated) {
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+        table->setColumnWidth(1, 92);
+    }
     table->setMinimumHeight(202);
     for (int row = 0; row < 6; ++row)
     {
-        const int g = paf8::visible[row];
-        table->setItem(row, 0, new QTableWidgetItem(QString::fromUtf8(paf8::names[g])));
-        table->setItem(row, 1, new QTableWidgetItem(QString("J3-%1").arg(paf8::pins[g])));
-        table->setItem(row, 2, new QTableWidgetItem);
-        table->setItem(row, 3, new QTableWidgetItem);
-        for (int col = 0; col < 4; ++col)
-            table->item(row, col)->setTextAlignment(Qt::AlignCenter);
+        const int g = channelForRow(row);
+        const auto pin = QString("J3-%1").arg(paf8::pins[g]);
+        for (int col = 0; col < table->columnCount(); ++col) {
+            auto item = new QTableWidgetItem;
+            item->setTextAlignment(Qt::AlignCenter);
+            table->setItem(row, col, item);
+        }
+        if (integrated) {
+            const auto name = QString::fromUtf8(ChannelTable::shortNames[g]);
+            auto cell = new QWidget;
+            cell->setAccessibleName(name + " " + pin);
+            table->item(row, 0)->setData(Qt::AccessibleTextRole, cell->accessibleName());
+            auto lines = new QVBoxLayout(cell);
+            lines->setContentsMargins(0, 1, 0, 1);
+            lines->setSpacing(0);
+            lines->setAlignment(Qt::AlignCenter);
+            auto title = new QLabel(name);
+            auto number = new QLabel(pin);
+            title->setStyleSheet("color:#58A6FF;font-size:12px;font-weight:bold;");
+            number->setStyleSheet("color:#949CA6;font:11px Consolas;");
+            lines->addWidget(title, 0, Qt::AlignCenter);
+            lines->addWidget(number, 0, Qt::AlignCenter);
+            table->setCellWidget(row, 0, cell);
+        } else {
+            table->item(row, 0)->setText(QString::fromUtf8(paf8::names[g]));
+            table->item(row, 1)->setText(pin);
+        }
     }
     layout->addWidget(table, 1);
     layout->addWidget(new QLabel("最近一帧 STATUS  ·  十六进制", this));
@@ -128,13 +160,13 @@ void RunStatusPage::refresh(const paf8::ControllerSnapshot &s)
             label->setText(blank);
     for (int row = 0; row < 6; ++row)
     {
-        const int g = paf8::visible[row];
-        auto planned = table->item(row, 3);
+        const int g = channelForRow(row);
+        auto planned = table->item(row, table->columnCount() - 1);
         planned->setText(!s.hasPlanSummary ? blank : !s.plannedActive[g] ? "未启用" :
                          s.plannedFinite ? QString::number(s.plannedCounts[g]) : "连续 (∞)");
         planned->setForeground(QColor(s.hasPlanSummary && !s.plannedActive[g] ? (dark_ ? "#aaaaaa" : "#75879a") : (dark_ ? "#58A6FF" : "#15578a")));
-        auto *item = table->item(row, 2);
-        const auto count = s.report ? s.report->counts[paf8::visible[row]] : 0;
+        auto *item = table->item(row, table->columnCount() - 2);
+        const auto count = s.report ? s.report->counts[g] : 0;
         const bool full = count == UINT32_MAX;
         item->setText(!s.report ? blank : QString::number(count) + (full ? " · 已达计数上限" : ""));
         item->setForeground(QColor(full ? (dark_ ? "#FFA657" : "#a34700") : outdated ? (dark_ ? "#aaaaaa" : "#63758a") : (dark_ ? "#58A6FF" : "#15578a")));
@@ -150,6 +182,8 @@ void RunStatusPage::setDarkTheme(bool dark)
     if (dark != dark_) {
         const int margin = dark ? 8 : 14;
         layout()->setContentsMargins(margin, 12, margin, 12);
+    }
+    if (dark != dark_ && mode_ == Mode::Standalone) {
         auto *header = table->horizontalHeader();
         header->setSectionResizeMode(0, dark ? QHeaderView::ResizeToContents : QHeaderView::Stretch);
         header->setSectionResizeMode(1, dark ? QHeaderView::ResizeToContents : QHeaderView::Fixed);
@@ -159,7 +193,8 @@ void RunStatusPage::setDarkTheme(bool dark)
     dark_ = dark;
     setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
     for (auto label : findChildren<QLabel*>())
-        label->setStyleSheet(dark ? "color:#ddd" : "color:#536982");
+        if (mode_ == Mode::Standalone || !table->isAncestorOf(label))
+            label->setStyleSheet(dark ? "color:#ddd" : "color:#536982");
     for (auto label : telemetry)
         label->setStyleSheet(dark ? "color:#58A6FF;font-weight:600" : "color:#15578a;font-weight:600;font-size:16px");
     details->setStyleSheet(dark ? "background:#1E1E1E;color:#ddd;font:13px Consolas" : "background:#f6faff;color:#355575;font:13px Consolas");

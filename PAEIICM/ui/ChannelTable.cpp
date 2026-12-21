@@ -8,9 +8,6 @@
 #include <cmath>
 #include <limits>
 using namespace paf8;
-namespace {
-constexpr const char *shortNames[] = {"Motor1", "", "", "Laser1 CLK", "Laser1 Q", "Laser2 CLK", "Laser2 Q", "DAQ"};
-}
 
 int ChannelTable::channelForRow(int r) const
 {

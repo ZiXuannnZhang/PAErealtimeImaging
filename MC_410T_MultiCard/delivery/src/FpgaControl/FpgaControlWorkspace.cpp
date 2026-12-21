@@ -340,7 +340,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     tabs->addTab(page, "输出通道");
     chart = new TimingChart(nullptr, TimingChart::Mode::Integrated);
     tabs->addTab(chart, "时序预览");
-    status = new RunStatusPage;
+    status = new RunStatusPage(nullptr, RunStatusPage::Mode::Integrated);
     tabs->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);
     table->setDarkTheme(true);
     chart->setDarkTheme(true);

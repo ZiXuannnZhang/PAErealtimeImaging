@@ -1132,7 +1132,19 @@ void MainWindow::setupUI()
     // 工作七优化：左侧交互面板独立滚动，右侧信号显示区自适应窗口
     if (ui->centralwidget && ui->leftPanel) {
         QHBoxLayout *hl = qobject_cast<QHBoxLayout*>(ui->centralwidget->layout());
-        QScrollArea *leftScroll = new QScrollArea(ui->centralwidget);
+        // Keep the 244 px group frames when the scrollbar occupies part of the 256 px column.
+        class AcquisitionScrollArea final : public QScrollArea {
+        public:
+            using QScrollArea::QScrollArea;
+            bool viewportEvent(QEvent *event) override {
+                if (event->type() == QEvent::Resize && widget()) {
+                    const int spare = qBound(0, viewport()->width() - 244, 12);
+                    widget()->layout()->setContentsMargins(spare / 2, 6, spare - spare / 2, 6);
+                }
+                return QScrollArea::viewportEvent(event);
+            }
+        };
+        auto leftScroll = new AcquisitionScrollArea(ui->centralwidget);
         leftScroll->setObjectName("leftScrollArea");
         leftScroll->setWidgetResizable(true);
         leftScroll->setFrameShape(QFrame::NoFrame);
