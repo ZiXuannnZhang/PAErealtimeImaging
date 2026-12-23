@@ -324,6 +324,8 @@ pa_recon_core.dll SHA256
 
 ## 9. Qt runtime 部署
 
+若按任务要求从标准完整 staging 削减为仅异机运行包，Qt 不能仅凭 PE 静态导入裁剪。当前资源样式的勾选和下拉/增减箭头使用 SVG：保留同一 Qt Kit 的 `Qt6Svg.dll`、`iconengines/qsvgicon.dll` 和 `imageformats/qsvg.dll`。在隔离的部署副本、无开发 PATH 的条件下，用实际控件渲染结果验收；探针、截图和清单只在项目侧存档。
+
 主工程 CMake 在 Windows 上使用 `windeployqt` 部署 Qt runtime/plugin。若构建成功但 `windeployqt` 未执行，不得把裸 exe 作为正式交付包。
 
 独立 `MainWindow` 集成测试通过 `MC_410T_MultiCard/delivery/tests/mainwindow_start_integration.cmake` 从当前配置的 Qt SDK 部署匹配的 Qt runtime 及 `offscreen` platform 插件，不依赖宿主机继承的 Qt 插件环境变量。

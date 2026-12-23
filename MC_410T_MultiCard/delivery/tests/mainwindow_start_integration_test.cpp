@@ -23,6 +23,12 @@ struct ChartTestAccess
 #include <QtTest/qtestspontaneevent.h>
 #include <QScrollBar>
 #include "NetworkController.h"
+#include "FileSaver.h"
+// Test-only access to the actual writer signal; no hook or pause in production.
+class NetworkDiagnosticTestAccess {
+public:
+    static FileSaver* saver(NetworkController& net,int card) { return net.m_savers.at(card).get(); }
+};
 #include "ImagingController.h"
 #include "ImagingDisplayWindow.h"
 #include "ImagingBypass.h"
@@ -362,13 +368,15 @@ public:
         w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
         check(output.isValid() && w.m_isListening && w.m_netController,"video listener setup");
         auto& network=*w.m_netController;
-        w.onToggleSaveClicked();
-        check(network.isSaving() && network.sendConfigCommand(6000,1000,1000) &&
+        check(!widget<QPushButton>(w,"btnToggleSave")->isEnabled() &&
+              network.sendConfigCommand(6000,1000,1000) &&
               network.sendStartMeasure(),"video raw prerequisites");
         card.expectCommand(paimage::configCommand(6000,1000,1000));
         card.send(8000,std::vector<unsigned char>(60));
         waitFor([&]{return w.m_isMeasuring;},"video measurement");
         card.expectCommand(paimage::startCommand());
+        widget<QPushButton>(w,"btnToggleSave")->click();
+        check(network.isSaving(),"video raw save explicitly opened during measurement");
 
         // Synthetic controller buffers, real Qt routing/render workers and MF.
         // Feed the same signal used by the SHM worker, not submitFrame directly.
@@ -704,27 +712,27 @@ public:
             window.m_sampleIntervalNs = 4;
             window.m_cmbImagingMode->setCurrentIndex(1);
             widget<QLineEdit>(window, "edtDataTime")->setText(QString::number(durationNs));
-            window.m_chkRealtimeImaging->setChecked(true);
-            waitFor([&] { return window.m_imagingServiceReady.load(); }, "Ring service ready before close");
-        }
-        if (observeService && timeout) {
             card = std::make_shared<LoopbackCard>();
             window.m_localBindIP = "127.0.0.1";
             widget<QLineEdit>(window, "edtSaveDir")->setText(QDir(directory).filePath("raw"));
             widget<QLineEdit>(window, "edtTriggersPerFile")->setText("100");
             widget<QLineEdit>(window, "edtFileSuffix")->setText("closing");
-            widget<QCheckBox>(window, "chkAutoSave")->setChecked(true);
             window.startListeningWithIPs({"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
-            check(window.m_netController != nullptr, "loopback listener started");
-            auto& network = *window.m_netController;
+            auto& network=*window.m_netController;
             network.setStartupFilterTriggerCount(0);
-            waitFor([&] { return network.isSaving(); }, "raw writer armed before close");
-            rawDirectory = QDir(window.m_reconSaveDir).absoluteFilePath("..");
-            check(network.sendConfigCommand(durationNs, 1000, 1000) && network.sendStartMeasure(),
-                  "queue loopback configuration and acquisition");
-            card->expectCommand(paimage::configCommand(durationNs, 1000, 1000));
-            card->send(8000, std::vector<unsigned char>(60));
+            check(network.sendConfigCommand(durationNs,1000,1000)&&network.sendStartMeasure(),"raw before close");
+            card->expectCommand(paimage::configCommand(durationNs,1000,1000));
+            card->send(8000,std::vector<unsigned char>(60));
+            waitFor([&]{return window.m_isMeasuring;},"confirmed source before close");
             card->expectCommand(paimage::startCommand());
+            window.m_chkRealtimeImaging->click();
+            waitFor([&]{return window.m_imagingServiceReady.load();},"Ring service ready before close");
+        }
+        if (observeService && timeout) {
+            auto& network = *window.m_netController;
+            widget<QCheckBox>(window,"chkAutoSave")->click();
+            waitFor([&]{return network.isSaving();},"explicit writer ready during measurement");
+            rawDirectory=QDir(window.m_reconSaveDir).absoluteFilePath("..");
             for (int offset = 0; offset < durationNs * 2; offset += 1440) {
                 const auto size = std::min(1440, durationNs * 2 - offset);
                 std::vector<unsigned char> bytes(4 + size);
@@ -953,15 +961,13 @@ public:
             QString initialError;
             check(dialog.applyConfig(&initialError), "explicitly accept calibration request for the live service");
             dialog.reject();
-            window.m_chkRealtimeImaging->setChecked(true);
-            waitFor([&]{ return window.m_imagingServiceReady.load(); }, "Ring service ready");
             const auto cfg = controller.ringConfig();
-            const int triggers = cfg.alinesPerFrame / cfg.enabledChannelCount;
-            check(triggers > 0 && cfg.sampDepth == durationNs/4, "one-round fixture geometry");
+            const int triggers=cfg.alinesPerFrame/cfg.enabledChannelCount;
+            check(triggers>0 && cfg.sampDepth==durationNs/4,"accepted one-round fixture geometry");
             widget<QLineEdit>(window, "edtSaveDir")->setText(save.filePath("next"));
             widget<QLineEdit>(window, "edtTriggersPerFile")->setText("100");
             widget<QLineEdit>(window, "edtFileSuffix")->setText("restart");
-            widget<QCheckBox>(window, "chkAutoSave")->setChecked(true);
+            check(!window.m_chkRealtimeImaging->isEnabled(),"no preselected service or writer");
 
             {
                 QTemporaryDir queueTarget;
@@ -1024,6 +1030,15 @@ public:
                 check(window.m_isListening && window.m_netController, "start listener on the same window");
                 auto& network = *window.m_netController;
                 network.setStartupFilterTriggerCount(0);
+                check(network.sendConfigCommand(durationNs,1000,1000) && network.sendStartMeasure(), "queue CONFIG and START");
+                card.expectCommand(paimage::configCommand(durationNs,1000,1000));
+                card.send(8000,std::vector<unsigned char>(60));
+                waitFor([&]{ return window.m_isMeasuring; }, "card START accepted");
+                card.expectCommand(paimage::startCommand());
+                check(!network.isSaving()&&!window.m_chkRealtimeImaging->isChecked(),"relisten has no inherited operations");
+                widget<QCheckBox>(window,"chkAutoSave")->click();
+                window.m_chkRealtimeImaging->click();
+                waitFor([&]{return window.m_imagingServiceReady.load();},"explicit new service ready");
                 waitFor([&]{ return network.isSaving(); }, "auto-save armed");
                 QDir pngDir(window.m_reconSaveDir);
                 check(pngDir.absolutePath() != previousDirectory, "new listener has a new save directory");
@@ -1032,11 +1047,7 @@ public:
                 window.m_reconSaveEnabled = false;
                 window.syncTimeoutPngSettings();
                 window.m_lastPresentedRingSubmit = pass == 0 ? (std::numeric_limits<quint64>::max)() : 0;
-                check(network.sendConfigCommand(durationNs,1000,1000) && network.sendStartMeasure(), "queue CONFIG and START");
-                card.expectCommand(paimage::configCommand(durationNs,1000,1000));
-                card.send(8000,std::vector<unsigned char>(60));
-                waitFor([&]{ return window.m_isMeasuring; }, "card START accepted");
-                card.expectCommand(paimage::startCommand());
+
 
                 const auto presentedBefore=window.m_lastPresentedRingRound;
                 const auto previewGate = std::make_shared<QSemaphore>();
@@ -1122,7 +1133,8 @@ public:
                 window.onStartListenClicked();
                 card.expectCommand(paimage::stopCommand());
                 waitFor([&]{ return !window.m_isListening && !window.m_netController; }, "listener stopped");
-                check(controller.isRunning(), "same Ring process stays resident between listeners");
+                waitFor([&]{return !controller.hasActiveService();},"old service closed after listener STOP");
+                check(!window.m_chkRealtimeImaging->isChecked(),"relisten cannot inherit an earlier imaging request");
                 QDir roundDir(pngDir.absolutePath());
                 check(roundDir.cdUp(), "resolve raw data directory");
                 for (const auto* channel : {"A","B"}) {
@@ -1176,10 +1188,7 @@ public:
                     throw std::runtime_error("loopback listener starts as raw only");
                 }
                 window.m_netController->setStartupFilterTriggerCount(0);
-                if (!window.m_autoSaveEnabled && !window.m_netController->isSaving())
-                    window.onToggleSaveClicked();
-                waitFor([&] { return window.m_netController->isSaving(); }, "raw writer armed");
-                const QDir pngDirectory(window.m_reconSaveDir);
+                check(!window.m_netController->isSaving(),"new listener does not arm the writer");
                 const auto delayA = widget<QLineEdit>(window, "edtADelay")->text().toInt();
                 const auto delayB = widget<QLineEdit>(window, "edtBDelay")->text().toInt();
                 window.onStartMeasureClicked();
@@ -1189,7 +1198,10 @@ public:
                 card.send(8000, std::vector<unsigned char>(60));
                 waitFor([&] { return window.m_isMeasuring; }, "measurement really started");
                 card.expectCommand(paimage::startCommand());
-                return pngDirectory;
+                if (acquisitionNs==durationNs) widget<QCheckBox>(window,"chkAutoSave")->click();
+                else widget<QPushButton>(window,"btnToggleSave")->click();
+                waitFor([&]{return window.m_netController->isSaving();},"explicit writer armed");
+                return QDir(window.m_reconSaveDir);
             };
             const auto waveform = [](int sample, int trigger, int fixture) {
                 return ((sample / 19 + trigger * 3) % 31 - 15) * 30 * fixture;
@@ -1258,13 +1270,7 @@ public:
                 if (pass == 2) {
                     check(QFile::remove(calibrationFile) && controller.m_fbpSettings.angleOffset[0] == 1.5,
                           "resident service keeps the loaded snapshot until applying again");
-                    check(!(*saveDefault)->isEnabled(), "checked service cannot edit defaults");
-                    calibrationInput->clear();
-                    (*saveDefault)->click();
-                    check(QSettings(paimageSettingsPath(), QSettings::IniFormat)
-                              .value("RingConfigDialog/Defaults/exactFbpCalibration").toString() == calibrationFile,
-                          "a disabled save cannot overwrite the operator's calibration path");
-                    calibrationInput->setText(calibrationFile);
+
                 }
                 window.m_chkRealtimeImaging->setChecked(false);
                 waitFor([&] { return !controller.hasActiveService(); },"releasing prior imaging request");
@@ -1368,9 +1374,18 @@ public:
                 if(!interrupted.isEmpty())
                     check(round.roundGeneration==1 && QDir(interrupted).entryList({"*.png"},QDir::Files).isEmpty(),
                           "only the next physical round has an FBP terminal");
+                if (pass==1) {
+                    check(!(*saveDefault)->isEnabled(), "checked service cannot edit defaults");
+                    calibrationInput->clear();
+                    (*saveDefault)->click();
+                    check(QSettings(paimageSettingsPath(), QSettings::IniFormat)
+                              .value("RingConfigDialog/Defaults/exactFbpCalibration").toString() == calibrationFile,
+                          "a disabled save cannot overwrite the operator's calibration path");
+                    calibrationInput->setText(calibrationFile);
+                }
                 stopAndCheckRaw(pngDirectory,durationNs,triggers,pass+1,round,interrupted);
-                check(window.m_chkRealtimeImaging->isChecked() && !window.m_btnImagingConfig->isEnabled(),
-                      "stopping acquisition alone must not unlock resident real-time imaging");
+                check(!window.m_chkRealtimeImaging->isChecked() && window.m_btnImagingConfig->isEnabled(),
+                      "STOP clears the old imaging intent and unlocks its settings");
                 constexpr const char* scenarios[]{"empty", "valid with offsets", "removed before START"};
                 std::cout << "PASS " << scenarios[pass] << ": exact_fbp, raw A/B without sidecars and PNG pair\n";
             }
@@ -1411,6 +1426,62 @@ public:
 
     // Keep stop completion deterministic. The checkbox, parameter button,
     // real dialog Hide callback, stopped/error signals and START handler are production.
+    static void measurementGate() {
+        check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),"isolated gate");
+        QFile::remove(paimageSettingsPath());
+        { QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
+          prefs.beginGroup("RingConfigDialog/Defaults");prefs.setValue("block",4);prefs.setValue("totalAlines",80);
+          prefs.setValue("fovMm",4.);prefs.setValue("gridMm",0.1);prefs.setValue("exactFbpEnabled",true);
+          for(int c=0;c<8;++c)prefs.setValue(QString("ch%1").arg(c),c==0); }
+        QTemporaryDir output; LoopbackCard card; MainWindow w; w.m_localBindIP="127.0.0.1";
+        w.m_cmbImagingMode->setCurrentIndex(1);
+        auto *start=widget<QPushButton>(w,"btnStartMeasure");
+        auto *aut=widget<QCheckBox>(w,"chkAutoSave"); auto *manual=widget<QPushButton>(w,"btnToggleSave");
+        auto *image=w.m_chkRealtimeImaging;
+        auto inactive=[&]{return !image->isChecked()&&!image->isEnabled()&&!aut->isChecked()&&
+                                 !aut->isEnabled()&&!manual->isEnabled();};
+        widget<QLineEdit>(w,"edtSaveDir")->setText(output.path()+"/data");
+        widget<QLineEdit>(w,"edtDataTime")->setText("4000");widget<QLineEdit>(w,"edtADelay")->setText("1000");
+        widget<QLineEdit>(w,"edtBDelay")->setText("1000");widget<QLineEdit>(w,"edtTriggersPerFile")->setText("100");
+        check(!start->isEnabled()&&inactive(),"cold controls closed");
+        const auto listen=[&]{w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
+            check(w.m_isListening&&start->isEnabled()&&inactive()&&!w.m_netController->isSaving(),"listener opens START only");};
+        const auto begin=[&] { start->click();card.expectCommand(paimage::configCommand(4000,1000,1000));
+            check(!w.m_isMeasuring&&inactive(),"CONFIG pending does not unlock");
+            card.send(8000,std::vector<unsigned char>(60)); waitFor([&]{return w.m_isMeasuring;},"measurement confirmed");
+            card.expectCommand(paimage::startCommand());check(image->isEnabled()&&aut->isEnabled()&&manual->isEnabled()&&
+                !image->isChecked()&&!aut->isChecked()&&!w.m_netController->isSaving(),"START enables but never selects");};
+        const auto stop=[&]{start->click(); card.expectCommand(paimage::stopCommand());w.onUpdateStatistics();
+            check(!w.m_isMeasuring&&inactive()&&!w.m_netController->isSaving(),"success STOP settles operation gates");};
+        const auto close=[&]{w.onStartListenClicked();waitFor([&]{return !w.m_netController;},"listener closed");
+            check(!start->isEnabled()&&inactive(),"no stale restore");};
+        listen(); begin(); manual->click();
+        check(w.m_netController->isSaving()&&!aut->isChecked()&&image->isEnabled(),"manual independent of imaging");
+        aut->click();check(aut->isChecked()&&w.m_netController->autoSaveEnabled()&&!manual->isEnabled()&&image->isEnabled(),
+            "manual to auto switches without enabling both modes");
+        auto req=w.m_netController->autoSaveRequestId();w.m_netController->failNextPaimageStopForTest();start->click();
+        check(w.m_isMeasuring&&aut->isChecked()&&req==w.m_netController->autoSaveRequestId()&&w.m_netController->isSaving(),
+            "failed STOP preserves writer and choices");
+        stop();begin();manual->click();check(w.m_netController->isSaving(),"next session explicit manual save");
+        bool failedOnClose=false;
+        QObject::connect(w.m_netController,&NetworkController::measurementStopFailed,&w,
+                         [&](const QString&,const QString&){failedOnClose=true;});
+        w.m_netController->failNextPaimageStopForTest();
+        w.onStartListenClicked();
+        waitFor([&]{return !w.m_netController;},"manual writer drains on local teardown after failed STOP");
+        check(failedOnClose&&!start->isEnabled()&&inactive(),"failed send never reported as card STOP");
+        while(card.commandAvailable()) card.expectCommand(paimage::stopCommand());
+        listen();begin();
+        image->click();check(w.m_imagingController->hasActiveService()&&!w.m_imagingServiceReady.load(),
+            "STOP while real service preparing");
+        stop();
+        waitFor([&]{return !w.m_imagingController->hasActiveService();},"preparing service stopped");
+        pump(1150);
+        check(inactive()&&!w.m_imagingServiceReady.load(),"old ready/restart cannot re-arm");
+        close();
+        std::cout<<"PASS cold/pending/START, manual-auto, failed/successful STOP, next measurement and relisten"<<std::endl;
+    }
+
     static void imagingToggleEditor() {
         check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),"isolated UI settings");
         QTemporaryDir temp;
@@ -1424,9 +1495,19 @@ public:
             for (int c=0;c<8;++c) s.setValue(QString("ch%1").arg(c),c<2);
         }
         MainWindow w;
+        LoopbackCard card;
         auto &ctl=*w.m_imagingController; auto *box=w.m_chkRealtimeImaging;
+        w.m_localBindIP="127.0.0.1";
         w.m_cmbImagingMode->setCurrentIndex(1);
         widget<QLineEdit>(w,"edtDataTime")->setText("30000");
+        widget<QLineEdit>(w,"edtADelay")->setText("1000");
+        widget<QLineEdit>(w,"edtBDelay")->setText("1000");
+        w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
+        check(!box->isEnabled(),"listening alone does not release imaging");
+        w.onStartMeasureClicked(); card.expectCommand(paimage::configCommand(30000,1000,1000));
+        card.send(8000,std::vector<unsigned char>(60));
+        waitFor([&]{return w.m_isMeasuring;},"editor fixture owns a measured session");
+        card.expectCommand(paimage::startCommand());
         QString why;
         check(w.prepareRingImaging(why),"prepare valid offline imaging draft");
         auto setupStop = [&] {
@@ -1584,8 +1665,7 @@ public:
         };
         if (first) {
             if(cancelDraft) editAndCancel();
-            w.m_chkRealtimeImaging->setChecked(true);
-            waitFor([&]{return w.m_imagingServiceReady.load();},"imaging-first ready");
+            check(!w.m_chkRealtimeImaging->isEnabled(),"imaging-first selection remains closed before START");
         }
         w.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"listen");
@@ -1594,6 +1674,10 @@ public:
         card.send(8000,std::vector<unsigned char>(60));
         waitFor([&]{return w.m_isMeasuring;},"raw measurement");
         card.expectCommand(paimage::startCommand());
+        if (first) {
+            w.m_chkRealtimeImaging->click();
+            waitFor([&]{return w.m_imagingServiceReady.load();},"first action after START ready");
+        }
         w.ensureRingConfigDialog();
         auto& dialog=*w.m_ringConfigDialog;
         check(w.m_measurementConfigFrozen && w.m_netController->activePaimageSlots()==1,
@@ -1793,6 +1877,13 @@ public:
             QObject::connect(checkbox, &QCheckBox::toggled, &window, [&](bool) { ++toggles; });
             widget<QCheckBox>(dialog, "timevarEnabled")->setChecked(true);
             depth->setText("20000"); // N=5000, p2=2000: valid enabled configuration.
+            // This controller/assembler fixture injects measurement events and
+            // sample depths. Real CONFIG ACK, sockets and START/STOP are exercised
+            // by measurementGate() and rawSessionReplay(), not simulated here.
+            window.m_localBindIP="127.0.0.1";
+            window.startListeningWithIPs({"127.0.0.2"},QStringLiteral("explicit_target_ips"));
+            check(window.m_isListening && !checkbox->isEnabled(),"no imaging before measured event");
+            window.m_netController->measurementStarted(QStringLiteral("isolated-controller-fixture"));
             auto controlsAvailable = [&] {
                 return checkbox->isEnabled() && window.m_btnImagingConfig->isEnabled()
                     && depth->isEnabled() && widget<QLineEdit>(window,"edtADelay")->isEnabled()
@@ -1983,7 +2074,6 @@ public:
                   "new measurement retained prior frozen gate");
             window.freezeMeasurementConfig(false);
             window.m_measurementRingImagingAvailable.store(previousAvailability);
-            window.m_isListening = false;
             stop();
             checkSharedStatus();
             check(testedReleaseEdit, "release edit test never reached asynchronous stop");
@@ -2165,6 +2255,7 @@ public:
                         window.bindRingRoundDirection({event.measurementSession, event.roundGeneration});
                 });
                 const auto session = ++fixtureMeasurementSession;
+                window.prepareRingMeasurement(session); // Same identity for the simulated source and its UI admission.
                 normalizer.setStartupFilterTriggerCount(0); normalizer.beginSession(session);
                 const auto first = normalizer.classify(session, 100);
                 const int startsBeforeMotor = controller.m_testSvcStarts;
@@ -2324,6 +2415,9 @@ int main(int argc, char** argv) {
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     try {
+        if (app.arguments().contains("--measurement-gate")) {
+            MainWindowStartIntegrationTest::measurementGate(); return 0;
+        }
         if (app.arguments().contains("--imaging-toggle-editor")) {
             MainWindowStartIntegrationTest::imagingToggleEditor();
             return 0;

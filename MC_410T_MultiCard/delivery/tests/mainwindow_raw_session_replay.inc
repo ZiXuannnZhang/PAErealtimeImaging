@@ -70,7 +70,7 @@
         widget<QLineEdit>(w,"edtADelay")->setText(QString::number(delay));
         widget<QLineEdit>(w,"edtBDelay")->setText(QString::number(delay));
         widget<QLineEdit>(w,"edtSaveDir")->setText(root.filePath("data"));
-        widget<QLineEdit>(w,"edtTriggersPerFile")->setText(verifyImage ? "1000" : "100");
+        widget<QLineEdit>(w,"edtTriggersPerFile")->setText(args.contains("--gate-raw") ? "3" : verifyImage ? "1000" : "100");
         widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
 #ifndef PAE_RAW_REPLAY_BASELINE
         if (switchImage) {
@@ -151,10 +151,16 @@
         if (applyAt=="rebuild") widget<QLineEdit>(w,"edtDataTime")->setText(QString::number(duration));
         if (applyNow && applyAt!="pre") applyPolicy(timeoutOnly);
         int starts=0;
-        widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
-        waitFor([&]{return net.autoSaveEnabled() && net.isSaving();},"automatic paired writer ready");
-        const auto autoRequest=net.autoSaveRequestId();
-        check(autoRequest>0,"automatic request identity");
+        quint64 autoRequest=0;
+        const bool legacyGate=args.contains("--gate-baseline");
+        const bool manual=args.contains("--manual-save");
+        const auto selectWriter=[&] {
+            if (manual) widget<QPushButton>(w,"btnToggleSave")->click();
+            else widget<QCheckBox>(w,"chkAutoSave")->click();
+            waitFor([&]{return net.isSaving() && (manual || net.autoSaveEnabled());},"explicit writer ready");
+            autoRequest=net.autoSaveRequestId();
+            check(manual || autoRequest>0,"explicit auto request identity");
+        };
         if (applyAt=="retry") {
             w.onStartMeasureClicked();
             for (int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
@@ -175,6 +181,8 @@
         const auto startRaw=[&](int plannedAlines,int plannedControls,bool planTimeoutOnly,int plannedChannels) {
             const int plannedL=plannedAlines/plannedChannels;
             ++starts;
+            const auto* priorDialog=w.m_ringConfigDialog;
+            const int priorSvcStarts=w.m_imagingController->m_testSvcStarts;
             w.onStartMeasureClicked();
             if (starts==1 && applyAt=="rebuild") applyPolicy(timeoutOnly);
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::configCommand(duration,delay,delay));
@@ -224,12 +232,12 @@
                   net.activeAcquisitionSource()->source.nCards==count &&
                   net.activeAcquisitionSource()->source.targetIPs.size()==std::size_t(count),
                   "acquisition-owned A/C/L/K, exact targets and sample shape");
-            if (!w.m_ringConfigDialog || (!switchImage && applyAt.isEmpty()))
-                check(!w.m_ringConfigDialog && !w.m_imagingController->hasActiveService(),
-                      "raw START must not build a dialog or start the service");
-            else
-                check(!w.m_imagingController->hasActiveService(),"raw restart did not reopen imaging");
+            if (!(starts==1 && (applyAt=="rebuild" || applyAt=="pending")))
+                check(w.m_ringConfigDialog==priorDialog,"raw START does not construct an imaging dialog");
+            check(w.m_imagingController->m_testSvcStarts==priorSvcStarts,
+                  "raw START does not reopen imaging; old terminal may still be draining");
 #endif
+            selectWriter(); // Same input window on baseline and candidate: after raw START, before triggers.
             return s.measurementSession;
         };
         struct Column { int tag; bool missing; };
@@ -241,11 +249,11 @@
         };
         std::vector<Round> expected;
         const auto enter=[&](quint64 session, int round) {
-            waitFor([&]{return !net.lookupAutoSaveRoundDirectory(session,round).isEmpty();},"round bound before raw delivery");
-            const QString directory=net.lookupAutoSaveRoundDirectory(session,round);
+            if (!manual) waitFor([&]{return !net.lookupAutoSaveRoundDirectory(session,round).isEmpty();},"round bound before raw delivery");
+            const QString directory=manual ? widget<QLineEdit>(w,"edtSaveDir")->text() : net.lookupAutoSaveRoundDirectory(session,round);
             check(QFileInfo(directory).absolutePath()==root.absolutePath(),"round owns a direct output directory");
             const auto reused=std::count_if(expected.cbegin(),expected.cend(),[&](const auto& r){return r.dir==directory;});
-            if (expected.empty() || expected.front().session==session)
+            if (!manual && (expected.empty() || expected.front().session==session))
                 check(!reused && QFileInfo(directory).fileName().toInt()==round+1,
                       "source boundaries use sequential round folders without aliases");
             expected.push_back({session,quint64(round),directory,int(reused),{}});
@@ -297,8 +305,21 @@
 #endif
                 w.onStartMeasureClicked();
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::stopCommand());
-            check(!w.m_isMeasuring && net.isSaving() && net.autoSaveRequestId()==autoRequest,
-                  "local STOP leaves the writer request alive");
+            check(!w.m_isMeasuring,"local STOP");
+            if (legacyGate) {
+                check(net.isSaving(),"baseline STOP retains raw request");
+                // Close the raw request explicitly at the same fence; do not
+                // inject a user-aborted video seal in this normal STOP comparison.
+                net.stopSaving();
+                if(!manual) net.disableAutoSave();
+                QSignalBlocker lock(widget<QCheckBox>(w,"chkAutoSave"));
+                widget<QCheckBox>(w,"chkAutoSave")->setChecked(false);
+            } else {
+                check(!net.isSaving()&&!w.m_chkRealtimeImaging->isChecked()&&!w.m_chkRealtimeImaging->isEnabled()
+                      && !widget<QCheckBox>(w,"chkAutoSave")->isChecked()&&!widget<QCheckBox>(w,"chkAutoSave")->isEnabled()
+                      && !widget<QPushButton>(w,"btnToggleSave")->isEnabled(),"success closes all session controls and writer");
+                w.onUpdateStatistics();
+            }
             for(int c=0;c<count;++c) packets(c,60000,123,false); // post-fence data must not become a file
             if(waitAfter) pump(int((timeoutSec+0.12)*1000));
             const auto after=net.physicalRoundSnapshot();
@@ -324,6 +345,64 @@
         quint64 newSession=0;
         QJsonArray stops;
 #ifndef PAE_RAW_REPLAY_BASELINE
+        if (args.contains("--gate-raw")) {
+            check(two,"two cards required for late-contribution/backlog matrix");
+            std::atomic<bool> armed{false}, paused{false}, release{false};
+            // In the real serialized card-0 writer, hold a capacity rollover.
+            // Card 1, the receiver, the network fence and UI are not blocked.
+            auto *saver=NetworkDiagnosticTestAccess::saver(net,0);
+            const auto conn=QObject::connect(saver,&FileSaver::fileRolled,saver,[&](int,const QString&,quint64,quint64,int,int,int,bool){
+                if (!armed.load() || paused.exchange(true)) return;
+                QElapsedTimer timer;timer.start();while(!release.load() && timer.elapsed()<4000) QThread::msleep(1);
+            },Qt::DirectConnection);
+            prefix(next);
+            const int firstN=timeoutOnly?10:logical;
+            for (int i=0;i<firstN;++i) emitTrigger(next++,true,missing && i==3,i==firstN-1,i==2);
+            waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},"real Count or Timeout edge");
+            enter(session,1);prefix(next);armed=true;
+            for(int i=0;i<6;++i) emitTrigger(next++,true);
+            waitFor([&]{return paused.load();},"real save lane held on rollover");
+            const auto backlog=net.getCardStats(0);
+            check(backlog && backlog->saveQueueDepth>0,"tagged tail queued behind writer before STOP");
+            // A partial trigger on the receiving side of the fence is not a complete A/B pair.
+            for(int c=0;c<count;++c) packets(c,next,120,false,0,1);
+            std::thread unblock([&]{QThread::msleep(120); release=true;});
+            stops.append(stopRaw(false));unblock.join();QObject::disconnect(conn);
+            w.onStartListenClicked();waitFor([&]{return !w.m_netController;},"writers finish before final oracle");
+            check(recorder->flush(),"writer evidence flush");
+            const QDir out(root.path());QJsonArray files;int confirmed[2]{};
+            const auto receiptPath=QDir(recorder->runDirectory()).filePath("events.jsonl");
+            QFile events(receiptPath);check(events.open(QIODevice::ReadOnly),"read writer receipts");
+            int settled[2]{};while(!events.atEnd()){
+                const auto e=QJsonDocument::fromJson(events.readLine()).object();
+                if(e.value("message").toString()!="save_request_settled")continue;
+                const auto f=e.value("fields").toObject();int c=f.value("card").toInt(-1);
+                if(c<0 || c>=count)continue;
+                const int total=firstN+6;
+                check(f.value("admitted").toString().toInt()==total && f.value("confirmed").toString().toInt()==total &&
+                      f.value("discarded").toString()=="0" && f.value("failed").toString()=="0" &&
+                      f.value("rejected").toString()=="0" && !f.value("ioFault").toBool(true),"exact writer FIFO receipts");
+                confirmed[c]=total;++settled[c];
+            }
+            for(int c=0;c<count;++c)for(int lane=0;lane<2;++lane){
+                check(settled[c]==1,"one receipt per writer/card");
+                QByteArray want,seen;QStringList paths;
+                for(const auto& round:expected) for(const auto& col:round.column[c]) for(int k=0;k<samples;++k){
+                    const qfloat16 amp(float(col.missing && k*8/payload==2?0:value(col.tag,c,lane,k)));
+                    want.append(reinterpret_cast<const char*>(&amp),2);
+                }
+                QDirIterator it(out.path(),{QString("Card%1_Ch%2_oracle_*.dat").arg(c+1).arg(lane?"B":"A")},QDir::Files,QDirIterator::Subdirectories);
+                while(it.hasNext())paths<<it.next();paths.sort();check(paths.size()>2,"pair rolled across files");
+                for(const auto& path:paths){QFile f(path);check(f.open(QIODevice::ReadOnly),"paired stream");auto bytes=f.readAll();
+                    check(bytes.size()>0 && bytes.size()<=3*samples*2,"bounded paired file size");seen+=bytes;
+                    files.append(QJsonObject{{"path",out.relativeFilePath(path)},{"bytes",bytes.size()},{"sha256",QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex())}});}
+                check(seen==want,"source-derived exact ordered lane bytes including late old-card tail, excluding post-STOP");
+            }
+            writeMarker(root,"raw-gate-evidence.json",{{"files",files},{"writerBacklogAtStop",backlog->saveQueueDepth},
+                {"card0Pairs",confirmed[0]},{"card1Pairs",confirmed[1]},{"partialSource",missing},{"manual",manual},{"timeout",timeoutOnly}});
+            std::cout<<"PASS raw gate "<<files.size()<<" split files, confirmed "<<confirmed[0]<<"/"<<confirmed[1]
+                     <<", worker backlog observed "<<backlog->saveQueueDepth<<std::endl;return;
+        }
         if (revisions) {
 #include "mainwindow_overlap_revisions.inc"
         } else if (verifyImage) {
@@ -361,7 +440,10 @@
             }
             w.m_chkRealtimeImaging->setChecked(true);
             waitFor([&]{return w.m_imagingServiceReady.load();},"real FBP service Ready");
-            if (hold) w.m_testHoldRingTerminal=true;
+            const bool pausedAtWorker=imageEnd=="gate-pre";
+            const bool pausedAtSubmitted=imageEnd=="gate-post";
+            if (hold || pausedAtSubmitted) w.m_testHoldRingTerminal=true;
+            if (pausedAtWorker) w.m_testPauseInputTail.store(true);
             const bool overrunRace=imageEnd=="overrun-race";
             if (overrunRace) w.m_testPauseInputTail.store(true);
             const auto releasePause=std::shared_ptr<void>(nullptr,[&w](void*){w.m_testPauseInputTail.store(false);});
@@ -429,6 +511,29 @@
                     "P-1 cannot complete");
                 std::cout<<"PASS prefix waveform + FFT, S=6 R=80 P=86 scans="<<scans<<" then timeout"<<std::endl;
             }
+            if (pausedAtWorker || pausedAtSubmitted) {
+                if (pausedAtWorker) waitFor([&]{return w.m_testInputTailPaused.load() &&
+                    w.m_imagingBypass->snapshot().blocksSubmitted==19;},"worker accepted last group before submit");
+                else waitFor([&]{return bool(w.m_testReleaseRingTerminal);},"submitted terminal held before GUI delivery");
+                stops.append(stopRaw(false));
+                if (pausedAtWorker) w.m_testPauseInputTail.store(false);
+                else std::exchange(w.m_testReleaseRingTerminal,{})();
+                if (pausedAtSubmitted) waitFor([&]{return finished()==2;},"submitted old-session terminal pair");
+                else pump(2350); // existing recorder grace; no synthetic last frame
+                const QDir png(QDir(firstRoundDir).filePath("recon_png"));
+                const int mp4=png.entryList({"*.mp4"},QDir::Files).size();
+                check(finished()==(pausedAtWorker?0:2),"unchanged source-fence/terminal verdict");
+                const auto blocks=w.m_imagingBypass->snapshot().blocksSubmitted;
+                const auto seen=finished();
+                w.onStartListenClicked();
+                waitFor([&]{return !w.m_netController;},"probe listener closed");
+                recorder->flush();
+                writeMarker(root,"gate-evidence.json",{{"stage",imageEnd},{"blocksAtRelease",int(blocks)},
+                    {"completePng",seen},{"mp4",mp4},{"rawSession",QString::number(session)}});
+                std::cout<<"PASS "<<imageEnd.toStdString()<<" blocks="<<blocks<<" terminalPng="<<seen
+                         <<" mp4="<<mp4<<std::endl;
+                return;
+            }
             if (hold) waitFor([&]{return bool(w.m_testReleaseRingTerminal);},"GPU terminal protected before GUI delivery");
             if (imageEnd=="wait" || imageEnd=="gap" || imageEnd=="late-timeout") {
                 waitFor([&]{return net.physicalRoundSnapshot().timeoutBoundaryResets==1;},
@@ -444,10 +549,10 @@
             }
             stops.append(stopRaw(false));
             if (imageEnd=="change") {
-                widget<QCheckBox>(w,"chkAutoSave")->setChecked(false);
+                const auto oldRequest=autoRequest;
                 widget<QLineEdit>(w,"edtFileSuffix")->setText("changed_after_end");
-                widget<QCheckBox>(w,"chkAutoSave")->setChecked(true);
-                waitFor([&]{return net.autoSaveEnabled() && net.autoSaveRequestId()!=autoRequest;},
+                newSession=startRaw(alines,controls,timeoutOnly,count);
+                waitFor([&]{return net.autoSaveEnabled() && net.autoSaveRequestId()!=oldRequest;},
                         "new writer request/target published before old GPU result");
             }
             if (imageEnd=="late-video") pump(2300);
@@ -766,9 +871,9 @@
                                       switchImage?2*count:count);
         check(newSession>session,"same listener takes latest accepted cadence on restart");
         enter(newSession,0);
-        check(QFileInfo(expected.back().dir).fileName().toInt() ==
-                  3 + stops.at(0).toObject().value("timeoutDelta").toString().toInt(),
-              "restart binds the existing reservation rather than allocating at START");
+        if (!manual) check(QFileInfo(expected.back().dir).fileName().toInt()>
+                  QFileInfo(expected[expected.size()-2].dir).fileName().toInt(),
+              "explicit next-session request owns a fresh unused directory");
         next=100;
         if (switchImage) {for(int i=0;i<3;++i) emitTrigger(next++,false);}
         else prefix(next);
@@ -805,7 +910,7 @@
             receiptCount=0;
             for(const auto& item:receipts())
                 if(item.toObject().value("message").toString()=="save_request_settled") ++receiptCount;
-            return receiptCount>=count;
+            return receiptCount>=count*starts;
         }, "actual writer settlement receipts persisted");
         const auto audit=receipts();
         if (switchImage) {
@@ -844,7 +949,8 @@
             if (!shorterImage) check(oldVideo && newVideo,"old video cannot inherit terminal");
             if (two && !shorterImage) check(mixedStop,"persist exact per-card STOP results without claiming device confirmation");
         }
-        QString writerRequest;
+        QMap<quint64,QString> requestBySession;
+        QMap<QString,std::array<int,2>> requestTotals;
         std::array<int,2> totals{};
         for(std::size_t i=0;i<expected.size();++i) {
             const auto& round=expected[i];
@@ -873,7 +979,13 @@
                     check(receipt.value("expected").toString().toInt()==(round.variable?0:round.expectedL) &&
                           receipt.value("variable").isBool() && receipt.value("variable").toBool()==round.variable,
                           "raw audit agrees with its owning round policy even on slow card");
-                if(writerRequest.isEmpty()) writerRequest=receipt.value("requestId").toString();
+                auto& writerRequest=requestBySession[round.session];
+                if(writerRequest.isEmpty()) {
+                    const auto id=receipt.value("requestId").toString();
+                    check(!requestTotals.contains(id),"new measurement uses an explicit new writer request");
+                    writerRequest=id;
+                }
+                requestTotals[writerRequest][c]+=int(cols.size());
                 check(!writerRequest.isEmpty() && receipt.value("requestId").toString()==writerRequest &&
                       !receipt.value("captureId").toString().isEmpty(),"round source capture/writer request");
                 for(int lane=0;lane<2;++lane) {
@@ -902,14 +1014,15 @@
                 }
             }
         }
-        for(int c=0;c<count;++c) {
+        for(auto it=requestTotals.cbegin();it!=requestTotals.cend();++it) for(int c=0;c<count;++c) {
+            const auto& writerRequest=it.key();
             int n=0;
             for(const auto& item:audit) {
                 const auto row=item.toObject();
                 const auto f=row.value("fields").toObject();
                 if(row.value("message").toString()!="save_request_settled" ||
                    f.value("requestId").toString()!=writerRequest || f.value("card").toInt(-1)!=c) continue;
-                check(f.value("confirmed").toString().toInt()==totals[c] &&
+                check(f.value("confirmed").toString().toInt()==it.value()[c] &&
                       f.value("discarded").toString()=="0" && f.value("failed").toString()=="0" &&
                       !f.value("ioFault").toBool(true),"final pair receipt settles only its own bytes");
                 ++n;
@@ -922,7 +1035,7 @@
         check(accounted.isEmpty(),"no missing actual output");
         writeMarker(root,"oracle.json",{{"files",proof},{"stops",stops},{"controlSlots",controls},
             {"logicalPreset",logical},{"cards",count},{"timeoutOnly",timeoutOnly},
-            {"autoRequest",QString::number(autoRequest)},{"writerRequest",writerRequest},
+            {"autoRequest",QString::number(autoRequest)},{"writerRequest",requestBySession.value(session)},
             {"program",QString::fromLatin1(PAIMAGE_GIT_SHA)}});
         QFile::remove(paimageSettingsPath());
         std::cout<<"PASS raw oracle "<<root.path().toStdString()<<": "<<proof.size()<<" exact lane files; "

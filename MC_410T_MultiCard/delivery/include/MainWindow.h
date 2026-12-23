@@ -108,7 +108,7 @@ private slots:
     void onSelectDirClicked();
     void onToggleSaveClicked();
     void onAutoSaveToggled(bool checked);   // 自动保存勾选切换（环形：触发开始/圈末或超时重置停止）
-    void initAutoSaveSavers();              // 方案B：在当前控制器上（重）建自动保存（监听重启后恢复用）
+    void initAutoSaveSavers();              // 方案B：在当前控制器上（重）建自动保存（用户勾选时）
     void onEnableDisplayToggled(bool checked);
     void onRealtimeImagingToggled(bool checked);
     void onDisplayTypeChanged(int index);
@@ -271,7 +271,15 @@ private:
     bool m_isListening;
     bool m_isMeasuring;
     bool m_highDataRateWarningShown;
-    bool m_pendingAutoSave;  // 重新监听后需要自动恢复保存（停止监听前处于保存状态）
+    bool m_listenerStopping = false;
+    quint64 m_lastMeasurementFence = 0; // current controller; assigned only on a successful local input fence
+    quint64 m_drainingImageSession = 0, m_drainingImageLifecycle = 0; // GUI thread; no new capture ownership
+    bool measurementActionsAvailable() const;
+    void refreshMeasurementControls();
+    void resetRawSaveControls();
+    void stopManualSaving();
+    void endMeasurementActions(quint64 session, bool releaseRaw);
+    void advanceStoppedImaging();
     bool m_scanning = false; // 网段扫描进行中（防止重复触发）
 
     // CONFIG-ACK 动态发现会话：结果回主线程后按 discoveryId 接纳，取消标志供后台线程退出。

@@ -93,6 +93,7 @@ public:
     // Terminal publication may lag a newer preview. A matched recording owns
     // its original directory, independent of the currently displayed round.
     quint64 openInstance(paimage::RoundIdentity round) const;
+    bool awaitingTerminalForSession(quint64 session) const;
     bool deliverTerminal(paimage::RoundIdentity round, quint64 instance,
                          const QImage& img532,const QImage& img1064);
     QString status() const;

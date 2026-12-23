@@ -62,6 +62,36 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME mainwindow_measurement_gate_test COMMAND mainwindow_start_integration_test --measurement-gate)
+set_tests_properties(mainwindow_measurement_gate_test PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+foreach(_phase IN ITEMS gate-pre gate-post)
+    add_test(NAME mainwindow_measurement_${_phase} COMMAND mainwindow_start_integration_test --raw-session-replay --image-end ${_phase})
+    set_tests_properties(mainwindow_measurement_${_phase} PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+endforeach()
+# Both save modes use two real loopback cards and deliberately block the
+# production writer at rollover; each fixture verifies every expected byte.
+foreach(_mode IN ITEMS auto manual)
+    if(_mode STREQUAL "manual")
+        set(_gate_mode --manual-save)
+    else()
+        unset(_gate_mode)
+    endif()
+    foreach(_scenario IN ITEMS count timeout partial)
+        if(_scenario STREQUAL "timeout")
+            set(_gate_scenario --timeout)
+        elseif(_scenario STREQUAL "partial")
+            set(_gate_scenario --missing-packet)
+        else()
+            unset(_gate_scenario)
+        endif()
+        add_test(NAME mainwindow_raw_gate_${_mode}_${_scenario}
+            COMMAND mainwindow_start_integration_test --raw-session-replay --gate-raw --two-cards ${_gate_mode} ${_gate_scenario})
+        set_tests_properties(mainwindow_raw_gate_${_mode}_${_scenario} PROPERTIES
+            RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
+    endforeach()
+endforeach()
 add_test(NAME mainwindow_imaging_toggle_editor_test COMMAND mainwindow_start_integration_test --imaging-toggle-editor)
 set_tests_properties(mainwindow_imaging_toggle_editor_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")

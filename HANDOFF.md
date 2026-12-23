@@ -1,5 +1,14 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 测量期操作门控：下一次实机复测（2026-12-23）
+
+运行本次包的 `bin/PAimageReceiverDiagnostics_v_1_0_0.exe`。包名取新提交的 8 位 SHA；窗口标题的 7 位 SHA 应与之相符，不能拿父提交 `58652f5d` 的包替代。完整构建/哈希/验收凭据在 `artifacts/build-delivery/<时间>_<8位SHA>/`，D 盘对外目录只含异机运行所需文件。
+
+1. 未监听时不能开始测量；监听成功后开测。确认测量前，实时成像、自动保存、手动保存均不可开；确认后逐一尝试，只成像、只保存、两者同时。
+2. 开始手动保存，切换自动保存；取消自动后，手动保存应仍须点击。在同一测量中跨实际 Count/Timeout 边界，检查各卡原始 A/B 序列、文件长度和圆周目录，再检查终帧 PNG 与双波长录像。
+3. 正常 STOP 后立即重开测量、另选保存；上一组已取得的终帧不得写入新目录，也不得因正常停止报磁盘故障。关监听重开，任何保存或成像都不能自行恢复。若 STOP 指令本地未全发出，应保留原选择；界面并不证明硬件已经停转。
+4. 部署到可写的 Windows x64 目录，保留相对插件目录和 `diagnostic-tools/`；除明确需要的现场标定/设置外，不要从旧包混拷 DLL、日志或自动生成的配置。
+
 ## 当前实机复测：原分支 f1e7fd01 的三个修复（2026-12-23）
 
 分支：`codex/fpga-ui-layout-polish-20261221-212645`。基线 `f1e7fd01e67ffb6c94ac9960810669c18cba9760`，本轮只在此分支本地提交。重新 configure 后，主窗口标题末尾应为新提交的短 SHA；不要运行旧 `f1e7fd01` 包。项目内完整构建凭据放在 `artifacts/build-delivery/<时间>_<8位SHA>/`，外发运行目录为 `D:\zzx\data\realtimeImaging\PAERealtimeImaging_<8位SHA>_20261223\bin\`：打开 `PAimageReceiverDiagnostics_v_1_0_0.exe`。测试/回放工具、文档、日志及校验清单保留在项目侧，不用带到目标机。

@@ -854,6 +854,16 @@ void RingVideoRecorder::missFrame(Round round,bool terminal) {
     m_state->miss(round,terminal);
 }
 
+bool RingVideoRecorder::awaitingTerminalForSession(quint64 session) const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (!session || m_state->stopping || m_state->disabled) return false;
+    const auto now=Clock::now();
+    for (const auto* slot : {&m_state->front,&m_state->next})
+        if (*slot && (*slot)->info.round.measurementSession==session && !(*slot)->end &&
+            now<(*slot)->life.expires()) return true;
+    return false;
+}
+
 quint64 RingVideoRecorder::openInstance(Round round) const {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     if (m_state->stopping || m_state->disabled) return 0;

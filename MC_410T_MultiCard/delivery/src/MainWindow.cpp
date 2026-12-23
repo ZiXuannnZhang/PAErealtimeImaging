@@ -254,8 +254,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_isListening(false)
     , m_isMeasuring(false)
     , m_highDataRateWarningShown(false)
-        , m_pendingAutoSave(false)
-    , m_saveWarnCooldown(0)
+        , m_saveWarnCooldown(0)
     , m_displayEnabled(true)
     , m_autoRescaleAxes(true)
     , m_autoRescalePlot{}
@@ -841,7 +840,8 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_imagingController && m_imagingController->isRingMode())
             m_imagingTimer->stop();
 
-        if (std::exchange(m_restartRingOnSvcStop, false) && !m_closing
+        m_drainingImageSession = 0;
+        if (std::exchange(m_restartRingOnSvcStop, false) && measurementActionsAvailable()
             && m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked()) {
             // 运行中修改了环形参数：停止完成后用新参数自动重启，保持实时成像开启
             if (m_imagingController) m_imagingController->startSvc();
@@ -866,6 +866,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_imagingController, &ImagingController::ringConfigChangedWhileRunning,
             this, [this]() {
         if (m_closing || !m_imagingController || !m_imagingController->isRingMode()) return;
+        if (!measurementActionsAvailable() || !m_chkRealtimeImaging->isChecked() || m_drainingImageSession) return;
         m_restartRingOnSvcStop = true;
         m_imagingServiceReady.store(false, std::memory_order_release);
         updateRingImagingStatus();
@@ -888,7 +889,8 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_imagingController, &ImagingController::svcReady, this, [this]() {
         // No per-click connection: a cancelled request cannot attach to a later START.
-        if (m_closing || !m_imagingController->isRunning()) return;
+        if (!measurementActionsAvailable() || m_drainingImageSession || !m_chkRealtimeImaging->isChecked() ||
+            !m_imagingController->isRunning()) return;
         const bool initial = !m_imagingEnabled;
         m_ringSnapshotAdmissionBlocked.store(false, std::memory_order_release);
         m_lastPresentedRingSubmit = 0;
@@ -952,6 +954,7 @@ MainWindow::MainWindow(QWidget *parent)
     for (auto button : {m_fpga->stop,m_fpga->link,m_fpga->start})
         connect(button,&QPushButton::clicked,this,&MainWindow::pollFpga);
 
+    refreshMeasurementControls();
     logMessage("系统初始化完成");
 
     // 窗口几何尺寸恢复
@@ -2268,10 +2271,9 @@ void MainWindow::onStartListenClicked()
         stopLabel->show();
         stopLabel->raise();
 
+        m_listenerStopping = true;
+        refreshMeasurementControls();
         if (m_isMeasuring) onStartMeasureClicked();
-
-        // 记录是否在保存中，重新监听后自动恢复
-        m_pendingAutoSave = m_netController && m_netController->isSaving();
         if (m_netController) {
             // 捕获本次停止会话的控制器：快速重启监听时若旧会话的 stopped 迟到，
             // 不能误删新会话的控制器（m_netController 已指向新对象）
@@ -2291,6 +2293,7 @@ void MainWindow::onStartListenClicked()
 
                 // 先更新 UI，再异步删除 controller（避免在 slot 里同步 delete QObject）
                 m_isListening = false;
+                m_listenerStopping = false;
                 if (m_isMeasuring) {
                     // An explicit listener close may follow a failed UDP
                     // STOP. Reset local ownership, not presumed card state.
@@ -2311,19 +2314,13 @@ void MainWindow::onStartListenClicked()
                 ui->btnToggleSave->setEnabled(false);
                 logMessage("网络监听已停止");
 
-                // 同步保存按钮状态：停止监听时一定停止了保存，无论按钮之前是什么状态
-                setBtnText(ui->btnToggleSave, "开始保存");
-                ui->btnToggleSave->setProperty("state", QVariant());
-                ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
-                ui->btnToggleSave->style()->polish(ui->btnToggleSave);
-                m_reconSaveEnabled = false;   // 重建图像保存随监听停止而关闭
-                finalizeRingVideo(QStringLiteral("listen_stopped"));
-        syncTimeoutPngSettings();
-                m_autoSavePresentation.reset();
-                {
-                    std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
-                    m_ringPresentation.reset();
+                // A successful measurement STOP already fenced the old video and writer.
+                // A failed STOP followed by an explicit disconnect is local teardown only.
+                if (!m_lastMeasurementFence) {
+                    if (!m_drainingImageSession) finalizeRingVideo(QStringLiteral("listen_stopped"));
+                    endMeasurementActions(0,false); // backend has drained; do not issue a new stop request
                 }
+                refreshMeasurementControls();
 
                 if (m_netController) {
                     m_netController->setParent(nullptr);
@@ -2367,6 +2364,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     m_targetIPRangeText = QString("%1 ~ %2").arg(onlineIPs.first()).arg(onlineIPs.last());
     saveSettings();  // 持久化自动识别的卡数
 
+    m_lastMeasurementFence = 0;
     m_netController = new NetworkController(this);
     if (m_motorScanMonitor) m_motorScanMonitor->setApplyGate(true);
     connect(m_netController, &NetworkController::stopped, this,
@@ -2610,7 +2608,8 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         if (waiting) logMessage(QStringLiteral("采样配置等待旧保存队列结算"));
         else logMessage(QStringLiteral("旧保存队列已结算，继续采样配置"));
     });
-    connect(m_netController, &NetworkController::rawSaveHealthChanged, this, [this](int healthy, int total) {
+    connect(m_netController, &NetworkController::rawSaveHealthChanged, this, [this, source=m_netController](int healthy, int total) {
+        if (source != m_netController || !m_isMeasuring || m_listenerStopping) return;
         if (healthy == total) {
             ui->btnToggleSave->setToolTip(QString());
             return;
@@ -2620,7 +2619,13 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
             : QStringLiteral("原始保存降级，%1/%2 张卡继续写入").arg(healthy).arg(total);
         ui->btnToggleSave->setToolTip(text);
         logMessage(text);
-        if (healthy == 0 && m_autoSaveEnabled) onAutoSaveToggled(false);
+        if (healthy == 0 && m_autoSaveEnabled) {
+            QSignalBlocker lock(ui->chkAutoSave); ui->chkAutoSave->setChecked(false);
+            onAutoSaveToggled(false);
+        } else if (healthy == 0 && m_reconSaveEnabled) {
+            finalizeRingVideo(QStringLiteral("save_stopped"));
+            resetRawSaveControls();
+        }
     });
     connect(m_netController, &NetworkController::fileSaverRollover, this,
             [this](int cardId, const QString& reason,
@@ -2665,10 +2670,14 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         logMessage(QString("⚠️ 卡%1 配置确认失败，请检查链路后重新下发配置").arg(cardIdx + 1));
     });
     connect(m_netController, &NetworkController::measurementPreparing,
-            this, &MainWindow::prepareRingMeasurement);
+            this, [this,source=m_netController](quint64 session) {
+                if (m_netController==source) { m_lastMeasurementFence=0; prepareRingMeasurement(session); }
+            });
     connect(m_netController, &NetworkController::measurementStarted,
-            this, [this](const QString& sessionId) {
+            this, [this,source=m_netController](const QString& sessionId) {
+        if (source!=m_netController) return;
         m_isMeasuring = true;
+        refreshMeasurementControls();
         pollFpga();
         if (!fpgaDiagnostic().isEmpty()) recordAcquisitionSnapshot({},"measure_started");
         setBtnText(ui->btnStartMeasure, "停止测量");
@@ -2679,21 +2688,27 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         logMessage(QString("测量会话已启动：%1").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStartFailed,
-            this, [this](const QString& sessionId, const QString& reason) {
+            this, [this,source=m_netController](const QString& sessionId, const QString& reason) {
+        if (source!=m_netController) return;
+        refreshMeasurementControls();
         freezeMeasurementConfig(false);
         logMessage(QString("❌ 测量会话启动失败并已回滚：%1（%2）")
                    .arg(sessionId, reason));
     });
-    connect(m_netController, &NetworkController::measurementInputFenced, this, [this](quint64 session) {
+    connect(m_netController, &NetworkController::measurementInputFenced, this, [this,source=m_netController](quint64 session) {
+        if (source!=m_netController) return;
+        m_lastMeasurementFence=session;
         if (m_ringVideoRecorder) m_ringVideoRecorder->endMeasurement(session);
         updateVideoStatus();
     });
     connect(m_netController, &NetworkController::measurementStopped,
-            this, [this](const QString& sessionId, bool) {
+            this, [this,source=m_netController](const QString& sessionId, bool localStop) {
+        if (!localStop || source!=m_netController) return;
         pollFpga();
         finishObservation(false);
         m_isMeasuring = false;
-        freezeMeasurementConfig(false);
+        freezeMeasurementConfig(false); // same input fence as the baseline, before draining a submitted terminal
+        endMeasurementActions(m_lastMeasurementFence,true);
         setBtnText(ui->btnStartMeasure, "开始测量");
         ui->btnStartMeasure->setProperty("state", QVariant());
         ui->btnStartMeasure->style()->unpolish(ui->btnStartMeasure);
@@ -2701,7 +2716,9 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         logMessage(QString("STOP 已发送，本机已停止接收：%1（非硬件停机或原始写盘确认）").arg(sessionId));
     });
     connect(m_netController, &NetworkController::measurementStopFailed,
-            this, [this](const QString& sessionId, const QString& reason) {
+            this, [this,source=m_netController](const QString& sessionId, const QString& reason) {
+        if (source!=m_netController) return;
+        refreshMeasurementControls();
         const auto message = QStringLiteral("%1：%2").arg(reason, sessionId);
         logMessage(message);
         statusBar()->showMessage(message, 12000);
@@ -2754,6 +2771,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
         ui->lblTargetIPs->setText(
             QString("目标IP: %1  [启动失败]").arg(m_targetIPRangeText));
         ui->lblTargetIPs->setStyleSheet("color: #FF5555;");
+        refreshMeasurementControls();
         updateNetworkInfoIndicator();
         logMessage("❌ 网络监听启动失败，请查看上方错误日志");
         return;
@@ -2768,8 +2786,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     ui->btnStartListen->style()->polish(ui->btnStartListen);
     ui->btnStartListen->setEnabled(true);
     ui->btnConfig->setEnabled(true);
-    ui->btnStartMeasure->setEnabled(true);
-    ui->btnToggleSave->setEnabled(true);
+    refreshMeasurementControls();
     logMessage(QString("网络监听已启动，共 %1 张卡，端口 %2~%3")
                .arg(m_nCards).arg(BASE_PORT).arg(BASE_PORT + m_nCards - 1));
     QJsonArray startedTargets;
@@ -2778,18 +2795,6 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                            {{QStringLiteral("cardCount"), m_nCards},
                             {QStringLiteral("targetIPs"), startedTargets}});
     recordAcquisitionSnapshot(onlineIPs, QStringLiteral("listen_started"));
-
-    // 保存状态恢复（方案B）：自动保存勾选优先——在新控制器上重建自动保存
-    // （会话代/目录注册表随旧控制器销毁，需重新初始化，避免保存器停摆丢数据）；
-    // 否则若之前处于手动保存状态则恢复手动保存
-    if (ui->chkAutoSave->isChecked()) {
-        m_pendingAutoSave = false;      // 自动保存期间记录的手动恢复标志作废
-        initAutoSaveSavers();           // 新控制器重建自动保存（重扫编号、注册会话代、开启保存器）
-        logMessage("自动保存已在新监听会话上恢复");
-    } else if (m_pendingAutoSave) {
-        m_pendingAutoSave = false;
-        onToggleSaveClicked();  // 重新调用开始保存逻辑（手动）
-    }
 
     // 重置首次绘图标志
     for (int i = 0; i < CARDS_PER_DISPLAY_GROUP; ++i) {
@@ -2837,7 +2842,7 @@ bool MainWindow::onConfigParamsClicked(bool fromStartMeasure)
 void MainWindow::onStartMeasureClicked()
 {
     if (!m_isMeasuring) {
-        if (!m_netController || m_measurementConfigFrozen) return;
+        if (!m_isListening || m_listenerStopping || !m_netController || !m_netController->isRunning() || m_measurementConfigFrozen || m_closing) return;
         recordDiagnosticAction(QStringLiteral("measure_button"),
                                {{QStringLiteral("phase"), QStringLiteral("start")}});
         // 功能整合：开始测量前先下发配置参数，再发送开始测量命令
@@ -2881,23 +2886,11 @@ void MainWindow::onSelectDirClicked()
 // =====================================================================
 void MainWindow::onToggleSaveClicked()
 {
+    if (m_autoSaveEnabled) return;
     if (m_netController && m_netController->isSaving()) {
-        // ── 停止保存 ──
-        m_netController->stopSaving();
-        setBtnText(ui->btnToggleSave, "开始保存");
-        ui->btnToggleSave->setProperty("state", QVariant());
-        ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
-        ui->btnToggleSave->style()->polish(ui->btnToggleSave);
-        // 解锁保存参数
-        ui->edtSaveDir->setEnabled(true);
-        ui->btnSelectDir->setEnabled(true);
-        ui->edtTriggersPerFile->setEnabled(true);
-        ui->edtFileSuffix->setEnabled(true);
-        m_reconSaveEnabled = false;   // 停止保存时同时停止重建图像保存
-        finalizeRingVideo(QStringLiteral("save_stopped"));
-        syncTimeoutPngSettings();
-        logMessage("已请求停止保存");
+        stopManualSaving();
     } else {
+        if (!measurementActionsAvailable()) return;
         // ── 开始保存 ──
         QString saveDir = ui->edtSaveDir->text();
         QDir dir(saveDir);
@@ -2914,7 +2907,7 @@ void MainWindow::onToggleSaveClicked()
         QString fileSuffix = ui->edtFileSuffix->text().trimmed();
         if (m_netController) {
             markVideoCutIn();
-            m_netController->startSaving(saveDir, triggersPerFile, fileSuffix);
+            m_netController->startSaving(saveDir, triggersPerFile, fileSuffix, false);
         }
         // 实时重建图像随数据保存联动：整圈最后一帧更新完后保存最终重建图到 保存目录/recon_png
         m_reconSaveEnabled = true;
@@ -3028,7 +3021,7 @@ void MainWindow::queueAutoSaveFailure(const AutoSaveCommit& commit, NetworkContr
             ui->chkAutoSave->setChecked(false);
         }
         if (ui) {
-            ui->btnToggleSave->setEnabled(m_isListening);
+            refreshMeasurementControls();
             ui->edtSaveDir->setEnabled(true);
             ui->btnSelectDir->setEnabled(true);
             ui->edtTriggersPerFile->setEnabled(true);
@@ -3053,7 +3046,7 @@ void MainWindow::queueAutoSaveFailure(const AutoSaveCommit& commit, NetworkContr
 // 数字文件夹名都计入，否则 1000 号段会失踪、下次启动把编号退回去复用旧文件夹。
 void MainWindow::initAutoSaveSavers()
 {
-    if (!m_netController || !m_autoSaveEnabled) return;
+    if (!measurementActionsAvailable() || !m_autoSaveEnabled) return;
     m_autoSavePresentation.reset();
     {
         std::lock_guard<std::mutex> lock(m_ringAssemblerMutex);
@@ -3081,6 +3074,12 @@ void MainWindow::initAutoSaveSavers()
 
 void MainWindow::onAutoSaveToggled(bool checked)
 {
+    if (checked && !measurementActionsAvailable()) {
+        QSignalBlocker lock(ui->chkAutoSave); ui->chkAutoSave->setChecked(false);
+        refreshMeasurementControls();
+        return;
+    }
+    if (!checked && !m_autoSaveEnabled) { refreshMeasurementControls(); return; }
     if (checked) {
         const QString in = ui->edtSaveDir->text().trimmed();
         const QFileInfo fi(in);
@@ -3092,7 +3091,7 @@ void MainWindow::onAutoSaveToggled(bool checked)
             return;
         }
         if (m_netController && m_netController->isSaving())
-            onToggleSaveClicked();
+            stopManualSaving();
         m_autoSaveEnabled = true;
         // 自动保存期间禁用手动保存按钮，避免两者争用同一保存器/目录
         ui->btnToggleSave->setEnabled(false);
@@ -3120,7 +3119,7 @@ void MainWindow::onAutoSaveToggled(bool checked)
         }
         m_reconSaveEnabled = false;   // PNG 保存随自动保存关闭
         syncTimeoutPngSettings();
-        ui->btnToggleSave->setEnabled(m_isListening);
+        refreshMeasurementControls();
         // 恢复保存参数可写
         ui->edtSaveDir->setEnabled(true);
         ui->btnSelectDir->setEnabled(true);
@@ -3142,6 +3141,11 @@ void MainWindow::onEnableDisplayToggled(bool checked)
 void MainWindow::onRealtimeImagingToggled(bool checked)
 {
     if (!m_imagingController) return;
+    if (checked && (!measurementActionsAvailable() || m_drainingImageSession || m_imagingController->isStopping())) {
+        QSignalBlocker guard(m_chkRealtimeImaging); m_chkRealtimeImaging->setChecked(false);
+        refreshRealtimeToggleAccess(); syncImagingConfigAccess();
+        return;
+    }
     syncImagingConfigAccess();
     const auto imagingToggleNs = paimage::SocketReceiver::now();
     recordDiagnosticAction(checked ? QStringLiteral("imaging_start_requested")
@@ -3319,10 +3323,103 @@ bool MainWindow::imagingConfigLocked() const
     return m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
 }
 
+bool MainWindow::measurementActionsAvailable() const
+{
+    return !m_closing && m_isListening && !m_listenerStopping && m_netController &&
+           m_netController->isRunning() && m_isMeasuring;
+}
+
+void MainWindow::refreshMeasurementControls()
+{
+    const bool listening=!m_closing && m_isListening && !m_listenerStopping && m_netController && m_netController->isRunning();
+    ui->btnStartMeasure->setEnabled(listening);
+    ui->chkAutoSave->setEnabled(listening && m_isMeasuring);
+    ui->btnToggleSave->setEnabled(listening && m_isMeasuring && !m_autoSaveEnabled);
+    refreshRealtimeToggleAccess();
+}
+
+void MainWindow::resetRawSaveControls()
+{
+    m_reconSaveEnabled=false;
+    syncTimeoutPngSettings();
+    setBtnText(ui->btnToggleSave,"开始保存");
+    ui->btnToggleSave->setProperty("state",QVariant());
+    ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
+    ui->btnToggleSave->style()->polish(ui->btnToggleSave);
+    ui->edtSaveDir->setEnabled(true); ui->btnSelectDir->setEnabled(true);
+    ui->edtTriggersPerFile->setEnabled(true); ui->edtFileSuffix->setEnabled(true);
+    refreshMeasurementControls();
+}
+
+void MainWindow::stopManualSaving()
+{
+    if (!m_netController || m_autoSaveEnabled || !m_netController->isSaving()) return;
+    m_netController->stopSaving();
+    finalizeRingVideo(QStringLiteral("save_stopped"));
+    resetRawSaveControls();
+    logMessage("已请求停止保存");
+}
+
+void MainWindow::endMeasurementActions(quint64 session, bool releaseRaw)
+{
+    if (releaseRaw && m_netController) {
+        if (m_netController->isSaving()) m_netController->stopSaving();
+        if (m_autoSaveEnabled) m_netController->disableAutoSave();
+    }
+    { QSignalBlocker b(ui->chkAutoSave); ui->chkAutoSave->setChecked(false); }
+    m_autoSaveEnabled=false;
+    m_autoSavePresentation.reset();
+    resetRawSaveControls();
+
+    { QSignalBlocker b(m_chkRealtimeImaging); m_chkRealtimeImaging->setChecked(false); }
+    m_restartRingOnSvcStop=false;
+    m_imagingEnabled=false;
+    m_imagingTimer->stop();
+    m_imagingServiceReady.store(false,std::memory_order_release);
+    m_ringSnapshotAdmissionBlocked.store(true,std::memory_order_release);
+    if (m_imagingBypass) m_imagingBypass->setServiceReady(false);
+    stopRingFeedWorker();
+    if (m_imagingController && m_imagingController->hasActiveService() && !m_drainingImageSession) {
+        if (session && m_imagingController->isRingMode() && m_imagingController->isRunning()) {
+            m_drainingImageSession=session;
+            m_drainingImageLifecycle=m_imagingController->serviceLifecycleToken();
+        } else if (!m_imagingController->isStopping()) {
+            m_imagingController->stopSvc();
+        }
+    }
+    setRingImagingStatusText(QStringLiteral("成像已停止"));
+    syncImagingConfigAccess();
+    refreshMeasurementControls();
+    advanceStoppedImaging();
+}
+
+void MainWindow::advanceStoppedImaging()
+{
+    const auto session=m_drainingImageSession;
+    if (!session || m_closing) return;
+    auto *ctrl=m_imagingController;
+    if (ctrl && ctrl->hasActiveService() && ctrl->serviceLifecycleToken()==m_drainingImageLifecycle) {
+        // freezeMeasurementConfig(false) serialized the same assembler fence
+        // as the input path. Only already-submitted terminals can still be
+        // returned; CPU-side PNG jobs have their own lifetime.
+        {
+            const std::lock_guard<std::mutex> guard(m_ringAssemblerMutex);
+            for (const auto& item:m_terminalPngTargets)
+                if (item.first.measurementSession==session && item.second.submitIndex &&
+                    !item.second.terminalFailed && item.second.expiryNs>paimage::SocketReceiver::now()) return;
+        }
+        if (m_ringVideoRecorder && m_ringVideoRecorder->awaitingTerminalForSession(session)) return;
+        if (!ctrl->isStopping()) ctrl->stopSvc();
+    }
+    // Active-but-stopping still disables re-entry through refreshRealtimeToggleAccess.
+    m_drainingImageSession=0;
+    refreshMeasurementControls();
+}
+
 void MainWindow::refreshRealtimeToggleAccess()
 {
     if (!m_chkRealtimeImaging) return;
-    bool enabled = m_imagingController && !m_closing && !m_editor;
+    bool enabled = measurementActionsAvailable() && !m_drainingImageSession && m_imagingController && !m_editor;
     if (enabled) {
         const bool checked = m_chkRealtimeImaging->isChecked();
         if (m_imagingController->isStopping())
@@ -3739,22 +3836,9 @@ void MainWindow::onUpdateStatistics()
         }
     }
 
-    // 检测保存状态意外停止（如磁盘满）并同步 UI
-    if (m_netController && m_isListening) {
-        bool isSavingNow = m_netController->isSaving();
-        bool uiShowsSaving = (ui->btnToggleSave->text() == "停止保存");
-        if (uiShowsSaving && !isSavingNow) {
-            // 保存意外停止（如磁盘满），同步按钮状态
-            setBtnText(ui->btnToggleSave, "开始保存");
-            ui->btnToggleSave->setProperty("state", QVariant());
-            ui->btnToggleSave->style()->unpolish(ui->btnToggleSave);
-            ui->btnToggleSave->style()->polish(ui->btnToggleSave);
-            m_reconSaveEnabled = false;
-            finalizeRingVideo(QStringLiteral("save_stopped"));
-        syncTimeoutPngSettings();
-            logMessage("警告：数据保存已意外停止，请检查磁盘空间");
-        }
-    }
+    // Faults are identified by rawSaveHealthChanged, not by a button label.
+    if (m_isMeasuring && !m_listenerStopping && !m_autoSaveEnabled && m_reconSaveEnabled &&
+        m_netController && !m_netController->isSaving()) resetRawSaveControls();
 
     // 计算当前组实际包含的卡数（最后一组可能不足4张）
     int firstGlobal = m_currentGroup * CARDS_PER_DISPLAY_GROUP;
@@ -3914,6 +3998,7 @@ void MainWindow::recordAcquisitionSnapshot(const QVector<QString> &targetIPs,
 void MainWindow::onDiagnosticStatusTick()
 {
     settlePendingTerminalPngs();
+    advanceStoppedImaging();
     auto *recorder = DiagnosticRecorder::instance();
     if (!recorder) return;
 
