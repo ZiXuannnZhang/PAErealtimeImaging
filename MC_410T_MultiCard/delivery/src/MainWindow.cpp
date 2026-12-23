@@ -2421,12 +2421,23 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                     updateRingImagingStatus();
             }, Qt::QueuedConnection);
         });
-    m_scanImageMask=m_ringConfigDialog ? m_ringConfigDialog->acceptedChannelMask() : 0;
+    // Before the editor is opened the accepted ring settings come from the same
+    // persisted channel keys as RoundPolicySettings::loadRingPlan.
+    quint32 acceptedMask=0;
+    if (m_ringConfigDialog) acceptedMask=m_ringConfigDialog->acceptedChannelMask();
+    else if (m_acquisitionRoundPlan.hasGeometry()) {
+        QSettings settings(paimageSettingsPath(),QSettings::IniFormat);
+        settings.beginGroup(RoundPolicySettings::groupName());
+        for (int i=0;i<8;++i)
+            if (settings.value(QStringLiteral("ch%1").arg(i)).toBool()) acceptedMask|=1u<<i;
+    }
+    m_scanImageMask=acceptedMask;
     m_netController->scanImaging=[this,mode=m_directionMode,inverted=m_directionInverted](paimage::RoundIdentity id) {
         const auto bound=m_ringRoundDirection.find(id);
+        const auto mask=m_scanImageMask.load();
         return QString("成像 %1，选用通道 %2，方向 %3，来源 %4，反向映射 %5")
             .arg(m_imagingServiceReady.load() && m_measurementRingImagingAvailable.load() ? "开":"关")
-            .arg(ChannelNaming::maskNames(m_scanImageMask.load()))
+            .arg(mask?ChannelNaming::maskNames(mask):QStringLiteral("unknown"))
             .arg(!bound?"unknown":bound->sectorCcw?"顺时针":"逆时针")
             .arg(mode==1?"内置 FPGA":mode==2?"外部文件":"手动").arg(inverted);
     };
@@ -4852,6 +4863,8 @@ void MainWindow::ensureRingConfigDialog()
             [this](AcquisitionRoundPlan plan) {
         plan.acceptedRevision = m_acquisitionRoundPlan.acceptedRevision + 1;
         m_acquisitionRoundPlan = plan;
+        if (m_ringConfigDialog && !m_imagingServiceReady.load())
+            m_scanImageMask=m_ringConfigDialog->acceptedChannelMask();
         if (m_netController) m_netController->stageAcquisitionRoundPlan(plan);
         recordDiagnosticAction(QStringLiteral("round_policy_applied"), {
             {"policyRevision",QString::number(plan.acceptedRevision)},

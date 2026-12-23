@@ -274,7 +274,11 @@ void cardRoundDisplayContract()
     unsigned ingress = 0; Time now = 1000000;
     auto begin = [&](unsigned session) {
         out.beginSession(session); source.prepareStart(session); source.completeStart(true,now);
-        auto s=out.tryCardRoundDisplaySnapshot(); require(s && !s->round.valid(),"new session begins waiting");
+        auto s=out.tryCardRoundDisplaySnapshot();
+        // A busy snapshot is not a display value. Never retry a returned but wrong round.
+        if (!s) require(until([&]{if (!s) s=out.tryCardRoundDisplaySnapshot(); return s.has_value();}),
+                        "session snapshot lock remained busy");
+        require(!s->round.valid(),"new session begins waiting");
     };
     auto packet = [&](int card,int seq,int index) {
         std::vector<std::uint8_t> bytes(index ? 12 : 1444);

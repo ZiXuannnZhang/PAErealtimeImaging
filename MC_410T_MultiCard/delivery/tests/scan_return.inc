@@ -72,6 +72,8 @@ static void scanReturn() {
         check(fw->frames().size()>mark && !dump(mark,true) && !ctl.snapshot().remaining,"G1");
     }
     ordinary(812,1300);
+    panel.table->fields[0][0]->setText("713");
+    panel.table->fields[1][0]->setText("713");
     auto back=[&](unsigned id,unsigned target,unsigned stop,bool done) {
         auto mark=fw->frames().size();
         auto b=c;
@@ -82,6 +84,7 @@ static void scanReturn() {
         auto prior=fw->status();
         std::cout<<"return preflight "<<prior.runId<<"/"<<prior.counts[0]<<" target="<<target<<"\n";
         auto editor=panel.motor->read();
+        const auto motorFrequency=panel.table->fields[1][0]->text();
         const auto saved=panel.table->isEnabled();
         panel.returnMotor_->click();
         panel.returnMotor_->click();
@@ -101,6 +104,8 @@ static void scanReturn() {
             for(auto stage:{"CONFIG","ARMED","START","RUN","STOP/DONE"})
                 std::cout<<stage<<" lane="<<i<<" enable=0 asserted=0 physical="<<low<<"\n";
         }
+        check(panel.table->fields[1][0]->text()==motorFrequency,"edited rate changed");
+        std::cout<<"retained UI frequency="<<motorFrequency.toStdString()<<" original Hz="<<c.channels[0].frequencyHz<<"\n";
         check(panel.motor->read().clockwise==editor.clockwise && panel.motor->read().totalSteps==editor.totalSteps &&
               panel.table->isEnabled()==saved,"return must not change editor");
     };
@@ -126,10 +131,19 @@ static void scanReturn() {
     wait(State::ConnectedIdle);
     check(fw->status().counts[7]==1300 && ctl.snapshot().remaining==2599,"2599/1300");
     back(921,2599,2599,true);
+    ordinary(928,4000);
+    back(929,4000,4000,true);
     c.switches={true,false,false,false,false};
     c.motor.clockwise=false;
     ordinary(930,4000);
     back(931,4000,4000,true);
+    c.motor.totalSteps=4000;
+    auto ccw=Paf8Protocol::compile(c,932);
+    check(ctl.startRun(ccw),"CCW ordinary");
+    wait(State::Running);
+    fw->advance(ccw.edge(0,1299)+ccw.pulses[0].width);
+    panel.stop->click();wait(State::ConnectedIdle);
+    back(933,1300,1300,true);
     ordinary(935,4);
     auto mark=fw->frames().size();
     fw->shortenNext(0x24);

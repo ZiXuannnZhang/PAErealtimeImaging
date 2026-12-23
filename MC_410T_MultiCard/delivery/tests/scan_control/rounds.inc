@@ -6,10 +6,13 @@ struct Capture {
     HostOutput output;
     SourceCore source;
     int ingress=0;
+    std::function<void()> countHook;
     static AcqConfig setup(){AcqConfig v;v.nCards=2;v.acqTimeNs=512;return v;}
     Capture(QString dir,int logical,int k=1,bool disable=false,double timeout=0,int idle=0):
         base(dir),cfg(setup()),da(0,nullptr,nullptr,cfg),db(1,nullptr,nullptr,cfg),
-        output(32,50,{&da,&db},{&a,&b},nullptr,nullptr,logical,{},timeout,k,disable),
+        output(32,50,{&da,&db},{&a,&b},nullptr,nullptr,logical,[this](const auto& e){
+            if(e.kind==PhysicalRoundEvent::Kind::CountBoundary && countHook) countHook();
+        },timeout,k,disable),
         source({2,128,32,idle},[this](Frame f){output.card(f);},{}) {
         QDir().mkpath(base);
         output.setScanConfig(cfg);
@@ -65,7 +68,7 @@ struct Board {
     void wait(S s){until([&]{return ctl.snapshot().state==s;});}
     Time start(int id,int steps,int hz=1000,bool warm=false) {
         auto c=ControlConfig::makeDefault();
-        c.motor={2,unsigned(steps),true};
+        c.motor={2,unsigned(steps),id!=831};
         c.channels[0]={false,1000,10,100};
         c.channels[7]={false,double(hz),20,100};
         c.switches={true,warm,warm,false,true};
@@ -112,8 +115,15 @@ void rounds() {
     for(auto leaf:QStringList{"037","1000"}) {
         Capture a(root.filePath("S02"+leaf),1,0);
         a.save({leaf});
-        a.send(1,1000000,0);
+        std::promise<void> boundary,release;
+        auto gate=release.get_future().share();
+        a.countHook=[&]{boundary.set_value();checkThat(gate.wait_for(10s)==std::future_status::ready);};
+        auto producer=std::async(std::launch::async,[&]{a.send(1,1000000,0);});
+        checkThat(boundary.get_future().wait_for(5s)==std::future_status::ready);
         a.expect(leaf,"启动参数");
+        checkThat(!a.text(leaf).contains("本圈采集已结算") && !a.a.savedCount());
+        std::cout<<"Count held before terminal enqueue, saved=0 and no settlement\n";
+        release.set_value();producer.get();
         checkThat(!a.text(leaf).contains("最终摘要"));
         a.send(1,1100000,1);
         a.finish();checkThat(scan::drain());

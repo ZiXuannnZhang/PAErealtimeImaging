@@ -412,6 +412,15 @@
                 check(board->status().counts[7]==8002,"actual DAQ");
             }
             check(paimage::scan::drain(10000),"report drain");
+            QDirIterator reports(root.path(),{"*_scandata.md"},QDir::Files,QDirIterator::Subdirectories);
+            int sections=0;
+            while (reports.hasNext()) {
+                QFile f(reports.next());check(f.open(QIODevice::ReadOnly),"scan report read");
+                const auto body=QString::fromUtf8(f.readAll());
+                check(body.contains("选用通道 1-A、1-B"),"saved imaging mask not captured");
+                sections+=body.count("## 最终摘要");
+            }
+            check(sections==2,"two independently settled rounds");
             check(recorder->flush(),"writer evidence flush");
             const QDir out(root.path());QJsonArray files;int confirmed[2]{};
             const auto receiptPath=QDir(recorder->runDirectory()).filePath("events.jsonl");
