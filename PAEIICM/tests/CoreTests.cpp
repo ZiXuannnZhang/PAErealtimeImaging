@@ -338,7 +338,7 @@ void vectorTest()
     // Hand-derived sparse payloads, including zero padding and disabled slots.
     Bytes config(251), aux(13), motion(62);
     config[0] = 0x81;
-    config[1] = 1;
+    config[1] = 0; // CW initial DIR is low
     config[3] = aux[0] = motion[0] = 42;
     config[7] = 2;
     config[11] = 25;
@@ -361,6 +361,18 @@ void vectorTest()
     REQUIRE(p.config == config && p.aux == aux && p.motion == motion);
     REQUIRE(p.pulses[0].period == 25 && p.groupSize == 4 && p.groupGap == 22);
     REQUIRE(p.sequenceEnd == 200 && p.scanDuration == 103);
+    for (bool enabled : {true, false}) for (bool cw : {true, false}) {
+        auto c = golden();
+        c.switches.motor = enabled; c.motor.clockwise = cw;
+        auto other = compile(c, 42);
+        REQUIRE(other.clockwise == (enabled && cw));
+        REQUIRE(other.config[1] == static_cast<uint8_t>(enabled && !cw));
+        if (enabled) {
+            auto expected = config;
+            expected[1] = other.config[1];
+            REQUIRE(other.config == expected && other.motion == motion && other.aux == aux && other.start == p.start);
+        }
+    }
     Rig r;
     r.connect();
     r.start(p);
@@ -608,7 +620,7 @@ void boundaries()
     c.motor.clockwise = false;
     c.channels[7].activeLow = true;
     auto p = compile(c, 1);
-    REQUIRE(p.config[0] == 0x81 && p.config[1] == 0 && p.config[2] == 0x80);
+    REQUIRE(p.config[0] == 0x81 && p.config[1] == 1 && p.config[2] == 0x80);
     c.switches.laser = true;
     c.channels[3] = {false, 400000, .1, 0};
     c.channels[4] = {false, 400000, .1, 1.6};

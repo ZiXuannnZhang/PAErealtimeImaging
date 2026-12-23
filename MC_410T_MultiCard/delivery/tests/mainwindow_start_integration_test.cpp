@@ -1409,6 +1409,69 @@ public:
         std::cout << "PASS listener restart, exact FBP with optional calibration and raw/PNG delivery during GUI pause\n";
     }
 
+    // Keep stop completion deterministic. The checkbox, parameter button,
+    // real dialog Hide callback, stopped/error signals and START handler are production.
+    static void imagingToggleEditor() {
+        check(QCoreApplication::applicationDirPath().endsWith("startup-isolated"),"isolated UI settings");
+        QTemporaryDir temp;
+        check(temp.isValid(),"isolated control settings");
+        qputenv("LOCALAPPDATA",temp.path().toLocal8Bit());
+        {
+            QSettings s(paimageSettingsPath(), QSettings::IniFormat); s.clear();
+            s.beginGroup("RingConfigDialog/Defaults");
+            s.setValue("block",10); s.setValue("totalAlines",4000); s.setValue("fovMm",4.);
+            s.setValue("gridMm",0.1); s.setValue("exactFbpEnabled",true);
+            for (int c=0;c<8;++c) s.setValue(QString("ch%1").arg(c),c<2);
+        }
+        MainWindow w;
+        auto &ctl=*w.m_imagingController; auto *box=w.m_chkRealtimeImaging;
+        w.m_cmbImagingMode->setCurrentIndex(1);
+        widget<QLineEdit>(w,"edtDataTime")->setText("30000");
+        QString why;
+        check(w.prepareRingImaging(why),"prepare valid offline imaging draft");
+        auto setupStop = [&] {
+            { QSignalBlocker guard(box); box->setChecked(true); }
+            w.m_restartRingOnSvcStop=false;
+            ctl.m_svcResourcesActive=true;
+            ctl.m_stopping=true; // hold asynchronous completion as if a child were exiting
+            box->setEnabled(true);
+        };
+        const int starts=ctl.m_testSvcStarts;
+        for (int pass=0;pass<3;++pass) {
+            setupStop(); box->click();
+            check(!box->isChecked()&&!box->isEnabled()&&w.m_btnImagingConfig->isEnabled(),"manual stop waiting");
+            if (!pass) ctl.finishStopSvc();
+            w.m_btnImagingConfig->click();
+            check(w.m_editor && !box->isEnabled(),"real editor locks checkbox");
+            if (pass==1) ctl.finishStopSvc();
+            if(pass==1) w.m_editor->close(); else w.m_editor->reject();
+            check(!w.m_editor && box->isEnabled()==(pass!=2),"editor re-evaluates live stop state");
+            if (pass==2) ctl.finishStopSvc();
+            check(!box->isChecked()&&box->isEnabled()&&ctl.m_testSvcStarts==starts,"idle unlocked without restart");
+        }
+        setupStop(); emit ctl.ringConfigChangedWhileRunning();
+        check(w.m_restartRingOnSvcStop && box->isEnabled(),"auto-restart wait is cancellable");
+        box->click(); ctl.finishStopSvc();
+        check(ctl.m_testSvcStarts==starts && !box->isChecked() && box->isEnabled(),"cancel before finish suppresses restart");
+        setupStop(); emit ctl.ringConfigChangedWhileRunning(); ctl.finishStopSvc();
+        check(ctl.m_testSvcStarts==starts+1 && box->isChecked() && box->isEnabled(),"finish before cancel starts only once");
+        box->click(); waitFor([&]{return !ctl.hasActiveService();},"auto-restart cancelled");
+        check(ctl.m_testSvcStarts==starts+1 && !box->isChecked() && box->isEnabled(),"no follow-on auto-restart");
+        box->click();
+        check(ctl.m_testSvcStarts==starts+2 && box->isChecked() && box->isEnabled(),"new regular START accepted");
+        box->click(); waitFor([&]{return !ctl.hasActiveService();},"new subscription cancelled");
+        // Simulate a release after an error; opening/closing editor cannot override it.
+        ctl.m_svcResourcesActive=true;
+        w.onImagingError("offline release fixture"); w.m_btnImagingConfig->click(); w.m_editor->reject();
+        check(!box->isEnabled(),"error release still pending"); ctl.finishStopSvc();
+        { QSignalBlocker guard(box); box->setChecked(true); }
+        box->click(); // idle controller sends no stopped notification
+        check(box->isEnabled()&&!box->isChecked(),"no future stopped event needed");
+        w.m_btnImagingConfig->click(); w.m_closing=true; w.m_editor->reject();
+        check(!box->isEnabled(),"shutdown cannot reopen checkbox"); w.m_closing=false;
+        std::cout<<"PASS real Qt editor/stop permutations, cancel before/after automatic restart, prepare, release, close\n";
+    }
+
     static void startWithoutAcquisitionConfirmation() {
         const auto group=RoundPolicySettings::groupName()+"/";
         LoopbackCard card;
@@ -2261,6 +2324,10 @@ int main(int argc, char** argv) {
     QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     try {
+        if (app.arguments().contains("--imaging-toggle-editor")) {
+            MainWindowStartIntegrationTest::imagingToggleEditor();
+            return 0;
+        }
         if (app.arguments().contains("--fpga")) {
             MainWindowStartIntegrationTest::fpgaIntegration();
             return 0;

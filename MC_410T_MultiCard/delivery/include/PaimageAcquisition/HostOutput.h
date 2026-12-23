@@ -11,6 +11,7 @@
 #include <memory>
 #include <utility>
 #include "RoundIdentity.h"
+#include "CardRoundDisplay.h"
 namespace paimage {
 // Lifetimes: processors/savers and trace outlive this adapter. Their QThreads
 // remain unstarted; only the recovered two output workers invoke delivery.
@@ -60,6 +61,8 @@ public:
         if(measurementSessionBinder_)
             measurementSessionBinder_(s);
         if(normalizer_)normalizer_->beginSession(s);
+        currentDisplay_ = {}; currentDisplay_.round = {s,0};
+        previousDisplay_ = {};
         if(sourceSaveRequest_) beginCapture(normalizerSnapshot());
         workers_.beginSession(s);
         // Frames queued or in flight for the previous measurement session must
@@ -77,6 +80,9 @@ public:
             }
             return;
         }
+        // A failed STOP retains the live round; a successful one freezes the
+        // visible values before endSession clears the normalizer's current counts.
+        if (captureSession_) frozenDisplay_ = liveDisplayLocked();
         finishCapture(reason);
         captureSession_=0;
         if (normalizer_) normalizer_->endSession();
@@ -142,6 +148,7 @@ public:
         if(normalizer_)normalizer_->setDisableCountBoundary(disable);
     }
     PhysicalRoundNormalizer::Snapshot normalizerSnapshot() const;
+    std::optional<CardRoundDisplaySnapshot> tryCardRoundDisplaySnapshot() const;
     QString captureId() {
         std::lock_guard<std::mutex> lock(normalizationMutex_);
         return captureId_ ? QString::fromStdString(*captureId_) : QString{};
@@ -217,7 +224,9 @@ private:
     std::unique_ptr<PhysicalRoundNormalizer> normalizer_;
     // Serialize boundary notification/binding/reset with source enqueue, not
     // merely the normalizer counters. Observers must never wait on the UI.
-    std::mutex normalizationMutex_;
+    mutable std::mutex normalizationMutex_;
+    CardRoundDisplaySnapshot currentDisplay_, previousDisplay_, frozenDisplay_;
+    CardRoundDisplaySnapshot liveDisplayLocked() const;
     std::uint64_t ringImagingTriggerLimit_ = 0; // frontend only; never changes raw boundaries
     std::uint64_t timeoutSession_ = 0, timeoutGeneration_ = 0;
     struct ActiveAssembly {

@@ -55,7 +55,7 @@ Compiled compile(ControlConfig c, uint32_t id)
     auto &a = out.pulses;
     auto &b = out.config;
     b.resize(251);
-    b[1] = out.clockwise;
+    b[1] = motor1InitialDirHigh(out.hasMotor, out.clockwise);
     put(b, 3, id);
     for (int g : visible)
     {

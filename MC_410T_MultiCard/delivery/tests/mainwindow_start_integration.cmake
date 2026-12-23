@@ -62,6 +62,9 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME mainwindow_imaging_toggle_editor_test COMMAND mainwindow_start_integration_test --imaging-toggle-editor)
+set_tests_properties(mainwindow_imaging_toggle_editor_test PROPERTIES
+    RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
 add_test(NAME fpga_mainwindow_integration_test COMMAND mainwindow_start_integration_test --fpga)
 set_tests_properties(fpga_mainwindow_integration_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 180 ENVIRONMENT "${_startup_environment}")

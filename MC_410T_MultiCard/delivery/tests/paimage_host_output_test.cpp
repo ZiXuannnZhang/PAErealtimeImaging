@@ -260,9 +260,79 @@ void overlapReadback()
     std::cout << "PASS overlap readback: manual/auto x count/timeout x A/B, 2 rounds, 4 channels, "
                  "6+8(+3), registration markers, display, gate, missing prefix card\n";
 }
+// Feed the production assembler, not pre-credited display counters. Two UDP
+// payloads per card-frame let us exercise partial, duplicate and absent data.
+void cardRoundDisplayContract()
+{
+    AcqConfig cfg; cfg.acqTimeNs = 181 * 4;
+    DataProcessor a(0,nullptr,nullptr,cfg,{}), b(1,nullptr,nullptr,cfg,{});
+    FileSaver sa(0), sb(1);
+    HostOutput out(32,50,{&a,&b},{&sa,&sb},nullptr,nullptr,4,{},0.0,1);
+    SourceCore source({2,181,32,0},[&](Frame f){out.card(f);},
+                      [&](auto t,const auto& pair,bool startup){out.sync(t,pair,startup);});
+    source.setAssemblySink([&](auto c, auto s, auto i, auto t, auto q){out.assemblyStarted(c,s,i,t,q);});
+    unsigned ingress = 0; Time now = 1000000;
+    auto begin = [&](unsigned session) {
+        out.beginSession(session); source.prepareStart(session); source.completeStart(true,now);
+        auto s=out.tryCardRoundDisplaySnapshot(); require(s && !s->round.valid(),"new session begins waiting");
+    };
+    auto packet = [&](int card,int seq,int index) {
+        std::vector<std::uint8_t> bytes(index ? 12 : 1444);
+        bytes[0]=std::uint8_t(index); bytes[2]=std::uint8_t(seq); bytes[3]=std::uint8_t(seq>>8);
+        return source.ingest(card,bytes.data(),bytes.size(),++now,++ingress);
+    };
+    auto full = [&](int card,int seq){packet(card,seq,0);packet(card,seq,1);};
+    auto expect = [&](RoundIdentity key,int ca,int cb,int visible,int filtered) {
+        const auto s=out.tryCardRoundDisplaySnapshot();
+        require(s && s->round==key && s->complete[0]==std::uint64_t(ca) &&
+                s->complete[1]==std::uint64_t(cb) && s->visible==std::uint64_t(visible) &&
+                s->filtered==std::uint64_t(filtered),"physical card counts and visible round agree");
+    };
+    begin(77); out.start();
+    for(int q : {65533,65534,65535}) { full(0,q); full(1,q); }
+    packet(0,0,0); require(packet(0,0,0)==Decision::Duplicate,"packet duplicate");
+    full(1,0); packet(0,1,0); // switch closes partial 0; poll closes partial 1
+    now+=100000001; source.poll(now);
+    expect({77,0},3,4,5,1); // last A is partial, 5 visible is NOT A complete
+    require(packet(0,65535,0)==Decision::RecentTrigger,"recent-frame repeat ignored");
+    full(0,2); expect({77,1},1,0,1,1);
+    full(1,1); expect({77,1},1,0,1,1); // old-round B tail must not inflate new B
+    out.endSession(false); full(1,2); expect({77,1},1,1,1,1);
+    source.prepareStop(); source.completeStop(true,now); out.endSession();
+    expect({77,1},1,1,1,1); // partial round retained on STOP
+    out.setConfiguredLogicalTriggersPerRound(1); out.setStartupFilterTriggerCount(0);
+    begin(78); full(0,2); expect({78,0},1,0,1,0);
+    full(1,2); expect({78,0},1,1,1,0); // cached return after N=1 Count boundary
+    out.setDisableCountBoundary(true); out.setPhysicalRoundTimeout(.05);
+    begin(79); full(0,2); full(0,3); full(1,3);
+    expect({79,0},2,1,2,0); // no Count cap
+    require(out.pollPhysicalRoundTimeout(now+60000000),"display timeout");
+    expect({79,0},2,1,2,0);
+    now+=70000000; full(1,4); expect({79,1},0,1,1,0);
+    full(1,2); expect({79,1},0,1,1,0); // classified old B frame after timeout
+    // A real late B delivery still bound to generation 0 after two more
+    // N=1 rounds cannot credit the visible generation or a current-only B.
+    out.setDisableCountBoundary(false); out.setPhysicalRoundTimeout(0);
+    begin(80); for(int q=20;q<=22;++q) full(0,q);
+    expect({80,2},1,0,1,0); full(1,20); expect({80,2},1,0,1,0);
+    full(1,22); expect({80,2},1,1,1,0);
+
+    // Replay one complete A after BOTH the 16 recent card frames and the
+    // normalizer's production decision history have aged out. It is again
+    // a real software delivery, not evidence of another hardware pulse.
+    out.setDisableCountBoundary(true); begin(81);
+    const auto capacity=out.normalizerSnapshot().recentDecisionCacheCapacity;
+    require(capacity>16 && capacity+2<65536,"test fits one sequence wrap");
+    for(std::size_t q=0;q<=capacity;++q) full(0,int(q));
+    expect({81,0},int(capacity+1),0,int(capacity+1),0);
+    full(0,0); expect({81,0},int(capacity+2),0,int(capacity+2),0);
+    out.endSession(); out.stop();
+    std::cout<<"PASS card/round display: partial 3/5, two-card 3/4, K, wrap, repeat, N=1, Count/Timeout tails, no Count cap, STOP and new session\n";
+}
 } // namespace
 
 int main(int argc,char** argv){QCoreApplication app(argc,argv);
+    cardRoundDisplayContract();
     overlapReadback();
     for(int samples:{5000,12500}){
         QTemporaryDir dir(QDir::currentPath()+"/host-output-XXXXXX");require(dir.isValid());

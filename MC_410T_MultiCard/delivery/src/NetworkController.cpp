@@ -772,6 +772,11 @@ bool NetworkController::setFrontendFilterConfig(const frontend_filter::Config& c
     return true;
 }
 
+std::optional<paimage::CardRoundDisplaySnapshot> NetworkController::tryCardRoundDisplaySnapshot() const {
+    if (m_paimage) return m_paimage->output().tryCardRoundDisplaySnapshot();
+    return paimage::CardRoundDisplaySnapshot{};
+}
+
 paimage::PhysicalRoundNormalizer::Snapshot NetworkController::physicalRoundSnapshot() const {
     if (m_paimage)
         return m_paimage->output().normalizerSnapshot();

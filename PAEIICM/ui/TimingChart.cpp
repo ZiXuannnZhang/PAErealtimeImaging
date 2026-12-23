@@ -376,7 +376,12 @@ void TimingChart::paintEvent(QPaintEvent *)
         p.drawText(QRect(18, y, left - 20, rowH / 2), Qt::AlignBottom, name);
         p.setFont(small);
         p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
-        QString sub = dir ? (plan_->clockwise ? "高 · 顺时针" : "低 · 逆时针") : pulse.activeLow ? "低有效" : "高有效";
+        // Preview-only timing plans may have no serialized CONFIG payload.
+        const bool dirHigh = plan_->config.size() > 1
+            ? (plan_->config[1] & 1) != 0
+            : paf8::motor1InitialDirHigh(plan_->hasMotor, plan_->clockwise);
+        QString sub = dir ? QStringLiteral("%1 · %2").arg(dirHigh ? "高" : "低", plan_->clockwise ? "顺时针" : "逆时针")
+                          : pulse.activeLow ? "低有效" : "高有效";
         if (!enabled)
             sub = "未启用";
         sub.prepend(QString("J3-%1  ·  ").arg(dir ? 19 : paf8::pins[g]));
@@ -388,7 +393,7 @@ void TimingChart::paintEvent(QPaintEvent *)
         p.setPen(QPen(line, 1.6));
         if (dir)
         {
-            const int level = plan_->clockwise ? high : low;
+            const int level = dirHigh ? high : low;
             p.drawLine(left, level, right, level);
             continue;
         }

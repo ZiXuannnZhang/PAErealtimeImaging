@@ -103,9 +103,12 @@ MotorParamPanel::MotorParamPanel(paf8::Motor m, std::function<void()> changed,
     direction->setCheckable(true);
     direction->setChecked(m.clockwise);
     auto render = [this, options]() {
-        if (options.sliderDirection)
-            direction->setToolTip(direction->isChecked() ? "当前：顺时针 · DIR 高 (J3-19)" : "当前：逆时针 · DIR 低 (J3-19)");
-        else direction->setText(direction->isChecked() ? "顺时针 · DIR 高 (J3-19)" : "逆时针 · DIR 低 (J3-19)");
+        const bool cw = direction->isChecked();
+        const auto description = QStringLiteral("%1 · DIR %2 (J3-19)")
+            .arg(cw ? QStringLiteral("顺时针") : QStringLiteral("逆时针"),
+                 paf8::motor1InitialDirHigh(true, cw) ? QStringLiteral("高") : QStringLiteral("低"));
+        if (options.sliderDirection) direction->setToolTip(QStringLiteral("当前：") + description);
+        else direction->setText(description);
     };
     render();
     connect(direction, &QAbstractButton::toggled, this, [=] {

@@ -34,14 +34,12 @@ int main(int argc, char** argv)
     stats.recvMbps = 123.45;
     stats.triggerHz = 99.5;
 
-    const CardStatusFormatting::RoundDisplay round{4007, 7};
+    const CardStatusFormatting::RoundDisplay round{true, 4000, 4007, 7};
     const QString text = CardStatusFormatting::text(1, stats, round);
     const QString tooltip = CardStatusFormatting::tooltip(stats, round);
 
-    // A1/A2 常驻栏冻结语义：缺失=triggersPartial，已采集=全局物理轮 distinct
-    // physical trigger 数（含被启动过滤的）。跳号数已移入 tooltip。
-    bool ok = check(text == QStringLiteral("卡1 | 缺失: 3 | 已采集: 4007"),
-                    QStringLiteral("A1 resident status text is 缺失/已采集 only"));
+    bool ok = check(text == QStringLiteral("卡1 | 累计部分: 3 | 本轮完整: 4000"),
+                    QStringLiteral("resident row separates cumulative partial from this card/round complete"));
     ok = check(!text.contains(QStringLiteral("跳号数")),
                QStringLiteral("A1 跳号数 is no longer resident")) && ok;
     ok = check(!text.contains(QStringLiteral("已过滤"))
@@ -68,13 +66,13 @@ int main(int argc, char** argv)
                QStringLiteral("A5 存储队列丢弃 no longer occupies its own line")) && ok;
 
     // A6 其余项逐项仍在，位置不动
-    for (const QString& key : {QStringLiteral("触发完成: 12"), QStringLiteral("处队: 100"),
+    for (const QString& key : {QStringLiteral("本卡累计触发完成: 12"), QStringLiteral("处队: 100"),
                                QStringLiteral("存队: 5"), QStringLiteral("Socket接收: 1000"),
                                QStringLiteral("Processor出队: 900"),
                                QStringLiteral("批边界丢弃: 0"),
                                QStringLiteral("速率: 123.45 Mb/s"),
                                QStringLiteral("触发率: 99.50 Hz"),
-                               QStringLiteral("已过滤: 7")})
+                               QStringLiteral("本轮全局可见: 4007（已过滤: 7）")})
         ok = check(tooltip.contains(key), QStringLiteral("A6 tooltip key: %1").arg(key)) && ok;
     // 13 项 -> 12 项（移入 1、合并 2），行数同步收窄
     ok = check(tooltip.count(QLatin1Char('\n')) == 11,
@@ -84,23 +82,17 @@ int main(int argc, char** argv)
     ok = check(!tooltip.contains(QStringLiteral("不完整触发缺包数")),
                QStringLiteral("tooltip drops misleading partial-only wording")) && ok;
 
-    // current/lastCompleted presentation fallback（boundary 后 current 清零防闪 0；
-    // 新一轮首枚 distinct physical trigger 出现即切回 current）
-    paimage::PhysicalRoundNormalizer::Snapshot afterBoundary;
-    afterBoundary.currentPhysicalDistinctCount = 0;
-    afterBoundary.currentStartupFilteredCount = 0;
-    afterBoundary.lastCompletedPhysicalDistinctCount = 4007;
-    afterBoundary.lastCompletedStartupFilteredCount = 7;
-    const auto fallback = CardStatusFormatting::roundDisplayForUi(afterBoundary);
-    ok = check(fallback.collected == 4007 && fallback.filtered == 7,
-               QStringLiteral("current==0 falls back to lastCompleted")) && ok;
-
-    paimage::PhysicalRoundNormalizer::Snapshot collecting = afterBoundary;
-    collecting.currentPhysicalDistinctCount = 12;
-    collecting.currentStartupFilteredCount = 3;
-    const auto current = CardStatusFormatting::roundDisplayForUi(collecting);
-    ok = check(current.collected == 12 && current.filtered == 3,
-               QStringLiteral("current>0 switches back to current counters")) && ok;
+    paimage::CardRoundDisplaySnapshot snapshot{};
+    ok = check(CardStatusFormatting::text(1, stats, CardStatusFormatting::row(snapshot, 0))
+                   .endsWith(QStringLiteral("本轮完整: --")), QStringLiteral("no classified round")) && ok;
+    snapshot.round = {1, 0}; // Generation zero is a valid round.
+    snapshot.visible = 5; snapshot.filtered = 1;
+    snapshot.complete[0] = 3; snapshot.complete[4] = 4;
+    const auto other = CardStatusFormatting::row(snapshot, 4);
+    ok = check(other.valid && other.complete == 4 && other.visible == 5 && other.filtered == 1
+               && CardStatusFormatting::row(snapshot, 0).complete == 3
+               && !CardStatusFormatting::row(snapshot, MAX_CARDS).valid,
+               QStringLiteral("rows use global card index, no borrowing")) && ok;
 
     // C 系列：通道命名 ↔ 主程序时域/频域信号选项卡命名的逐位对应。
     // 下标 c = cardId*2 + (ch=='B'?1:0)，源头是 ImagingBypass::tryPush 的

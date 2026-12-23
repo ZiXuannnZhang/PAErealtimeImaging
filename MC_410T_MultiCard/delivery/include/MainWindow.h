@@ -85,8 +85,7 @@ public:
     static QString formatWindowTitle(QStringView gitSha, bool trackedDirty = false);
 
     // 逐卡状态栏的稳定文本/tooltip 格式，UI 与无窗口单元测试共用。
-    // round 为全局物理轮次显示态（已采集/已过滤），由 onUpdateStatistics 每个
-    // refresh tick 从 Normalizer snapshot 计算一次后传给每卡格式化。
+    // 本轮完整数按物理卡取；全局可见/过滤与它来自同一轮的快照。
     static QString formatCardStatusText(int cardNumber,
                                         const CardStats::Snapshot& stats,
                                         const CardStatusFormatting::RoundDisplay& round);
@@ -158,7 +157,6 @@ private:
     void submitDirection(bool motor, bool clockwise, bool starting);
     void applyPendingGeometry();
     void resolveStart();
-    bool m_restoreRealtime = false;
 #ifdef MAINWINDOW_START_TEST_SEAM
     friend class MainWindowStartIntegrationTest;
     inline static std::shared_ptr<paf8::SimulatedPaf8Firmware> testFirmware;
@@ -211,6 +209,7 @@ private:
     void setRingImagingStatusText(const QString& status);
     bool imagingConfigLocked() const;
     void syncImagingConfigAccess();
+    void refreshRealtimeToggleAccess();
     QJsonObject ringInputChannels() const;
     QString ringInputWarning() const;
     // targetSourceKind: "explicit_target_ips" 或 "config_ack_discovery"

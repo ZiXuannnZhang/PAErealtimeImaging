@@ -1,5 +1,13 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 当前实机复测：原分支 f1e7fd01 的三个修复（2026-12-23）
+
+分支：`codex/fpga-ui-layout-polish-20261221-212645`。基线 `f1e7fd01e67ffb6c94ac9960810669c18cba9760`，本轮只在此分支本地提交。重新 configure 后，主窗口标题末尾应为新提交的短 SHA；不要运行旧 `f1e7fd01` 包。项目内完整构建凭据放在 `artifacts/build-delivery/<时间>_<8位SHA>/`，外发运行目录为 `D:\zzx\data\realtimeImaging\PAERealtimeImaging_<8位SHA>_20261223\bin\`：打开 `PAimageReceiverDiagnostics_v_1_0_0.exe`。测试/回放工具、文档、日志及校验清单保留在项目侧，不用带到目标机。
+
+1. 用已知物理参照分别选择电机 1 顺/逆：第一段应顺/逆，随后往返照旧；关闭电机不输出有效方向高电平。老预设无需重做，中文方向不变、本次输出电平改变。
+2. 勾选→撤勾，可在服务释放期间/之后编辑合法成像参数。关窗后应能再勾并进入服务就绪；有自动重启等待时撤勾，不应重启。无需重开「开始测量」。
+3. 同轮比较各卡的「本轮完整」、悬停的全局可见/起始过滤、控制器触发及落盘记录；不要把全局可见当成本卡完整。保存原始数据时核对两轮目录与各卡文件，尤其在弱丢包/部分帧时分别记下卡号和轮次。
+
 ## 当前整合发布分支接力：release/fpga-integration-v1.0.0（2026-12-21，UTC+8）
 
 > 分支：`release/fpga-integration-v1.0.0`（采集基线 `fa16bc8` + 控制基线 `PAEIICM v1.1.0` `ada3c53`；已验证源码/BuildIdentity：`b75cd204c27450753dbbdf797b9f77bc51e72714`；未接入 `origin/main`）。完整状态与验证矩阵见 [PROJECT_STATUS.md](PROJECT_STATUS.md)，分支谱系见 [REPOSITORY_BASELINE.md](REPOSITORY_BASELINE.md)，构建与依赖规范见 [BUILD_STANDARD.md](BUILD_STANDARD.md)。

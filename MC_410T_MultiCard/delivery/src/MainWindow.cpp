@@ -1,6 +1,7 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "PaimageAcquisition/BuildIdentity.h"
 #include "MainWindow.h"
+#include <utility>
 #include "FpgaControl/FpgaControlWorkspace.h"
 #include <windows.h>
 #include <dbt.h>
@@ -840,10 +841,11 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_imagingController && m_imagingController->isRingMode())
             m_imagingTimer->stop();
 
-        if (m_restartRingOnSvcStop && !m_closing) {
+        if (std::exchange(m_restartRingOnSvcStop, false) && !m_closing
+            && m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked()) {
             // 运行中修改了环形参数：停止完成后用新参数自动重启，保持实时成像开启
-            m_restartRingOnSvcStop = false;
             if (m_imagingController) m_imagingController->startSvc();
+            refreshRealtimeToggleAccess();
             return;
         }
 
@@ -851,7 +853,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
-            m_chkRealtimeImaging->setEnabled(!m_closing && !m_editor);
+            refreshRealtimeToggleAccess();
         }
         if (m_imagingEnabled && m_imagingController && m_imagingController->isRingMode()) {
             if (wasChecked) suspendRingVideoInput();
@@ -875,6 +877,7 @@ MainWindow::MainWindow(QWidget *parent)
           m_ringReadyFromRound = {};
           if (m_ringAssembler) m_ringAssembler->reset(); }
         m_imagingController->stopSvc();
+        refreshRealtimeToggleAccess();
     });
     connect(m_imagingController, &ImagingController::ringDirectionChanged,
             this, [this](int sectorCcw) {
@@ -904,7 +907,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_chkRealtimeImaging) {
             QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(true);
-            m_chkRealtimeImaging->setEnabled(!m_editor);
+            refreshRealtimeToggleAccess();
             setImagingParamControlsEnabled(false);
         }
         recordDiagnosticAction(QStringLiteral("imaging_service_ready"),
@@ -3160,7 +3163,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 {
                     const QSignalBlocker blocker(m_chkRealtimeImaging);
                     m_chkRealtimeImaging->setChecked(false);
-                    m_chkRealtimeImaging->setEnabled(!m_editor);
+                    refreshRealtimeToggleAccess();
                 }
                 // Validation changed no service or raw source. Restore the
                 // acquisition controls' pre-check policy, not a new guess
@@ -3196,7 +3199,7 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                     m_imagingTimer->start();
                 }
                 m_imagingServiceReady.store(true, std::memory_order_release);
-                if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(!m_editor);
+                refreshRealtimeToggleAccess();
                 onImagingStarted();
                 updateRingImagingStatus();   // 环形模式：服务就绪后先显示“成像中，等待重建数据…”
                 return;
@@ -3205,14 +3208,14 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
                 setRingImagingStatusText(QStringLiteral("环形成像服务准备中…"));
             // A checked box can cancel preparation, never authorize input.
             // Only the controller's matched START ACK raises serviceReady.
-            m_chkRealtimeImaging->setEnabled(!m_editor);
+            refreshRealtimeToggleAccess();
         } else {
             recordDiagnosticAction(QStringLiteral("imaging_start_failed"),
                 {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
             stopRingFeedWorker();
             const QSignalBlocker blocker(m_chkRealtimeImaging);
             m_chkRealtimeImaging->setChecked(false);
-            m_chkRealtimeImaging->setEnabled(!m_editor);
+            refreshRealtimeToggleAccess();
             setImagingParamControlsEnabled(!m_imagingController->hasActiveService());
         }
     } else {
@@ -3224,20 +3227,23 @@ void MainWindow::onRealtimeImagingToggled(bool checked)
         // 取消勾选时清除参数变更的自动重启意图，避免停止过程中服务又自动重启、
         // 导致控件无法恢复（R2 风险）
         m_restartRingOnSvcStop = false;
-        auto conn = std::make_shared<QMetaObject::Connection>();
-        *conn = connect(m_imagingController, &ImagingController::svcStopped,
-                        this, [this, conn]() {
-            disconnect(*conn);
+        auto finished = [this]() {
             recordDiagnosticAction(QStringLiteral("imaging_service_stopped"),
                 {{"monotonicNs", QString::number(paimage::SocketReceiver::now())}});
             m_imagingTimer->stop();
             m_roundUi.clearPreviewRound();
             m_imagingEnabled = false;
             setImagingParamControlsEnabled(true);   // 释放采集参数；成像参数在撤勾时即已解锁
-            if (m_chkRealtimeImaging) m_chkRealtimeImaging->setEnabled(!m_editor);
+            refreshRealtimeToggleAccess();
             onImagingStopped();
-        });
-        m_imagingController->stopSvc();
+        };
+        if (m_imagingController->hasActiveService()) {
+            connect(m_imagingController, &ImagingController::svcStopped, this,
+                    std::move(finished), Qt::SingleShotConnection);
+            m_imagingController->stopSvc();
+        } else {
+            finished();  // An idle controller will not emit a future svcStopped.
+        }
     }
 }
 
@@ -3311,6 +3317,20 @@ void MainWindow::freezeMeasurementConfig(bool frozen)
 bool MainWindow::imagingConfigLocked() const
 {
     return m_chkRealtimeImaging && m_chkRealtimeImaging->isChecked();
+}
+
+void MainWindow::refreshRealtimeToggleAccess()
+{
+    if (!m_chkRealtimeImaging) return;
+    bool enabled = m_imagingController && !m_closing && !m_editor;
+    if (enabled) {
+        const bool checked = m_chkRealtimeImaging->isChecked();
+        if (m_imagingController->isStopping())
+            enabled = checked && m_restartRingOnSvcStop; // Auto-restart remains cancellable.
+        else if (!checked)
+            enabled = !m_imagingController->hasActiveService() || m_imagingController->isRunning();
+    }
+    m_chkRealtimeImaging->setEnabled(enabled);
 }
 
 void MainWindow::syncImagingConfigAccess()
@@ -3756,11 +3776,8 @@ void MainWindow::onUpdateStatistics()
     const double HIGH_RATE_THRESHOLD = 800.0;
     bool anyExceeds = false;
 
-    // 物理轮次显示态（Session B）：每个 refresh tick 最多读取一次 Normalizer
-    // snapshot，按 current/lastCompleted fallback 规则求出 已采集/已过滤，
-    // 再传给每卡格式化（全局轮次数据，各卡行相同是预期行为）。
-    const CardStatusFormatting::RoundDisplay roundDisplay =
-        CardStatusFormatting::roundDisplayForUi(m_netController->physicalRoundSnapshot());
+    // One round-consistent view for all card rows; don't block the GUI on the source.
+    const auto roundSnapshot = m_netController->tryCardRoundDisplaySnapshot();
 
     for (int i = 0; i < CARDS_PER_DISPLAY_GROUP; ++i) {
         int globalCard = firstGlobal + i;
@@ -3777,8 +3794,8 @@ void MainWindow::onUpdateStatistics()
             const auto &s = statsOpt.value();
             if (s.recvMbps > HIGH_RATE_THRESHOLD) anyExceeds = true;
 
-            // 常驻栏只显示 缺失/已采集；跳号数与其余明细一并集中放入 tooltip，
-            // 避免状态栏文本随计数增长而撑宽布局或掩盖关键信息。
+            const auto roundDisplay = roundSnapshot ? CardStatusFormatting::row(*roundSnapshot, globalCard)
+                                                    : CardStatusFormatting::RoundDisplay{};
             m_lblStats[i]->setText(formatCardStatusText(virtualCardNum, s, roundDisplay));
             m_lblStats[i]->setToolTip(formatCardStatusTooltip(s, roundDisplay) + m_observationTooltip);
 
@@ -5501,9 +5518,9 @@ void MainWindow::onImagingError(const QString &error)
     const bool releasing = m_imagingController && m_imagingController->hasActiveService()
                             && !m_imagingController->isRunning();
     if (m_chkRealtimeImaging) {
-        m_chkRealtimeImaging->setEnabled(!m_closing && !releasing && !m_editor);
         QSignalBlocker blocker(m_chkRealtimeImaging);
         m_chkRealtimeImaging->setChecked(false);
+        refreshRealtimeToggleAccess();
     }
     setImagingParamControlsEnabled(!releasing);  // 有活动资源时由 svcStopped 重新开放入口
     if (m_lblImagingStatus) {
@@ -6575,8 +6592,7 @@ void MainWindow::updateVideoStatus()
 void MainWindow::showParameterEditor(QDialog *dialog)
 {
     m_editor = dialog;
-    m_restoreRealtime = m_chkRealtimeImaging->isEnabled();
-    m_chkRealtimeImaging->setEnabled(false);
+    refreshRealtimeToggleAccess();
     syncImagingConfigAccess();
     dialog->installEventFilter(this);
     dialog->setWindowModality(Qt::NonModal);
@@ -6589,7 +6605,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         !event->spontaneous() && m_editor->isHidden()) {
         m_editor = nullptr;
         QTimer::singleShot(0,this,&MainWindow::applyPendingGeometry);
-        m_chkRealtimeImaging->setEnabled(m_restoreRealtime && !m_closing);
+        refreshRealtimeToggleAccess();
         syncImagingConfigAccess();
     }
     return QMainWindow::eventFilter(obj,event);

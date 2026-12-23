@@ -182,6 +182,7 @@ public:
                                  std::uint64_t imagingRevision = 0);
     frontend_filter::Config frontendFilterConfig() const { return m_frontendFilterConfig; }
     paimage::PhysicalRoundNormalizer::Snapshot physicalRoundSnapshot() const;
+    std::optional<paimage::CardRoundDisplaySnapshot> tryCardRoundDisplaySnapshot() const;
     // 重新配置（采集时间改变时传入，无需重建线程）
     void reconfigure(const AcqConfig& config);
 

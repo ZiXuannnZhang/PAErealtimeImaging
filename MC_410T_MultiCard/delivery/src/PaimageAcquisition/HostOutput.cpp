@@ -40,6 +40,15 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
     if(logicalTriggersPerRound){
         normalizer_=std::make_unique<PhysicalRoundNormalizer>(logicalTriggersPerRound,
             [this, observer=std::move(normalizerObserver)](const PhysicalRoundEvent& event) {
+                if (captureSession_ && event.measurementSession == captureSession_ &&
+                    (event.kind == PhysicalRoundEvent::Kind::CountBoundary ||
+                     event.kind == PhysicalRoundEvent::Kind::TimeoutBoundary)) {
+                    // classify may notify the boundary BEFORE returning the last
+                    // card in the old round. Keep both keys for that return.
+                    previousDisplay_ = currentDisplay_;
+                    currentDisplay_ = {};
+                    currentDisplay_.round = {event.measurementSession, event.roundGeneration};
+                }
                 if(event.kind==PhysicalRoundEvent::Kind::TimeoutBoundary){
                     timeoutSession_=event.measurementSession;
                     timeoutGeneration_=event.roundGeneration;
@@ -457,6 +466,28 @@ void HostOutput::pushSaveFrame(const Frame& frame, const PhysicalRoundClassifica
     }
 }
 
+CardRoundDisplaySnapshot HostOutput::liveDisplayLocked() const
+{
+    if (!normalizer_) return {};
+    auto n = normalizer_->snapshot();
+    if (n.measurementSession != captureSession_) return {};
+    const bool current = n.currentPhysicalDistinctCount != 0;
+    if (!current && (!n.roundGeneration || !n.lastCompletedPhysicalDistinctCount)) return {};
+    const RoundIdentity key{n.measurementSession, n.roundGeneration - (current ? 0 : 1)};
+    auto result = current ? currentDisplay_ : previousDisplay_;
+    if (result.round != key) return {};
+    result.visible = current ? n.currentPhysicalDistinctCount : n.lastCompletedPhysicalDistinctCount;
+    result.filtered = current ? n.currentStartupFilteredCount : n.lastCompletedStartupFilteredCount;
+    return result;
+}
+
+std::optional<CardRoundDisplaySnapshot> HostOutput::tryCardRoundDisplaySnapshot() const
+{
+    std::unique_lock<std::mutex> lock(normalizationMutex_, std::try_to_lock);
+    if (!lock) return std::nullopt;
+    return captureSession_ ? liveDisplayLocked() : frozenDisplay_;
+}
+
 bool HostOutput::pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<Time>* cardWatermarks, Time now)
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
@@ -526,6 +557,13 @@ void HostOutput::card(Frame f){
                 classification=normalizer_->classify(f->measurementSession,f->trigger,
                                                     observed,ringImagingTriggerLimit_);
             }
+        }
+        if (f->complete && captureSession_ && f->measurementSession == captureSession_
+            && classification.measurementSession == captureSession_ && f->card >= 0 && f->card < MAX_CARDS) {
+            const RoundIdentity key{classification.measurementSession, classification.roundGeneration};
+            auto *slot = key == currentDisplay_.round ? &currentDisplay_
+                       : key == previousDisplay_.round ? &previousDisplay_ : nullptr;
+            if (slot) ++slot->complete[f->card]; // Includes cached cards and complete startup controls.
         }
         converter_.tagNormalization(f,classification);
         if (imageEdgeSink_ && classification.newDistinct &&

@@ -1,5 +1,9 @@
 # PAERealtimeImaging
 
+## 本地实机候选：FPGA 方向、成像开关和逐卡计数（2026-12-23）
+
+当前工作分支 `codex/fpga-ui-layout-polish-20261221-212645`，从已做现场测试的 `f1e7fd01` 继续。电机 1 的首段方向改为**顺时针低、逆时针高**；原先保存的中文方向不变，发出的 DIR 电平会改变。参数窗关闭后，成像开关按当时服务状态恢复；采集卡状态栏显示**该卡本轮完整帧**，不再把全卡可见触发数当成本卡已采集数。软件回归、包身份和实机复测要点见 [PROJECT_STATUS](PROJECT_STATUS.md) 与 [HANDOFF](HANDOFF.md)。
+
 ## 整合发布分支：release/fpga-integration-v1.0.0（2026-12-21，UTC+8）
 
 分支：`release/fpga-integration-v1.0.0`（从采集基线 `fa16bc8` 分出并合入 `PAEIICM v1.1.0` `ada3c53`，未接入 `origin/main`）。在采集主程序 `MC_410T_MultiCard/delivery` 中通过单源纯 C++17 库 `PAEIICM/core`（`paf8_core`，零 Qt 依赖）集成独立四区 FPGA 控制面板、`PAF8 v6.8` 串口控制、首触发同步方向绑定与会话级触发计数观察，并自本分支起引入单源版本号管理（`v1.0.0` → 主程序 `PAimageReceiverDiagnostics_v_1_0_0.exe`、标题栏 `光声内窥实时成像系统 v1.0.0-<7位SHA>`，配置文件保持无版本号继承）。已验证源码 / BuildIdentity 为 `b75cd204c27450753dbbdf797b9f77bc51e72714`；完整验证结果与实机边界见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [HANDOFF.md](HANDOFF.md)。

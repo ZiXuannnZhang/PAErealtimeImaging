@@ -13,6 +13,8 @@ struct Status
     std::array<uint32_t, 8> counts{};
 };
 constexpr uint32_t kClockHz = 50000000, kTicksPerUs = 50;
+// Motor 1 initial DIR pin, not operator direction or STEP active polarity.
+constexpr bool motor1InitialDirHigh(bool enabled, bool clockwise) noexcept { return enabled && !clockwise; }
 struct Pulse
 {
     uint32_t period = 0, width = 0, count = 0;
