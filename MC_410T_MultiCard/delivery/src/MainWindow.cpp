@@ -2421,6 +2421,15 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
                     updateRingImagingStatus();
             }, Qt::QueuedConnection);
         });
+    m_scanImageMask=m_ringConfigDialog ? m_ringConfigDialog->acceptedChannelMask() : 0;
+    m_netController->scanImaging=[this,mode=m_directionMode,inverted=m_directionInverted](paimage::RoundIdentity id) {
+        const auto bound=m_ringRoundDirection.find(id);
+        return QString("成像 %1，选用通道 %2，方向 %3，来源 %4，反向映射 %5")
+            .arg(m_imagingServiceReady.load() && m_measurementRingImagingAvailable.load() ? "开":"关")
+            .arg(ChannelNaming::maskNames(m_scanImageMask.load()))
+            .arg(!bound?"unknown":bound->sectorCcw?"顺时针":"逆时针")
+            .arg(mode==1?"内置 FPGA":mode==2?"外部文件":"手动").arg(inverted);
+    };
     m_netController->setPhysicalRoundBoundarySink(
         [this, edges=videoEdges, source = m_netController](const paimage::PhysicalRoundEvent& event) {
             if (event.roundGeneration && (event.kind==paimage::PhysicalRoundEvent::Kind::CountBoundary ||
@@ -3281,6 +3290,7 @@ bool MainWindow::prepareRingImaging(QString& error)
     }
     m_ringImageFrontend = filter;
     const auto& image = m_imagingController->ringConfig();
+    m_scanImageMask=ChannelNaming::selectionMask(image.enabledChannels);
     const auto recon = ringLogicalTriggersPerRound(image.alinesPerFrame, image.enabledChannelCount);
     const auto skip = m_imagingController->ringScanOverlapAlines() / image.enabledChannelCount;
     const paimage::RingRoundDirection::Window window{std::uint64_t(skip), std::uint64_t(recon), revision};
@@ -4801,6 +4811,14 @@ void MainWindow::finishWindowClose()
         return;
     }
     if (m_ringVideoClosePending) return;
+    if (!paimage::scan::drained()) {
+        if (!m_scanDrainTimer.isValid()) m_scanDrainTimer.start();
+        if (m_scanDrainTimer.elapsed()<5000) {
+            QTimer::singleShot(25,this,&MainWindow::finishWindowClose);
+            return;
+        }
+        paimage::scan::noteTimeout();
+    }
     m_closeReady = true;
     QApplication::quit();
 }

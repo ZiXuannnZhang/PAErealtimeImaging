@@ -242,6 +242,7 @@ bool NetworkController::createPaimageBackend(QString& error){
         // Reinstall on every backend generation, including a sample-depth change.
         m_paimage->output().setRingImagingTriggerLimit(m_ringImagingTriggerLimit);
         m_paimage->output().setImageEdgeSink(m_imageEdgeSink);
+        m_paimage->output().scanImaging=scanImaging;
         m_paimage->output().setSaveSessionResolver(
             [this](std::uint64_t measurementSession, std::uint64_t roundGeneration) {
                 return resolveAutoSaveRound(measurementSession, roundGeneration);
@@ -707,9 +708,18 @@ void NetworkController::applyPaimageSaveRequest(bool resume)
                 .arg(phase,status).arg(t.admitted).arg(t.confirmed).arg(t.queueFull).arg(t.fragments));
         }
     };
-    m_paimageSaveGeneration = resume ? m_paimage->output().resumeSaving(resultSink, healthSink, audit)
+    paimage::scan::Request report;
+    report.request=request;
+    report.dir=m_paimageSaveDir;
+    report.suffix=m_paimageSaveSuffix;
+    report.count=m_paimageSaveCount;
+    if (intent.automatic) {
+        report.automatic=intent.autoSaveRequestId;
+        report.resolve=m_autoSaveCoordinator.scanResolver();
+    }
+    m_paimageSaveGeneration = resume ? m_paimage->output().resumeSaving(resultSink, healthSink, audit, report)
         : m_paimage->output().startSaving(m_paimageSaveDir, m_paimageSaveCount, m_paimageSaveSuffix,
-              m_autoSaveCoordinator.directoryResolver(), resultSink, healthSink, audit, activate);
+              m_autoSaveCoordinator.directoryResolver(), resultSink, healthSink, audit, activate, report);
     m_paimageSaveAppliedLogged = false;
 }
 
@@ -816,6 +826,7 @@ bool NetworkController::startPaimageMeasurement(){
     }
     const auto id = m_pendingMeasurementSessionId.isEmpty()
         ? newMeasurementSessionId() : std::exchange(m_pendingMeasurementSessionId, {});
+    m_paimage->output().setScanConfig(m_config);
     m_activeAcquisitionSource = AcquisitionSourceContract{m_measurementSessionToken, m_config};
     auto& output = m_paimage->output();
     const auto plan = output.normalizerSnapshot().policy;

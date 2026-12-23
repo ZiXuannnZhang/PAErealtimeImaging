@@ -1,5 +1,6 @@
 #pragma once
 #include "SerialTransport.h"
+#include "ScanRun.h"
 #include <condition_variable>
 #include <memory>
 #include <optional>
@@ -40,6 +41,10 @@ struct ControllerSnapshot
     uint64_t plannedSequenceEnd = 0;
     std::array<uint8_t, 8> plannedActive{};
     std::array<uint32_t, 8> plannedCounts{};
+    uint32_t remaining = 0;
+    std::optional<Status> returnPreflight;
+    Bytes returnPreflightRaw;
+    bool returning = false, returnClockwise = false;
     Bytes raw;
 };
 class FpgaController
@@ -50,6 +55,7 @@ class FpgaController
     bool connectAsync(std::string port);
     void setBuzzerAlertOnly(bool);
     bool startRun(Compiled);
+    bool returnMotor();
     bool stopRun(StopIntent intent = StopIntent::KeepConnected, std::string port = {});
     bool resetConfirmed();
     ControllerSnapshot snapshot();
@@ -73,7 +79,15 @@ class FpgaController
         revision_.store(++view.revision, std::memory_order_release);
     }
     void clearRun();
-    Compiled plan;
+    bool submit(Compiled, bool);
+    void finishMotion(const Status*);
+    void observeCounts(const Status&);
+    Compiled plan, original;
+    std::shared_ptr<ScanRun> scan;
+    uint64_t motionConnection=0, motionOp=0;
+    uint32_t lastId=0, lastSteps=0, target=0;
+    std::array<uint32_t,8> observed{};
+    std::array<bool,8> invalid{};
     StopIntent intent{};
     bool quit = false, opened = false, startAttempted_ = false, temporary = false, cancelConnect = false;
     bool allowFinalPublish_ = false, stoppingStart_ = false;

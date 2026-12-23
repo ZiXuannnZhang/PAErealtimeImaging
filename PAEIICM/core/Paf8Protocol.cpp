@@ -46,6 +46,7 @@ Compiled compile(ControlConfig c, uint32_t id)
     auto P = c.motor.stepsPerCycle, N = c.motor.totalSteps;
     require(P, "每周期 STEP 数须 ≥ 1");
     Compiled out;
+    out.settings = c;
     out.runId = id;
     out.groupSize = P;
     out.hasMotor = sw.motor;

@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "PaimageAcquisition/HostOutput.h"
 #include "AcqConfig.h"
+#include "PaimageAcquisition/ScanJournal.h"
 #include "PaimageAcquisition/AutoSaveRoundCoordinator.h"
 #include "PaimageAcquisition/SocketReceiver.h"
 #include <QDateTime>
@@ -34,6 +35,7 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
         [this](auto r,Frame f){observe(f,5,std::uint8_t(r));}),
      frontendImagingGateClosedSink_(std::move(frontendImagingGateClosedSink)) {
     if(processors_.size()!=savers_.size())throw std::invalid_argument("host card mapping");
+    scan_.listener=QUuid::createUuid().toString(QUuid::WithoutBraces);
     activeAssemblies_.resize(processors_.size());
     auditCards_.resize(savers_.size());
     tails_.resize(processors_.size());cardSaveRounds_.resize(processors_.size());
@@ -68,6 +70,20 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
                     event.roundGeneration && saveSessionResolver_
                     ? saveSessionResolver_(event.measurementSession, event.roundGeneration - 1) : 0;
                 if (observer) observer(event);
+                using K=PhysicalRoundEvent::Kind;
+                if (event.kind==K::RoundStarted) {
+                    scan_.policy=event.policy;
+                    if (scanImaging) scan_.imaging=scanImaging({event.measurementSession,event.roundGeneration});
+                    scan_.runs.clear();
+                    scan_.starts.clear();
+                    scan_.cacheSpan=preBoundarySnapshot_.recentDecisionCacheCapacity;
+                    scan_.visible=scan_.filtered=0;
+                    if (sourceSaveRequest_ && captureId_)
+                        scan_.open(captureSession_,event.roundGeneration,QString::fromStdString(*captureId_),int(savers_.size()));
+                } else if (event.kind==K::TimeoutBoundary && event.roundGeneration) {
+                    scan_.close(event.roundGeneration-1,event.lastCompletedPhysicalDistinctCount,
+                                event.lastCompletedStartupFilteredCount,"Timeout");
+                }
                 if (canFail && saveBoundaryFaulted_()) failSaveBoundary(event, oldGeneration);
                 else if (event.kind==PhysicalRoundEvent::Kind::CountBoundary &&
                          !failedBoundary_ && sourceSaveRequest_) countBoundary(event);
@@ -107,7 +123,7 @@ void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t in
                                 std::optional<std::uint16_t> trigger){
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     if(card<0 || static_cast<std::size_t>(card)>=activeAssemblies_.size())return;
-    auto& a=activeAssemblies_[card];a={session,ingress,first,{},trigger};
+    auto& a=activeAssemblies_[card];a={session,ingress,first,{},trigger,std::atomic_load(&paf8::currentScan)};
     if(normalizer_){const auto s=normalizer_->snapshot();
         if(s.measurementSession==session && s.currentPhysicalDistinctCount)
             a.round={session,s.roundGeneration};}
@@ -115,6 +131,10 @@ void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t in
 void HostOutput::beginCapture(const PhysicalRoundNormalizer::Snapshot& s)
 {
     if (!captureSession_ || !normalizer_ || !sourceSaveRequest_) return;
+    scan_.section=QUuid::createUuid().toString(QUuid::WithoutBraces);
+    scan_.request=sourceSaveRequest_->report;
+    if (s.currentPhysicalDistinctCount)
+        scan_.open(captureSession_,s.roundGeneration,QString::fromStdString(*captureId_),int(savers_.size()));
     for (int c=0;c<int(auditCards_.size());++c) {
         auto& slot=auditCards_[c];
         slot={};
@@ -133,6 +153,11 @@ void HostOutput::finishCapture(const char* reason)
 {
     // An expired failed tail can release deferred stop/restart controls.
     // Queue them only after fencing the old capture.
+    if (normalizer_ && captureSession_) {
+        const auto s=normalizer_->snapshot();
+        if (s.currentPhysicalDistinctCount)
+            scan_.close(s.roundGeneration,s.currentPhysicalDistinctCount,s.currentStartupFilteredCount,reason);
+    }
     auto controls=std::move(deferredSaveControls_);
     deferredSaveControls_.clear();
     cancelTailState(true);
@@ -148,7 +173,27 @@ void HostOutput::finishCapture(const char* reason)
         }
         auto scope=slot.scope;
         const auto interruptions=slot.interruptions;
-        workers_.enqueueSaveBarrier([this,scope,interruptions,reason,c] {
+        // No source row in this section: prove zero only behind this card's FIFO fence.
+        std::shared_ptr<scan::Record> empty;
+        RawSaveReceipt zero;
+        if (normalizer_) {
+            auto snap=normalizer_->snapshot();
+            auto it=scan_.records.find(snap.roundGeneration);
+            RoundIdentity id{captureSession_,snap.roundGeneration};
+            if (it!=scan_.records.end() && snap.currentPhysicalDistinctCount &&
+                (!slot.sealed.valid() || slot.sealed<id)) {
+                empty=it->second;
+                zero.round=id;
+                zero.card=c;
+                zero.capture=captureId_;
+                zero.kind=RowKind::Official;
+                zero.eventId=++scanEvent_;
+                zero.totals.partial=true;
+                if (c<MAX_CARDS) zero.complete=currentDisplay_.complete[c];
+            }
+        }
+        workers_.enqueueSaveBarrier([this,scope,interruptions,reason,c,empty,zero] {
+            if (empty) scan::deliver(empty,zero);
             auto& totals=scope->completed;
             totals.add(scope->empty);
             totals.interrupted+=interruptions;
@@ -157,6 +202,7 @@ void HostOutput::finishCapture(const char* reason)
         });
         slot={};
     }
+    scan_.fence();
     for (auto& apply:controls) apply();
 }
 
@@ -189,6 +235,13 @@ RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id,const PhysicalRoundPolic
 
 void HostOutput::observeSourceGap(const Observation& o)
 {
+    if (o.decision==Decision::StartupIdleClear || o.decision==Decision::StartupActiveDiscard ||
+        o.decision==Decision::StartupOverflowDiscard || o.decision==Decision::StartFenceFailedDiscard ||
+        o.decision==Decision::StartFenceResetDiscard || o.decision==Decision::StopBufferedDiscard) {
+        std::lock_guard<std::mutex> lock(normalizationMutex_);
+        if (o.card>=0 && o.card<int(activeAssemblies_.size()) && activeAssemblies_[o.card].ingress==o.firstIngressId)
+            activeAssemblies_[o.card].scanRun.reset();
+    }
     if (o.decision!=Decision::TriggerGap && o.decision!=Decision::StopTruncated &&
         o.decision!=Decision::StopBufferedDiscard && o.decision!=Decision::StartupOverflow &&
         o.decision!=Decision::StartFenceOverflow && o.decision!=Decision::StartFenceStopDiscard &&
@@ -250,13 +303,22 @@ void HostOutput::sealCard(int card,RoundIdentity round,const PhysicalRoundPolicy
 }
 void HostOutput::queueSeal(int card,RoundIdentity round,RawAuditPtr row)
 {
+    row->eventId=++scanEvent_;
+    auto display=round==currentDisplay_.round ? &currentDisplay_ :
+                 round==previousDisplay_.round ? &previousDisplay_ : nullptr;
+    if (display && card<MAX_CARDS) row->complete=display->complete[card];
+    const auto it=scan_.records.find(round.roundGeneration);
+    if (it!=scan_.records.end())
+        row->report=[record=it->second](const auto& r){scan::deliver(record,r);};
     if (!row->totals.admitted) {
         // Under a blocked writer, an endless succession of fully rejected
         // short rounds must not create an unbounded secondary control FIFO.
         // No write for this row can still be in flight.
         if (row->totals.gap()) row->warn("no_admission");
         row->scope->empty.add(row->totals);
-        row->scope->publish({round,card,row->scope->capture,row->totals,"round",{}});
+        auto receipt=row->receipt("round");
+        if (row->report) row->report(receipt);
+        row->scope->publish(receipt);
         return;
     }
     workers_.enqueueSaveBarrier([this,card,round,row=std::move(row)] {
@@ -564,6 +626,19 @@ void HostOutput::card(Frame f){
             auto *slot = key == currentDisplay_.round ? &currentDisplay_
                        : key == previousDisplay_.round ? &previousDisplay_ : nullptr;
             if (slot) ++slot->complete[f->card]; // Includes cached cards and complete startup controls.
+        }
+        if (classification.newDistinct && captureSession_==classification.measurementSession) {
+            Time earliest=f->first;
+            auto run=std::atomic_load(&paf8::currentScan);
+            for (const auto& a:activeAssemblies_)
+                if (a.session==captureSession_ && a.ingress && a.trigger && *a.trigger==f->trigger)
+                    if (a.first<=earliest) { earliest=a.first; run=a.scanRun; }
+            scan_.trigger(classification.roundGeneration,earliest,classification.logicalTriggerIndex<0,run);
+            if (classification.roundComplete) {
+                const auto end=normalizer_->snapshot();
+                scan_.close(classification.roundGeneration,end.lastCompletedPhysicalDistinctCount,
+                            end.lastCompletedStartupFilteredCount,"Count");
+            }
         }
         converter_.tagNormalization(f,classification);
         if (imageEdgeSink_ && classification.newDistinct &&
@@ -917,7 +992,11 @@ std::uint64_t HostOutput::configureSaving(std::shared_ptr<SaveRequest> request,
             },generation);
             return;
         }
-        if (sourceSaveRequest_) beginCapture(snapshot);
+        if (sourceSaveRequest_) {
+            if (!sourceSaveRequest_->report.resolve)
+                scan_.manual=scan::target(sourceSaveRequest_->report.dir);
+            beginCapture(snapshot);
+        }
         workers_.configureSaving(bool(sourceSaveRequest_), std::move(apply), generation);
     };
     if (waitingForFailedBoundary()) deferredSaveControls_.push_back(std::move(control));
@@ -973,11 +1052,13 @@ void HostOutput::settleSaveRequest(bool reconfigure)
 std::uint64_t HostOutput::startSaving(const QString& dir, int count, const QString& suffix,
                                      std::function<QString(std::uint64_t)> directoryFor,
                                      SaveResultSink settled, SaveHealthSink health,
-                                     RawSaveSink audit, Activate activate)
+                                     RawSaveSink audit, Activate activate, scan::Request report)
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     auto request = std::make_shared<SaveRequest>(savers_.size(), std::move(settled), std::move(health));
     request->audit=std::move(audit);
+    report.dir=dir; report.suffix=suffix; report.count=count;
+    request->report=std::move(report);
     request->activate=std::move(activate);
     return configureSaving(request, [this, request, dir, count, suffix,
                                       directoryFor = std::move(directoryFor)] {
@@ -994,11 +1075,12 @@ std::uint64_t HostOutput::stopSaving()
     return configureSaving({}, [this] { settleSaveRequest(false); });
 }
 
-std::uint64_t HostOutput::resumeSaving(SaveResultSink settled, SaveHealthSink health, RawSaveSink audit)
+std::uint64_t HostOutput::resumeSaving(SaveResultSink settled, SaveHealthSink health, RawSaveSink audit, scan::Request report)
 {
     std::lock_guard<std::mutex> lock(normalizationMutex_);
     auto request = std::make_shared<SaveRequest>(savers_.size(), std::move(settled), std::move(health));
     request->audit=std::move(audit);
+    request->report=std::move(report);
     return configureSaving(request, [this, request] {
         applySaveRequest(request, [](FileSaver& saver) { saver.resumeAfterSourceRestart(); });
     });

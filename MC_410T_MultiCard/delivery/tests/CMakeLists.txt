@@ -411,6 +411,7 @@ if(WIN32)
     add_subdirectory(paimage_core)
     target_sources(network_diagnostics_test PRIVATE
         ../src/PaimageAcquisition/HostOutput.cpp
+        ../src/PaimageAcquisition/ScanReport.cpp
         ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
         ../src/PaimageAcquisition/Backend.cpp
         ../src/PaimageAcquisition/NetworkControllerPaimage.cpp)
@@ -453,6 +454,7 @@ if(WIN32)
         ../src/PaimageAcquisition/AutoSaveRoundCoordinator.cpp
         ../src/RingBlockAssembler.cpp
         ../src/PaimageAcquisition/HostOutput.cpp
+        ../src/PaimageAcquisition/ScanReport.cpp
         ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
         ../src/PaimageAcquisition/Backend.cpp
         ../src/DataProcessor.cpp ../include/DataProcessor.h
@@ -465,6 +467,7 @@ if(WIN32)
     add_test(NAME paimage_host_output_test COMMAND paimage_host_output_test)
     add_executable(filesaver_round_boundary_test filesaver_round_boundary_test.cpp
         ../src/PaimageAcquisition/HostOutput.cpp
+        ../src/PaimageAcquisition/ScanReport.cpp
         ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
         ../src/PaimageAcquisition/Backend.cpp
         ../src/DataProcessor.cpp ../include/DataProcessor.h
@@ -504,6 +507,7 @@ if(WIN32)
         ../src/PaimageAcquisition/AutoSaveRoundCoordinator.cpp
         ../include/PaimageAcquisition/AutoSaveRoundCoordinator.h
         ../src/PaimageAcquisition/HostOutput.cpp
+        ../src/PaimageAcquisition/ScanReport.cpp
         ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
         ../src/DataProcessor.cpp ../include/DataProcessor.h
         ../src/FrontendPreprocessor.cpp ../include/FrontendPreprocessor.h ../src/FrontendFilter.cpp ../include/FrontendFilter.h

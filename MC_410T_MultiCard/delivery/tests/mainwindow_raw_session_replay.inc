@@ -57,6 +57,10 @@
         std::unique_ptr<LoopbackCard> second;
         if(two) second=std::make_unique<LoopbackCard>("127.0.0.3");
         LoopbackCard* cards[]={&first,second.get()};
+        if (args.contains("--scan-board")) {
+            MainWindow::testFirmware=std::make_shared<paf8::SimulatedPaf8Firmware>();
+            MainWindow::testFirmware->minorVersion=8;
+        }
         MainWindow w;
 #ifdef MAINWINDOW_START_TEST_SEAM
         if (args.contains("--fpga-faults")) {
@@ -355,6 +359,20 @@
                 if (!armed.load() || paused.exchange(true)) return;
                 QElapsedTimer timer;timer.start();while(!release.load() && timer.elapsed()<4000) QThread::msleep(1);
             },Qt::DirectConnection);
+            auto& ctl=w.m_fpga->bridge.controller;
+            auto board=MainWindow::testFirmware;
+            if (args.contains("--scan-board")) {
+                check(ctl.connectAsync("SIM"),"open board");
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::ConnectedIdle;},"connected");
+                auto c=paf8::ControlConfig::makeDefault();
+                c.motor={2,8002,true};
+                c.channels[0]={false,1000,10,100};
+                c.channels[7]={false,2000,20,100};
+                c.switches={true,false,false,false,true};
+                check(ctl.startRun(paf8::Paf8Protocol::compile(c,810)),"scan start");
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::Running;},"scan running");
+                pump(2);
+            }
             prefix(next);
             const int firstN=timeoutOnly?10:logical;
             for (int i=0;i<firstN;++i) emitTrigger(next++,true,missing && i==3,i==firstN-1,i==2);
@@ -362,6 +380,24 @@
             enter(session,1);prefix(next);armed=true;
             for(int i=0;i<6;++i) emitTrigger(next++,true);
             waitFor([&]{return paused.load();},"real save lane held on rollover");
+            if (args.contains("--scan-board") && args.contains("--control-first")) {
+                board->advance(300000000);
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::ConnectedIdle;},"early DONE");
+                w.m_fpga->refresh();
+                w.m_fpga->returnMotor_->click();
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::Running;},"early return");
+                board->advance(300000000);
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::ConnectedIdle;},"return DONE");
+                check(board->status().counts[0]==8002 && !board->status().counts[7] &&
+                      !cards[0]->commandAvailable() && !cards[1]->commandAvailable(),"return isolation");
+                auto count=board->frames().size();
+                auto plan=paf8::Paf8Protocol::compile(paf8::ControlConfig::makeDefault(),812);
+                check(ctl.startRun(plan),"next ordinary");
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::Running;},"next START");
+                ctl.stopRun();waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::ConnectedIdle;},"next STOP");
+                std::cout<<"R06 tail held return STEP=8002 DAQ=0 next=812 frames before next="<<count<<"\n";
+                for(auto& frame:board->frames()) std::cout<<"TX "<<QByteArray(reinterpret_cast<const char*>(frame.data()),frame.size()).toHex().toStdString()<<"\n";
+            }
             const auto backlog=net.getCardStats(0);
             check(backlog && backlog->saveQueueDepth>0,"tagged tail queued behind writer before STOP");
             // A partial trigger on the receiving side of the fence is not a complete A/B pair.
@@ -369,6 +405,13 @@
             std::thread unblock([&]{QThread::msleep(120); release=true;});
             stops.append(stopRaw(false));unblock.join();QObject::disconnect(conn);
             w.onStartListenClicked();waitFor([&]{return !w.m_netController;},"writers finish before final oracle");
+            if (args.contains("--scan-board") && !args.contains("--control-first")) {
+                check(ctl.snapshot().state==paf8::ControllerState::Running,"no forced stop");
+                board->advance(300000000);
+                waitFor([&]{return ctl.snapshot().state==paf8::ControllerState::ConnectedIdle;},"board done");
+                check(board->status().counts[7]==8002,"actual DAQ");
+            }
+            check(paimage::scan::drain(10000),"report drain");
             check(recorder->flush(),"writer evidence flush");
             const QDir out(root.path());QJsonArray files;int confirmed[2]{};
             const auto receiptPath=QDir(recorder->runDirectory()).filePath("events.jsonl");

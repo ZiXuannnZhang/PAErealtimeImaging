@@ -38,6 +38,7 @@ class SerialTransport
 {
   public:
     virtual ~SerialTransport() = default;
+    virtual void beforeStart() {}
     virtual void open(const std::string &port) = 0;
     virtual void close() = 0;
     virtual Bytes exchange(const Bytes &frame, const std::atomic<bool> &cancel) = 0;

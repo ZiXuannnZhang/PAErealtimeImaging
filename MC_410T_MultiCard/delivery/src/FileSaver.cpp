@@ -569,6 +569,8 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         if (m_writeAudit) {
             ++m_writeAudit->totals.confirmed;
             ++m_writeAudit->totals.fragments;
+            m_writeAudit->paths.push_back(late.generateFileName("A").toStdString());
+            m_writeAudit->paths.push_back(late.generateFileName("B").toStdString());
             if (m_writeAudit->firstFragment.empty())
                 m_writeAudit->firstFragment=late.generateFileName("A").toStdString();
         }
@@ -729,6 +731,10 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
         return false;
     }
 
+    if (m_writeAudit && !m_currentFileTriggers) {
+        m_writeAudit->paths.push_back(m_fileChannelA->fileName().toStdString());
+        m_writeAudit->paths.push_back(m_fileChannelB->fileName().toStdString());
+    }
     if (!m_accumTriggers) m_accumAudit=m_writeAudit;
     ++m_accumTriggers;
     if (m_sourceBits != 0 && m_currentFileTriggers == 0 && group->captureId && logical && identity.valid())

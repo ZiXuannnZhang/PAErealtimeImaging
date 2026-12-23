@@ -5,6 +5,7 @@
 #include <QTextEdit>
 #include "MainWindow.h"
 #include "FpgaControl/FpgaControlWorkspace.h"
+#include <QFormLayout>
 #include <QToolButton>
 #include <QFontDatabase>
 #include <QMouseEvent>
@@ -1814,6 +1815,7 @@ public:
 
 #include "mainwindow_raw_session_replay.inc"
 #include "fpga_mainwindow_integration.inc"
+#include "scan_return.inc"
 
     static void run() {
         const QString sha = QStringLiteral("60ee19fc78570a2f0dda88c60acd63ec5693ef93");
@@ -2421,6 +2423,9 @@ int main(int argc, char** argv) {
         if (app.arguments().contains("--imaging-toggle-editor")) {
             MainWindowStartIntegrationTest::imagingToggleEditor();
             return 0;
+        }
+        if (app.arguments().contains("--scan-return")) {
+            MainWindowStartIntegrationTest::scanReturn(); return 0;
         }
         if (app.arguments().contains("--fpga")) {
             MainWindowStartIntegrationTest::fpgaIntegration();

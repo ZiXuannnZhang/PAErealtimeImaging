@@ -464,7 +464,8 @@
                 check(std::any_of(frames.begin()+before,frames.end(),[](auto &b){return b.at(1)==0x23;}),"wire STOP");
                 if(mode==1) {
                     w.m_ringConfigDialog->reject();
-                    check(!w.m_editor && w.m_chkRealtimeImaging->isEnabled() &&
+                    // No receiver session here. Closing the editor cannot enable measurement-only actions.
+                    check(!w.m_editor && !w.m_isMeasuring && !w.m_chkRealtimeImaging->isEnabled() &&
                           w.m_btnImagingConfig->isEnabled() && w.m_cmbImagingMode->isEnabled(),
                           "reject did not release editor lock");
                 } else {

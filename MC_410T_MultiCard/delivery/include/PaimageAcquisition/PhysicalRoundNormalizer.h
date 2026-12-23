@@ -31,7 +31,7 @@ struct PhysicalRoundPolicy {
     bool disableCount = false;
     double timeoutSec = 0.0;
     std::uint64_t revision = 0;
-    int totalAlines = 0, channelCount = 0;
+    int totalAlines = 0, channelCount = 0, overlapAlines = 0;
 };
 
 struct PhysicalRoundClassification {

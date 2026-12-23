@@ -24,10 +24,11 @@ class SubmissionTransport final : public SerialTransport {
     std::mutex &gate;
 public:
     SubmissionTransport(std::shared_ptr<SerialTransport> value, std::mutex &lock) : io(value), gate(lock) {}
+    void beforeStart() override { std::lock_guard<std::mutex> wait(gate); }
     void open(const std::string &port) override { io->open(port); }
     void close() override { io->close(); }
     Bytes exchange(const Bytes &frame, const std::atomic<bool> &cancel) override {
-        if (frame.at(1) == 0x21 || frame.at(1) == 0x22) {
+        if (frame.at(1) == 0x21) {
             std::lock_guard<std::mutex> wait(gate);
         }
         return io->exchange(frame,cancel);
@@ -242,6 +243,20 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     scroll->setFrameShape(QFrame::NoFrame);
     motor = new MotorParamPanel(c.motor, edited, changed, {true,false,true});
     static_cast<QFormLayout*>(motor->layout())->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    auto formMotor = static_cast<QFormLayout*>(motor->layout());
+    int directionRow;
+    QFormLayout::ItemRole role;
+    formMotor->getWidgetPosition(motor->direction,&directionRow,&role);
+    returnMotor_ = new QPushButton("复位本轮");
+    returnMotor_->setObjectName("returnMotor");
+    returnMotor_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+    returnMotor_->setEnabled(false);
+    formMotor->insertRow(directionRow+1,returnMotor_);
+    connect(returnMotor_,&QPushButton::clicked,this,[this] {
+        if (beforeCommand) beforeCommand();
+        bridge.controller.returnMotor();
+        refresh();
+    });
     motor->total->setMinimumWidth(72);
     motor->steps->setMinimumWidth(72);
     auto settings = new QWidget;
@@ -641,6 +656,10 @@ void FpgaControlWorkspace::refresh()
     locked = !d && !idle;
     portCombo->setEnabled(d);
     motor->setEnabled(!locked);
+    returnMotor_->setEnabled(idle && s.verified && s.remaining);
+    returnMotor_->setToolTip(returnMotor_->isEnabled()
+        ? QString("%1返回 %2 STEP").arg(s.returnClockwise?"顺时针":"逆时针").arg(s.remaining)
+        : QString("需同一连接下已确认停止的电机步数"));
     table->setEnabled(!locked);
     outputs->setEnabled(!locked);
     buzzer->setEnabled(d || idle || st == S::Running);

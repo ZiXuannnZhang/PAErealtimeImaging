@@ -26,7 +26,7 @@ class FpgaControlWorkspace : public QWidget
     QLineEdit *port;
     QAbstractButton *motorOn, *laser, *laser1, *laser2, *daq, *warmup;
     QLineEdit *seconds;
-    QPushButton *link, *start, *stop, *offline, *reset;
+    QPushButton *link, *start, *stop, *offline, *reset, *returnMotor_;
     QLabel *alert, *param;
     QPlainTextEdit *log;
     void refresh();

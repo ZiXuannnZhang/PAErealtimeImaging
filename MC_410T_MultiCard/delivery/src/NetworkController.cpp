@@ -715,7 +715,7 @@ void NetworkController::stageAcquisitionRoundPlan(const AcquisitionRoundPlan& pl
     if (m_paimage) {
         const bool available = m_paimage->output().stageRoundPolicy({
             std::uint64_t(plan.logicalTriggers), plan.startupControls, plan.disableCount,
-            plan.timeoutSec, plan.acceptedRevision, plan.totalAlines, plan.channelCount});
+            plan.timeoutSec, plan.acceptedRevision, plan.totalAlines, plan.channelCount, plan.overlapAlines});
         recordDiagnosticEvent("paimage.policy",available ? "round_policy_available" : "round_policy_pending_boundary",
             DiagnosticRecorder::Severity::Info, {{"policyRevision",QString::number(plan.acceptedRevision)}});
     }

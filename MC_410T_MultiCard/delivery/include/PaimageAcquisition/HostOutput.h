@@ -12,11 +12,13 @@
 #include <utility>
 #include "RoundIdentity.h"
 #include "CardRoundDisplay.h"
+#include "ScanReport.h"
 namespace paimage {
 // Lifetimes: processors/savers and trace outlive this adapter. Their QThreads
 // remain unstarted; only the recovered two output workers invoke delivery.
 class HostOutput {
 public:
+    std::function<QString(RoundIdentity)> scanImaging;
     using SaveSessionResolver =
         std::function<std::uint64_t(std::uint64_t measurementSession,
                                     std::uint64_t roundGeneration)>;
@@ -55,6 +57,10 @@ public:
         finishCapture("superseded");
         closedFailedCountRound_ = {};
         lastFrontendGateClosedRound_ = {};
+        for(auto& active:activeAssemblies_) active.scanRun.reset();
+        scan_.visible=scan_.filtered=0;
+        scan_.runs.clear();
+        scan_.starts.clear();
         captureSession_ = s;
         captureId_ = std::make_shared<const std::string>(
             QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
@@ -153,16 +159,20 @@ public:
         std::lock_guard<std::mutex> lock(normalizationMutex_);
         return captureId_ ? QString::fromStdString(*captureId_) : QString{};
     }
+    void setScanConfig(const AcqConfig& c) {
+        std::lock_guard<std::mutex> lock(normalizationMutex_);
+        scan_.config=c;
+    }
     using SaveResultSink = std::function<void(const FileSaver::SaveResult&)>;
     using SaveHealthSink = std::function<void(int healthy, int total)>;
     using Activate = std::function<bool(const PhysicalRoundNormalizer::Snapshot&)>;
     std::uint64_t startSaving(const QString&, int, const QString&,
                               std::function<QString(std::uint64_t)> directoryFor = {},
                               SaveResultSink = {}, SaveHealthSink = {},
-                              RawSaveSink = {}, Activate = {});
+                              RawSaveSink = {}, Activate = {}, scan::Request = {});
     std::uint64_t stopSaving();
     void prepareConfigurationRestart(){configurationRestart_=true;}
-    std::uint64_t resumeSaving(SaveResultSink = {}, SaveHealthSink = {}, RawSaveSink = {});
+    std::uint64_t resumeSaving(SaveResultSink = {}, SaveHealthSink = {}, RawSaveSink = {}, scan::Request = {});
     bool savingApplied(std::uint64_t g)const{return workers_.savingConfigurationApplied(g);}
     void requestClose();
     unsigned cardDepth(int card){return workers_.cardDepth(card);}
@@ -190,6 +200,7 @@ private:
             : cards(count), settled(std::move(result)), healthChanged(std::move(health)),
               healthy(int(count)) {}
         std::vector<Card> cards;
+        scan::Request report;
         RawSaveSink audit;
         Activate activate;
         SaveResultSink settled;
@@ -204,6 +215,8 @@ private:
         bool partial=false;
         std::uint64_t interruptions=0;
     };
+    scan::Source scan_;
+    quint64 scanEvent_=0;
     std::vector<AuditCard> auditCards_;
     void beginCapture(const PhysicalRoundNormalizer::Snapshot&);
     void finishCapture(const char*);
@@ -234,6 +247,7 @@ private:
         Time first=0;
         RoundIdentity round;
         std::optional<std::uint16_t> trigger;
+        scan::Run scanRun;
     };
     std::vector<ActiveAssembly> activeAssemblies_;
     struct Tail {

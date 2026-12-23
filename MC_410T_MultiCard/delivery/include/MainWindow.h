@@ -370,6 +370,7 @@ private:
 
     // 独立有界成像旁路。队列持有共享只读触发帧，不复制整卡 A/B 数据。
     std::unique_ptr<ImagingBypass> m_imagingBypass;
+    std::atomic<quint32> m_scanImageMask{0};
     std::atomic<bool> m_imagingServiceReady{false};
 
     // 成像状态
@@ -451,6 +452,7 @@ private:
     bool m_timeoutPngBusy = false, m_pngAdmissionClosed = false;
     unsigned m_terminalPngJobs = 0;
     std::size_t m_terminalPngBytes = 0;
+    QElapsedTimer m_scanDrainTimer;
     bool m_closing = false, m_closeNetworkDone = false, m_closeImagingDone = false, m_closeReady = false;
     std::shared_ptr<std::atomic_bool> m_terminalPreviewLease{std::make_shared<std::atomic_bool>(false)};
     quint64 m_firstRingMeasurementSession = 0;

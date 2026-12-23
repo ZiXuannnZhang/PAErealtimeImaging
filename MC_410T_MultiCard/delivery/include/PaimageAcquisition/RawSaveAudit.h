@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace paimage {
 // One producer writes the admission columns, one FIFO worker the I/O columns.
@@ -36,6 +37,7 @@ struct RawSaveTotals {
         partial|=o.partial; variable|=o.variable; ioFault|=o.ioFault; orderUnknown|=o.orderUnknown;
     }
 };
+enum class RowKind { Other, Official, Fragment, RejectedFragment };
 struct RawSaveReceipt {
     RoundIdentity round;
     int card=0;
@@ -44,6 +46,9 @@ struct RawSaveReceipt {
     // First alert: immutable identity only, never read a live tally.
     const char* event="round";
     std::string firstFragment;
+    RowKind kind=RowKind::Other;
+    uint64_t eventId=0, complete=0;
+    std::vector<std::string> paths;
 };
 using RawSaveSink = std::function<void(const RawSaveReceipt&)>;
 struct RawSaveScope {
@@ -66,7 +71,15 @@ struct RawSaveAudit {
     RoundIdentity round;
     RawSaveTotals totals;
     std::string firstFragment;
+    RawSaveSink report;
     bool fragment=false;
+    uint64_t eventId=0, complete=0;
+    std::vector<std::string> paths;
+    RawSaveReceipt receipt(const char* label) const {
+        return {round,scope->card,scope->capture,totals,label,firstFragment,
+            !fragment ? RowKind::Official : totals.admitted ? RowKind::Fragment : RowKind::RejectedFragment,
+            eventId,complete,paths};
+    }
     std::int64_t nextIndex=0; // source only; sequence anomaly, never reorders data
     void warn(const char* why) const { scope->warn(round,why); }
     void settle() {
@@ -75,8 +88,9 @@ struct RawSaveAudit {
         // Missing in one round and an extra column elsewhere never cancel.
         scope->completed.orderUnknown |= totals.gap() &&
             (totals.admitted != totals.expected || totals.admitted != totals.confirmed);
-        scope->publish({round,scope->card,scope->capture,totals,
-                        fragment ? "fragment" : "round", firstFragment});
+        auto r=receipt(fragment ? "fragment" : "round");
+        if (report) report(r);
+        scope->publish(r);
     }
 };
 using RawAuditPtr = std::shared_ptr<RawSaveAudit>;

@@ -58,6 +58,7 @@ public:
     // Physical-round boundary notifications are rare control/timeout events.
     // The callback is installed before start and may be invoked by the source
     // output thread; consumers must keep it bounded and thread-safe.
+    std::function<QString(paimage::RoundIdentity)> scanImaging;
     void setPhysicalRoundBoundarySink(
         const paimage::PhysicalRoundNormalizer::Observer& sink) {
         m_physicalRoundBoundarySink = sink;

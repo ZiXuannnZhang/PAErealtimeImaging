@@ -23,6 +23,7 @@ FpgaController::~FpgaController()
         wake.notify_one();
     }
     worker.join();
+    finishMotion(nullptr);
 }
 ControllerSnapshot FpgaController::snapshot()
 {
@@ -40,6 +41,7 @@ void FpgaController::transition(S state, std::string msg)
 }
 void FpgaController::release()
 {
+    finishMotion(nullptr);
     io->close();
     opened = false;
     view.verified = false;
@@ -82,6 +84,65 @@ void FpgaController::setBuzzerAlertOnly(bool value)
 bool FpgaController::startRun(Compiled c)
 {
     Lock l(mutex);
+    return submit(std::move(c), false);
+}
+bool FpgaController::returnMotor()
+{
+    Lock l(mutex);
+    if (view.state != S::ConnectedIdle || !view.remaining || !view.verified || view.takeover ||
+        motionConnection != view.connectionGen || !lastId || motionOp != view.opGen)
+        return false;
+    auto c = original.settings;
+    c.switches = {true,false,false,false,false};
+    c.warmup.enabled = false;
+    c.motor.clockwise = !original.clockwise;
+    c.motor.totalSteps = view.remaining;
+    auto id = lastId;
+    do { ++id; } while (!id || id == original.runId || id == lastId);
+    try {
+        auto back = compile(c,id);
+        if (back.config[0]!=1 || back.pulses[0].count!=view.remaining) return false;
+        back.config[2] = original.config[2];
+        return submit(std::move(back),true);
+    } catch (const std::exception& ex) {
+        transition(S::ConnectedIdle,ex.what());
+        return false;
+    }
+}
+void FpgaController::observeCounts(const Status& s)
+{
+    for (int i : visible) {
+        auto n = s.counts[i];
+        invalid[i] |= n < observed[i] || n == UINT32_MAX ||
+                      (plan.groups && n > plan.pulses[i].count);
+        observed[i] = n;
+    }
+}
+void FpgaController::finishMotion(const Status* s)
+{
+    if (s) observeCounts(*s);
+    if (scan) {
+        scan->valid = s != nullptr;
+        if (s) scan->result = *s;
+        scan->invalid = invalid;
+        scan->end.store(ScanRun::now());
+        scan.reset();
+    }
+    view.remaining = 0;
+    if (!s || !plan.hasMotor || invalid[0] || view.takeover || !view.verified ||
+        !view.startAckAt.time_since_epoch().count() || s->runId != plan.runId) return;
+    auto steps = s->counts[0];
+    if (view.returning && (steps > target || (s->state == 3 && steps != target))) return;
+    if (!view.returning) original = plan;
+    view.remaining = view.returning ? target - steps : steps;
+    view.returnClockwise = !original.clockwise;
+    lastId = s->runId;
+    lastSteps = steps;
+    motionConnection = view.connectionGen;
+    motionOp = view.opGen;
+}
+bool FpgaController::submit(Compiled c, bool returning)
+{
     if (view.state != S::ConnectedIdle || !c.runId)
         return false;
     if (c.requiresV68() && view.firmwareMinor < 8)
@@ -90,6 +151,13 @@ bool FpgaController::startRun(Compiled c)
         return false;
     }
     view.warmupBoundaryTicks = c.warmupBoundaryTicks;
+    target = returning ? view.remaining : 0;
+    view.remaining = 0;
+    view.returning = returning;
+    view.returnPreflight.reset();
+    view.returnPreflightRaw.clear();
+    observed = {};
+    invalid = {};
     plan = std::move(c);
     view.activeRunId = plan.runId;
     clearRun();
@@ -155,6 +223,7 @@ bool FpgaController::resetConfirmed()
 void FpgaController::confirm(Lock &l)
 {
     const std::atomic<bool> never{false};
+    bool trusted = false;
     bool ok = false, stopWritten = false;
     auto reason = view.message.substr(view.port.size() + 1);
     bool reopened = false;
@@ -220,6 +289,7 @@ void FpgaController::confirm(Lock &l)
     if (allowFinalPublish_ && !reopened && stopRunId_ && finalStatus.runId == stopRunId_ &&
         view.connectionGen == stopConnGen_ && finalStatus.state == 0 && !finalStatus.fault && finalStatus.quiescent)
     {
+        trusted = !view.takeover;
         view.report = finalStatus;
         view.raw = std::move(finalRaw);
         view.receivedAt = finalAt;
@@ -231,6 +301,7 @@ void FpgaController::confirm(Lock &l)
         reason += startAttempted_ ? " / 本轮启动未确认，最终计数未确认" : " / 本轮未启动，最终计数未确认";
     view.takeover = false;
     startAttempted_ = false;
+    finishMotion(trusted ? &finalStatus : nullptr);
     view.closeReady = intent == I::CloseAppAfter;
     if (intent != I::KeepConnected || !view.verified || reopened)
         release();
@@ -368,18 +439,49 @@ void FpgaController::work()
             }
             else if (state == S::Starting)
             {
-                if (!idle(ask(0x24, "STATUS 预检")))
+                const auto prior = ask(0x24, "STATUS 预检");
+                if (view.returning) {
+                    view.returnPreflight=prior;
+                    view.returnPreflightRaw=raw;
+                }
+                if (!idle(prior))
                     throw std::runtime_error("板端未空闲");
+                if (view.returning && (!current() || !view.verified || view.takeover ||
+                    cg != motionConnection || op != motionOp+1 || !lastId ||
+                    prior.runId != lastId || prior.counts[0] != lastSteps)) {
+                    transition(S::ConnectedIdle, "复位 STATUS 失配，取消返回。期望 ID/STEP " +
+                        std::to_string(lastId)+"/"+std::to_string(lastSteps)+" 实读 "+
+                        std::to_string(prior.runId)+"/"+std::to_string(prior.counts[0]));
+                    continue;
+                }
                 ask(0x21, "CONFIG", plan.config);
                 ask(0x26, "AUX", plan.aux);
                 ask(0x25, "MOTION", plan.motion);
                 auto s = ask(0x24, "STATUS 自检");
                 if (s.state != 1 || s.fault || !s.quiescent || s.runId != plan.runId)
                     throw std::runtime_error("ARMED 自检失败");
+                // Wait outside the controller mutex for synchronous UI submission.
+                l.unlock();
+                io->beforeStart();
+                l.lock();
+                if (!current()) continue;
                 startAttempted_ = true;
                 view.runOrigin = std::chrono::steady_clock::now();
                 view.startSentAt = Clock::now();
+                if (!view.returning && plan.hasDaq) {
+                    scan = std::make_shared<ScanRun>();
+                    scan->plan=plan;
+                    scan->connection=cg;
+                    scan->operation=op;
+                    scan->firmware=view.firmwareMinor;
+                    scan->port=view.port;
+                    scan->wallMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+                        Clock::now().time_since_epoch()).count();
+                    scan->sent=ScanRun::now();
+                    std::atomic_store(&currentScan,scan);
+                }
                 ask(0x22, "START", plan.start);
+                if (scan) scan->ack.store(ScanRun::now());
                 view.startAckAt = Clock::now();
                 view.hasPlanSummary = true;
                 view.plannedFinite = plan.groups > 0;
@@ -397,8 +499,13 @@ void FpgaController::work()
                 nextPoll_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(state == S::Running ? pollMs : idleMs);
                 if (state == S::ConnectedIdle)
                 {
+                    if (view.remaining && (s.runId!=lastId || s.counts[0]!=lastSteps)) {
+                        view.remaining=0;
+                        transition(S::ConnectedIdle,"最近运动身份或步数已变化，复位已失效");
+                    }
                     if (!idle(s))
                     {
+                        view.remaining=0;
                         view.activeRunId = s.runId;
                         transition(S::Uncertain, "空闲探测异常，请停止运行");
                     }
@@ -414,9 +521,11 @@ void FpgaController::work()
                         stopping(I::KeepConnected, "预热期时序异常：电机或 DAQ 提前触发");
                         continue;
                     }
+                    if (!view.takeover) observeCounts(s);
                     publish(s);
                     if (s.state == 3)
                     {
+                        if (!view.takeover) finishMotion(&s);
                         view.takeover = false;
                         startAttempted_ = false;
                         transition(S::ConnectedIdle, "运行完成 DONE");

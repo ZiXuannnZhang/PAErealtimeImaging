@@ -1,6 +1,7 @@
 #include "PaimageAcquisition/AutoSaveRoundCoordinator.h"
 
 #include <QDir>
+#include "PaimageAcquisition/ScanJournal.h"
 #include <QFileInfo>
 
 #include <limits>
@@ -35,6 +36,7 @@ void AutoSaveRoundCoordinator::configure(const QString& baseDirectory,
     ++requestId_;
     nextDirectoryNumber_ = lastDirectoryNumber;
     directories_ = std::make_shared<DirectoryTable>();
+    targets_ = std::make_shared<Targets>();
     boundaryBindings_.clear();
     roundBindings_.clear();
     lookupFailureKeys_.clear();
@@ -73,6 +75,7 @@ void AutoSaveRoundCoordinator::selectManualSave()
     faulted_.store(false, std::memory_order_release);
     currentGeneration_.store(0, std::memory_order_release);
     directories_ = std::make_shared<DirectoryTable>();
+    targets_ = std::make_shared<Targets>();
 }
 
 AutoSaveRoundCoordinator::DirectoryResolver AutoSaveRoundCoordinator::directoryResolver() const
@@ -81,6 +84,15 @@ AutoSaveRoundCoordinator::DirectoryResolver AutoSaveRoundCoordinator::directoryR
     return [mutex = mutex_, directories = directories_](std::uint64_t generation) {
         std::lock_guard<std::mutex> lock(*mutex);
         return directories->value(generation);
+    };
+}
+
+scan::Resolve AutoSaveRoundCoordinator::scanResolver() const
+{
+    std::lock_guard<std::mutex> lock(*mutex_);
+    return [mutex=mutex_,targets=targets_](quint64 s,quint64 g) {
+        std::lock_guard<std::mutex> lock(*mutex);
+        return targets->value(makeRoundKey(s,g));
     };
 }
 
@@ -272,6 +284,7 @@ AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::bindRound(
             lastRoundGeneration_=roundGeneration;
             lastBoundaryKind_=AutoSaveBoundaryKind::SessionStart;
             roundBindings_.insert(roundKey, result.oldSessionGen);
+            targets_->insert(roundKey,scan::target(directories_->value(result.oldSessionGen),result.oldSessionGen));
             boundaryBindings_.insert(result.boundaryKey, result.oldSessionGen);
             result.newSessionGen = result.oldSessionGen;
             result.publishedSessionGen = result.oldSessionGen;
@@ -397,6 +410,7 @@ AutoSaveRoundCoordinator::CommitResult AutoSaveRoundCoordinator::commitBoundary(
                         directories_->insert(candidate, directory);
                         boundaryBindings_.insert(result.boundaryKey, candidate);
                         roundBindings_.insert(roundKey, candidate);
+                        targets_->insert(roundKey,scan::target(directory,candidate));
                         lookupFailureKeys_.remove(roundKey);
                         hasLastBoundary_ = true;
                         lastMeasurementSession_ = measurementSession;

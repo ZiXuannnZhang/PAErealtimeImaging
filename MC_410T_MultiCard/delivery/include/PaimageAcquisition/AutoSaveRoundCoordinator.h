@@ -1,4 +1,5 @@
 #pragma once
+#include "ScanTarget.h"
 
 #include <QString>
 #include <QHash>
@@ -101,6 +102,7 @@ public:
     void disable();
     void selectManualSave();
     DirectoryResolver directoryResolver() const;
+    scan::Resolve scanResolver() const;
 
     // 扫描基线目录下已有的纯数字文件夹名并返回最大编号（无则 0），供
     // configure() 的 lastDirectoryNumber 使用。任意长度的纯数字名都计入：
@@ -166,6 +168,8 @@ private:
                        bool hasReserved,
                        const Event& finalEvent) const;
 
+    using Targets = QHash<QString,scan::Target>;
+    std::shared_ptr<Targets> targets_ = std::make_shared<Targets>();
     using DirectoryTable = QHash<std::uint64_t, QString>;
     // The writer retains the table and its lock for the life of its request.
     // A new request may reuse directory numbers in a different root.
