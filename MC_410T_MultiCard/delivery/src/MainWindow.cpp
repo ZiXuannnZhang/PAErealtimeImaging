@@ -4822,7 +4822,7 @@ void MainWindow::finishWindowClose()
         return;
     }
     if (m_ringVideoClosePending) return;
-    if (!paimage::scan::drained()) {
+    if (!paimage::scan::finishReports()) {
         if (!m_scanDrainTimer.isValid()) m_scanDrainTimer.start();
         if (m_scanDrainTimer.elapsed()<5000) {
             QTimer::singleShot(25,this,&MainWindow::finishWindowClose);
@@ -4859,12 +4859,14 @@ void MainWindow::ensureRingConfigDialog()
     if (m_ringConfigDialog) return;
     m_ringConfigDialog = new RingConfigDialog(m_imagingController, this);
     syncImagingConfigAccess();
+    connect(m_ringConfigDialog, &RingConfigDialog::imagingChannelsAccepted, this,
+            [this](quint32 mask) {
+        if (!m_imagingServiceReady.load()) m_scanImageMask=mask;
+    });
     connect(m_ringConfigDialog, &RingConfigDialog::acquisitionRoundsApplied, this,
             [this](AcquisitionRoundPlan plan) {
         plan.acceptedRevision = m_acquisitionRoundPlan.acceptedRevision + 1;
         m_acquisitionRoundPlan = plan;
-        if (m_ringConfigDialog && !m_imagingServiceReady.load())
-            m_scanImageMask=m_ringConfigDialog->acceptedChannelMask();
         if (m_netController) m_netController->stageAcquisitionRoundPlan(plan);
         recordDiagnosticAction(QStringLiteral("round_policy_applied"), {
             {"policyRevision",QString::number(plan.acceptedRevision)},

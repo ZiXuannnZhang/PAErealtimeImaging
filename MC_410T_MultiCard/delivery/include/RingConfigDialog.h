@@ -77,6 +77,7 @@ public:
     void setMotorScanParamsFile(const QString &path);
 
 signals:
+    void imagingChannelsAccepted(quint32 mask);
     void acquisitionRoundsApplied(const AcquisitionRoundPlan& plan);
     void motorScanParamsFileSelected(const QString &path);
     // applyConfig 成功后发出显示掩膜参数（工作一）。仅显示层：不写

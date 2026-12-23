@@ -1120,6 +1120,7 @@ bool RingConfigDialog::applyConfig(QString *error)
     if (!defer) m_preparedImagingConfig = requested;
     m_hasExplicitImagingApply = true;
     m_acceptedChannels = ChannelNaming::selectionMask(requested.ring.enabledChannels);
+    emit imagingChannelsAccepted(m_acceptedChannels);
     m_rawOnlyApply = false;
     m_measurementConfigPending = defer;
     m_timevarAccepted = requested.timevar;

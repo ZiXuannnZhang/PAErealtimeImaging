@@ -6,6 +6,7 @@
 #define PAIMAGE_GIT_SHA "unknown"
 #endif
 #include <QTextStream>
+#include <QJsonArray>
 #include <condition_variable>
 #include <deque>
 #include <set>
@@ -122,6 +123,17 @@ class Service {
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<Task> queue;
+    // Keep immutable evidence until the entire batch (including its journal writes)
+    // has returned. Never inspect worker-owned Record fields from the GUI.
+    struct Fact {
+        QString producer,record,path,detail;
+        quint64 number=0;
+        Run run;
+    };
+    std::deque<Fact> pending;
+    QMap<QString,quint64> produced,applied;
+    QMap<QString,QString> unresolved;
+    bool exited=false;
     bool quit=false,busy=false;
     quint64 submitted=0,consumed=0,rejected=0;
     std::thread thread;
@@ -157,6 +169,14 @@ class Service {
                 next=std::chrono::steady_clock::now()+500ms;
             }
             lock.lock();
+            for (size_t i=0;i<tasks.size();++i) {
+                const auto& fact=pending.front();
+                applied[fact.producer]=fact.number;
+                pending.pop_front();
+            }
+            unresolved.clear();
+            for (const auto& r:waiting)
+                unresolved.insert(r->id,r->target.dir+" rev="+QString::number(r->revision)+" "+r->reason);
             consumed+=tasks.size();
             busy=false;
             cv.notify_all();
@@ -165,14 +185,30 @@ class Service {
     }
 public:
     std::set<std::shared_ptr<Record>> waiting;
-    Service() { thread=std::thread([this]{work();}); }
+    Service() { thread=std::thread([this]{
+        work();
+        std::lock_guard lock(mutex);
+        exited=true;
+        cv.notify_all();
+    }); }
+    // Called only after network destruction and the controller stop fence.
+    bool finish() {
+        std::lock_guard lock(mutex);
+        if (!busy && submitted==consumed && unresolved.empty()) {
+            quit=true;
+            cv.notify_all();
+        }
+        return exited;
+    }
     ~Service() {
         { std::lock_guard lock(mutex); quit=true; cv.notify_all(); }
         thread.join();
     }
-    void post(Task f) {
+    void post(const std::shared_ptr<Record>& r,QString producer,QString detail,Task f,Run run={}) {
         std::lock_guard lock(mutex);
         if (queue.size()>=65536) { qCritical()<<"扫描报告队列溢出"<<++rejected; return; }
+        if (quit) { qCritical()<<"扫描报告关闭后收到事件"<<r->id<<producer<<detail; return; }
+        pending.push_back({producer,r->id,r->target.dir,detail,++produced[producer],run});
         ++submitted;
         queue.push_back(std::move(f));
 #ifdef SCAN_CONTROL_TEST
@@ -181,11 +217,50 @@ public:
         cv.notify_all();
     }
     void noteTimeout() {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        const auto facts=pending;
+        const auto cutoff=produced,done=applied;
+        const auto outstanding=unresolved;
+        const auto last=consumed;
+        QJsonObject report{{"submitted",qint64(submitted)},{"consumed",qint64(last)},
+                           {"overflow",qint64(rejected)},{"busy",busy}};
         qCritical()<<"扫描记录退出排空超时 submitted"<<submitted<<"consumed"<<consumed
                    <<"rejected"<<rejected<<"busy"<<busy;
-        if (!busy) for (auto& r:waiting)
-            qCritical()<<"未结算"<<r->id<<r->revision<<r->target.dir<<r->reason;
+        lock.unlock();
+        QJsonArray events;
+        auto sequence=last;
+        for (const auto& f:facts) {
+            QJsonObject item{{"seq",qint64(++sequence)},{"producer",f.producer},{"number",qint64(f.number)},
+                             {"record",f.record},{"directory",f.path},{"event",f.detail}};
+            if (f.run) {
+                item["runId"]=qint64(f.run->plan.runId);
+                if (f.run->ack.load()) item["plan"]=control(f.run);
+                else item["start"]="unknown";
+                auto end=f.run->end.load();
+                item["endNs"]=qint64(end);
+                if (end && f.run->valid) for (int i:paf8::visible)
+                    if (!f.run->invalid[i]) item[paf8::names[i]]=qint64(f.run->result.counts[i]);
+            }
+            events.append(item);
+        }
+        report["unconfirmed"]=events;
+        QJsonObject sources,open;
+        for (auto i=cutoff.begin();i!=cutoff.end();++i)
+            sources[i.key()]=QJsonObject{{"submitted",qint64(i.value())},{"consumed",qint64(done.value(i.key()))}};
+        for (auto i=outstanding.begin();i!=outstanding.end();++i) open[i.key()]=i.value();
+        report["producers"]=sources;
+        report["waitingAtLastFence"]=open;
+#ifdef SCAN_CONTROL_TEST
+        auto dir=QDir::tempPath()+"/diagnostics";
+#else
+        auto dir=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/diagnostics/scan";
+#endif
+        QDir().mkpath(dir);
+        QSaveFile file(dir+"/"+uuid()+".unsettled");
+        const auto data=QJsonDocument(report).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(data)!=data.size() || !file.commit())
+            qCritical()<<"退出待办未持久化"<<file.fileName()<<file.errorString();
+        else qCritical()<<"退出未确认事件，需按原文件核对"<<file.fileName();
     }
     bool drain(int ms) {
         std::unique_lock lock(mutex);
@@ -199,6 +274,7 @@ public:
 static Service& service() { static Service s; return s; }
 bool drain(int ms) { return service().drain(ms); }
 void noteTimeout() { service().noteTimeout(); }
+bool finishReports() { return service().finish(); }
 bool drained() { return drain(0); }
 void Source::open(quint64 session,quint64 gen,QString capture,int cards) {
     auto r=std::make_shared<Record>();
@@ -225,7 +301,7 @@ void Source::open(quint64 session,quint64 gen,QString capture,int cards) {
      <<"，Count "<<!policy.disableCount<<"，Timeout "<<policy.timeoutSec<<" s\n\n"
      <<safe(imaging)<<"\n\n控制来源 unknown，后续仅追加可关联的本机运行。\n";
     o.flush();
-    service().post([r](Journal& j){
+    service().post(r,"source",r->header,[r](Journal& j){
         service().waiting.insert(r);
         r->write(j,"start",r->header);
         r->header.clear();
@@ -240,12 +316,12 @@ void Source::trigger(quint64 gen,qint64 first,bool filter,Run run) {
     runs.push_back(run);
     starts.push_back(visible);
     auto it=records.find(gen);
-    if (it!=records.end()) service().post([r=it->second,run,at=visible](Journal&){ r->runs.push_back(run); r->starts.push_back(at); });
+    if (it!=records.end()) service().post(it->second,"control",QString::number(visible),[r=it->second,run,at=visible](Journal&){ r->runs.push_back(run); r->starts.push_back(at); },run);
 }
 void Source::close(quint64 gen,quint64 n,quint64 k,QString why) {
     auto it=records.find(gen);
     if (it==records.end() || k>n) return;
-    service().post([r=it->second,n,k,why](Journal& j){
+    service().post(it->second,"source",why+QString(" visible=%1 filtered=%2").arg(n).arg(k),[r=it->second,n,k,why](Journal& j){
         if (!r->reason.isEmpty()) return;
         r->reason=why;
         r->visible=n;
@@ -258,7 +334,10 @@ void deliver(const std::shared_ptr<Record>& r,const RawSaveReceipt& e) {
 #ifdef SCAN_CONTROL_TEST
     if (intercept && intercept(r,e)) return;
 #endif
-    service().post([r,e](Journal& j) {
+    service().post(r,QString("card%1").arg(e.card+1),
+        QString("kind=%1 event=%2 complete=%3 admitted=%4 confirmed=%5 fragments=%6 ioFault=%7")
+            .arg(int(e.kind)).arg(e.eventId).arg(e.complete).arg(e.totals.admitted)
+            .arg(e.totals.confirmed).arg(e.totals.fragments).arg(e.totals.ioFault),[r,e](Journal& j) {
         if (e.kind==RowKind::Other || e.card<0 || size_t(e.card)>=r->cards.size()) return;
         if (!r->seen.insert(e.eventId).second) return;
         auto& c=r->cards.at(e.card);

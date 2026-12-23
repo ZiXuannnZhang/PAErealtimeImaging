@@ -4,6 +4,7 @@
 #include "AcqConfig.h"
 #include "FpgaController.h"
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QDirIterator>
@@ -234,6 +235,7 @@ int main(int argc,char** argv) {
         if(app.arguments().contains("--stress")) {stress();return 0;}
         for(int mode:{0,1,2}) raw(true,mode);
         raw(false,2);reopenManual();timing();journalTests();recovery();rounds();credibility();
+        until([]{return scan::finishReports();});
         std::cout<<"PASS scan_control_test\n";
     } catch(const std::exception& e) { scan::holdWriter=false; std::cerr<<e.what()<<"\n";return 1; }
 }

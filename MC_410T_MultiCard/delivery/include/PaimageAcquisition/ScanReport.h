@@ -39,6 +39,7 @@ inline std::atomic<bool> holdWriter{false};
 inline std::atomic<quint64> peak{0};
 #endif
 void noteTimeout();
+bool finishReports();
 bool drained();
 bool drain(int ms=5000);
 }

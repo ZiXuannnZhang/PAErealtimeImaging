@@ -371,7 +371,19 @@ void rounds() {
         a.save({"001"});
         scan::holdWriter=true;
         a.send(1,1);a.send(2,2);a.finish();
-        checkThat(!scan::drain(20));scan::noteTimeout();
+        checkThat(!scan::drain(20) && !scan::finishReports());
+        scan::noteTimeout();
+        QDir evidence(QDir::tempPath()+"/diagnostics");
+        const auto files=evidence.entryList({"*.unsettled"},QDir::Files);
+        checkThat(files.size()==1);
+        auto snapshot=QJsonDocument::fromJson(readFile(evidence.filePath(files.first()))).object();
+        auto events=snapshot["unconfirmed"].toArray();
+        checkThat(events.size()==4 && snapshot["submitted"].toInt()-snapshot["consumed"].toInt()==4);
+        for (auto source:QStringList{"source","card1","card2"}) {
+            auto fence=snapshot["producers"].toObject()[source].toObject();
+            checkThat(fence["submitted"].toInt()-fence["consumed"].toInt()==(source=="source"?2:1));
+        }
+        for (auto event:events) checkThat(event.toObject()["directory"].toString()==a.base+"/001");
         std::cout<<"F05 source stopped; deadline expired; retaining frozen facts\n";
         scan::holdWriter=false;
         checkThat(scan::drain());

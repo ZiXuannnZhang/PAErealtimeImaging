@@ -374,6 +374,21 @@
                 pump(2);
             }
             prefix(next);
+            const bool change=args.contains("--scan-change");
+            if (change) {
+                waitFor([&]{return net.physicalRoundSnapshot().physicalDistinctObserved==1;},"first prefix");
+                w.ensureRingConfigDialog();
+                auto& dialog=*w.m_ringConfigDialog;
+                widget<QCheckBox>(dialog,"ringChannel1")->setChecked(false);
+                widget<QCheckBox>(dialog,"ringChannel2")->setChecked(true);
+                QString error;
+                check(dialog.applyConfig(&error) && dialog.acceptedChannelMask()==5,"next round channels");
+                motor_scan_linkage::Params p;
+                p.hasDirection=true;p.directionCcw=true;
+                w.onMotorScanLinkageParams(p);
+                check(w.m_motorDirectionApplied && !first.commandAvailable() && !second->commandAvailable(),
+                      "direction request without acquisition commands");
+            }
             const int firstN=timeoutOnly?10:logical;
             for (int i=0;i<firstN;++i) emitTrigger(next++,true,missing && i==3,i==firstN-1,i==2);
             waitFor([&]{return net.physicalRoundSnapshot().roundGeneration==1;},"real Count or Timeout edge");
@@ -417,7 +432,12 @@
             while (reports.hasNext()) {
                 QFile f(reports.next());check(f.open(QIODevice::ReadOnly),"scan report read");
                 const auto body=QString::fromUtf8(f.readAll());
-                check(body.contains("选用通道 1-A、1-B"),"saved imaging mask not captured");
+                const bool revised=change && body.contains(" round=1 ");
+                check(body.contains(revised?"选用通道 1-A、2-A":"选用通道 1-A、1-B"),"saved imaging mask not captured");
+                if (change) {
+                    check(body.contains(revised?"方向 逆时针":"方向 顺时针"),"round direction latch");
+                    std::cout<<"S11 read "<<f.fileName().toStdString()<<" revised="<<revised<<"\n";
+                }
                 sections+=body.count("## 最终摘要");
             }
             check(sections==2,"two independently settled rounds");
