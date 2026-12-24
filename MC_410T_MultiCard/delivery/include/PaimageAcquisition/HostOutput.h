@@ -63,6 +63,7 @@ public:
         scan_.starts.clear();
         reportHeads_.assign(processors_.size(), {});
         bufferedHeads_.clear();
+        reportCounts_.clear();
         captureSession_ = s;
         captureId_ = std::make_shared<const std::string>(
             QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
@@ -94,6 +95,7 @@ public:
         finishCapture(reason);
         reportHeads_.assign(processors_.size(), {});
         bufferedHeads_.clear();
+        reportCounts_.clear();
         captureSession_=0;
         if (normalizer_) normalizer_->endSession();
         lastFrontendGateClosedRound_ = {};
@@ -255,6 +257,7 @@ private:
     };
     std::vector<ActiveAssembly> activeAssemblies_;
     // Report evidence survives save fences. Startup buffering is bounded by SourceCore.
+    std::map<RoundIdentity,CardRoundDisplaySnapshot> reportCounts_;
     std::vector<ActiveAssembly> reportHeads_;
     std::map<std::pair<int,std::uint64_t>,ActiveAssembly> bufferedHeads_;
     struct Tail {

@@ -79,6 +79,10 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
                     scan_.starts.clear();
                     scan_.cacheSpan=preBoundarySnapshot_.recentDecisionCacheCapacity;
                     scan_.visible=scan_.filtered=0;
+                    // Keep counts through the same late-card horizon as report bindings.
+                    while (!reportCounts_.empty() && event.roundGeneration >
+                           reportCounts_.begin()->first.roundGeneration + scan_.cacheSpan + 1)
+                        reportCounts_.erase(reportCounts_.begin());
                     if (sourceSaveRequest_ && captureId_)
                         scan_.open(captureSession_,event.roundGeneration,QString::fromStdString(*captureId_),int(savers_.size()));
                 } else if (event.kind==K::TimeoutBoundary && event.roundGeneration) {
@@ -320,9 +324,8 @@ void HostOutput::sealCard(int card,RoundIdentity round,const PhysicalRoundPolicy
 void HostOutput::queueSeal(int card,RoundIdentity round,RawAuditPtr row)
 {
     row->eventId=++scanEvent_;
-    auto display=round==currentDisplay_.round ? &currentDisplay_ :
-                 round==previousDisplay_.round ? &previousDisplay_ : nullptr;
-    if (display && card<MAX_CARDS) row->complete=display->complete[card];
+    auto counts=reportCounts_.find(round);
+    if (counts!=reportCounts_.end() && card<MAX_CARDS) row->complete=counts->second.complete[card];
     const auto it=scan_.records.find(round.roundGeneration);
     if (it!=scan_.records.end())
         row->report=[record=it->second](const auto& r){scan::deliver(record,r);};
@@ -656,6 +659,7 @@ void HostOutput::card(Frame f){
             const RoundIdentity key{classification.measurementSession, classification.roundGeneration};
             auto *slot = key == currentDisplay_.round ? &currentDisplay_
                        : key == previousDisplay_.round ? &previousDisplay_ : nullptr;
+            ++reportCounts_[key].complete[f->card];
             if (slot) ++slot->complete[f->card]; // Includes cached cards and complete startup controls.
         }
         if (classification.newDistinct && captureSession_==classification.measurementSession) {
