@@ -34,8 +34,18 @@ struct Record {
     std::vector<Run> runs;
     std::vector<quint64> starts;
     std::set<Run> plans,ends;
-    void write(Journal& j,QString kind,QString text) {
-        j.append(target,id,++revision,kind,text+"\n\n"+timeText()+"\n",conflict);
+    QString lastHash;
+    QJsonObject proof;
+    bool durable=false;
+    bool published=false;
+    std::shared_ptr<std::atomic<bool>> incomplete=std::make_shared<std::atomic<bool>>(false);
+    template<class Sink> void write(Sink& j,QString kind,QString text) {
+        // Stable bytes for the same revision on thaw and cold replay.
+        text+="\n";
+        lastHash=hash(text.toUtf8());
+        durable=j.append(target,id,++revision,kind,text,conflict);
+        proof=j.proof(target);
+        published=false;
     }
     QString results() const {
         QString text;
@@ -48,7 +58,7 @@ struct Record {
              <<c.detail<<" "<<c.files<<"\n\n";
         return text;
     }
-    void update(Journal& j);
+    template<class Sink> void update(Sink& j);
 };
 static QString control(const Run& r) {
     const auto& p=r->plan;
@@ -81,7 +91,7 @@ static QString control(const Run& r) {
     }
     return s;
 }
-void Record::update(Journal& j) {
+template<class Sink> void Record::update(Sink& j) {
     if (final) return;
     bool pending=false;
     size_t index=0;
@@ -111,10 +121,43 @@ void Record::update(Journal& j) {
         settled=true;
         write(j,"capture","## 本圈采集已结算\n\n"+results()+(pending?"等待运行终值":""));
     }
-    if (settled && !pending) {
+    if (settled && !pending && !incomplete->load()) {
         final=true;
         write(j,"summary",QString("## 最终摘要\n\n")+(ends.empty()?"控制参数及终值 unknown\n\n":"控制终值见上文，整次运行累计，不可跨圈相加。\n\n")+results());
     }
+}
+
+struct Preview {
+    QJsonArray blocks;
+    QJsonObject proof(const Target&) const { return {}; }
+    bool append(const Target&,QString,int revision,QString kind,QString body,bool) {
+        blocks.append(QJsonObject{{"revision",revision},{"kind",kind},{"body",body},{"sha256",hash(body.toUtf8())}});
+        return false;
+    }
+};
+static QJsonObject binding(Record r) {
+    QJsonArray runs,missing;
+    for (size_t n=0;n<r.runs.size();++n) {
+        const auto& run=r.runs[n];
+        auto end=run->end.load();
+        QJsonObject b{{"runId",qint64(run->plan.runId)},{"operation",qint64(run->operation)},
+            {"connection",qint64(run->connection)},{"position",qint64(r.starts[n])},{"endNs",qint64(end)},
+            {"state",!end || !run->valid?"unknown":run->result.state==3?"DONE":"STOP IDLE"}};
+        if (run->ack.load()) b["plan"]=control(run);
+        for (int i:paf8::visible)
+            b[paf8::names[i]]=end && run->valid && !run->invalid[i] ?
+                QJsonValue(qint64(run->result.counts[i])) : QJsonValue("unknown");
+        runs.append(b);
+    }
+    for (size_t n=0;n<r.cards.size();++n) if (!r.cards[n].sealed) missing.append(int(n+1));
+    QJsonObject item{{"record",r.id},{"directory",r.target.dir},{"parent",r.target.identity},
+        {"header",r.header},{"revision",r.revision},{"proof",r.proof},{"lastHash",r.lastHash},
+        {"capture",r.results()},{"missingCards",missing},{"runs",runs}};
+    Preview preview;
+    r.update(preview);
+    item["blocks"]=preview.blocks;
+    item["complete"]=r.final && !r.conflict && !r.incomplete->load();
+    return item;
 }
 
 // The worker owns all mutable report state. Producers only post immutable facts.
@@ -133,6 +176,16 @@ class Service {
     std::deque<Fact> pending;
     QMap<QString,quint64> produced,applied;
     QMap<QString,QString> unresolved;
+    QMap<QString,std::shared_ptr<const Record>> evidence;
+    QMap<QString,quint64> losses;
+    bool snapshotRequested=false;
+    std::deque<QString> failedEvidence;
+    quint64 unpersisted=0;
+    QJsonArray samples;
+    quint64 logged=0;
+    std::atomic<bool> saturated{false};
+    std::map<QString,Run> rejectedRuns;
+    static constexpr int sampleLimit=32;
     bool exited=false;
     bool quit=false,busy=false;
     quint64 submitted=0,consumed=0,rejected=0;
@@ -150,8 +203,13 @@ class Service {
             busy=true;
             std::deque<Task> tasks;
             tasks.swap(queue);
+            saturated=false;
             const bool stop=quit;
+            auto total=rejected;
+            auto emitLoss=total!=logged && (stop || std::chrono::steady_clock::now()>=next);
+            if (emitLoss) logged=total;
             lock.unlock();
+            if (emitLoss) qCritical()<<"扫描报告队列溢出 累计"<<total;
 #ifdef SCAN_CONTROL_TEST
             while (holdWriter) std::this_thread::sleep_for(1ms);
 #endif
@@ -159,16 +217,47 @@ class Service {
                 try { f(j); }
                 catch (const std::exception& ex) { qCritical()<<"扫描写入任务异常"<<ex.what(); }
             }
+            QMap<QString,std::shared_ptr<const Record>> updated;
             for (auto i=waiting.begin();i!=waiting.end();) {
                 (*i)->update(j);
-                if ((*i)->final) i=waiting.erase(i);
+                auto& r=**i;
+                if (r.final && (r.durable || j.retained(r.target,r.id,r.revision,r.lastHash))) updated[r.id]={};
+                else if (!tasks.empty() || !r.published || r.incomplete->load()) {
+                    updated[r.id]=std::make_shared<const Record>(r);
+                    r.published=true;
+                }
+                if (r.final || (r.incomplete->load() &&
+                    std::all_of(r.runs.begin(),r.runs.end(),[](const Run& run){return run->end.load()!=0;})))
+                    i=waiting.erase(i);
                 else ++i;
+            }
+            // Persist failed records on the worker, independently of queue admission.
+            for (auto it=updated.begin();it!=updated.end();++it) {
+                const auto& r=it.value();
+                if (r && (r->final || r->incomplete->load()) &&
+                    std::all_of(r->runs.begin(),r->runs.end(),[](const Run& run){return run->end.load()!=0;}) &&
+                    j.preserve(binding(*r))) it.value().reset();
             }
             if (stop || std::chrono::steady_clock::now()>=next) {
                 j.retry();
                 next=std::chrono::steady_clock::now()+500ms;
             }
             lock.lock();
+            for (auto it=updated.cbegin();it!=updated.cend();++it) {
+                if (it.value()) {
+                    evidence[it.key()]=it.value();
+                    if (it.value()->final || (it.value()->incomplete->load() &&
+                        std::all_of(it.value()->runs.begin(),it.value()->runs.end(),[](const Run& r){return r->end.load()!=0;}))) {
+                        ++unpersisted;
+                        failedEvidence.push_back(it.key());
+                        if (failedEvidence.size()>sampleLimit) {
+                            evidence.remove(failedEvidence.front());
+                            failedEvidence.pop_front();
+                        }
+                    }
+                }
+                else evidence.remove(it.key());
+            }
             for (size_t i=0;i<tasks.size();++i) {
                 const auto& fact=pending.front();
                 applied[fact.producer]=fact.number;
@@ -180,7 +269,12 @@ class Service {
             consumed+=tasks.size();
             busy=false;
             cv.notify_all();
-            if (stop) return;
+            if (stop) {
+                const bool missing=!snapshotRequested && (!evidence.empty() || rejected);
+                lock.unlock();
+                if (missing) noteTimeout();
+                return;
+            }
         }
     }
 public:
@@ -204,10 +298,23 @@ public:
         { std::lock_guard lock(mutex); quit=true; cv.notify_all(); }
         thread.join();
     }
-    void post(const std::shared_ptr<Record>& r,QString producer,QString detail,Task f,Run run={}) {
+    bool full() const { return saturated.load(); }
+    enum class Admission { Accepted, Full, Closed };
+    Admission post(const std::shared_ptr<Record>& r,QString producer,QString detail,Task f,Run run={}) {
         std::lock_guard lock(mutex);
-        if (queue.size()>=65536) { qCritical()<<"扫描报告队列溢出"<<++rejected; return; }
-        if (quit) { qCritical()<<"扫描报告关闭后收到事件"<<r->id<<producer<<detail; return; }
+        const bool opening=producer=="source" && detail.startsWith("# ");
+        if (queue.size()>=65536 || quit) {
+            ++rejected;
+            ++losses[opening?"start":producer=="source"?"close":producer];
+            saturated=!quit;
+            if (run && rejectedRuns.size()<sampleLimit) rejectedRuns.emplace(r->id,run);
+            if (samples.size()<sampleLimit) samples.append(QJsonObject{{"record",r->id},{"producer",producer},
+                {"directory",r->target.dir},{"detail",detail.left(512)}});
+            if (producer!="control") r->incomplete->store(true);
+            return quit ? Admission::Closed : Admission::Full;
+        }
+        if (run) rejectedRuns.erase(r->id);
+        if (opening) evidence[r->id]=std::make_shared<const Record>(*r);
         pending.push_back({producer,r->id,r->target.dir,detail,++produced[producer],run});
         ++submitted;
         queue.push_back(std::move(f));
@@ -215,18 +322,40 @@ public:
         peak=std::max(peak.load(),quint64(queue.size()));
 #endif
         cv.notify_all();
+        return Admission::Accepted;
     }
     void noteTimeout() {
         std::unique_lock lock(mutex);
+        snapshotRequested=true;
         const auto facts=pending;
+        const auto snapshots=evidence;
+        const auto counts=losses;
+        const auto missed=rejectedRuns;
         const auto cutoff=produced,done=applied;
         const auto outstanding=unresolved;
         const auto last=consumed;
         QJsonObject report{{"submitted",qint64(submitted)},{"consumed",qint64(last)},
                            {"overflow",qint64(rejected)},{"busy",busy}};
-        qCritical()<<"扫描记录退出排空超时 submitted"<<submitted<<"consumed"<<consumed
-                   <<"rejected"<<rejected<<"busy"<<busy;
+        report["format"]=2;
+        report["unpersisted"]=qint64(unpersisted);
+        report["samples"]=samples;
+        report["unlogged"]=qint64(rejected-logged);
         lock.unlock();
+        QJsonObject loss;
+        for (auto i=counts.cbegin();i!=counts.cend();++i) loss[i.key()]=qint64(i.value());
+        report["losses"]=loss;
+        QJsonArray bindings;
+        for (const auto& r:snapshots) bindings.append(binding(*r));
+        report["bindings"]=bindings;
+        QJsonArray denied;
+        for (const auto& [id,run]:missed) {
+            Record r;
+            r.id=id;
+            r.runs={run};
+            r.starts={0};
+            denied.append(binding(r));
+        }
+        report["rejectedRuns"]=denied;
         QJsonArray events;
         auto sequence=last;
         for (const auto& f:facts) {
@@ -241,7 +370,7 @@ public:
                 if (end && f.run->valid) for (int i:paf8::visible)
                     if (!f.run->invalid[i]) item[paf8::names[i]]=qint64(f.run->result.counts[i]);
             }
-            events.append(item);
+            if (!f.path.isEmpty()) events.append(item);
         }
         report["unconfirmed"]=events;
         QJsonObject sources,open;
@@ -258,7 +387,9 @@ public:
         QDir().mkpath(dir);
         QSaveFile file(dir+"/"+uuid()+".unsettled");
         const auto data=QJsonDocument(report).toJson();
-        if (!file.open(QIODevice::WriteOnly) || file.write(data)!=data.size() || !file.commit())
+        QFile verify(file.fileName());
+        if (!file.open(QIODevice::WriteOnly) || file.write(data)!=data.size() || !file.commit() ||
+            !verify.open(QIODevice::ReadOnly) || verify.readAll()!=data)
             qCritical()<<"退出待办未持久化"<<file.fileName()<<file.errorString();
         else qCritical()<<"退出未确认事件，需按原文件核对"<<file.fileName();
     }
@@ -267,11 +398,14 @@ public:
         bool complete=cv.wait_for(lock,std::chrono::milliseconds(ms),[&]{
             return !busy && submitted==consumed && waiting.empty();
         });
-        if (ms>0) qInfo()<<"scan drain submitted"<<submitted<<"consumed"<<consumed<<"overflow"<<rejected<<"complete"<<complete;
+        const auto sent=submitted,done=consumed,lost=rejected;
+        lock.unlock();
+        if (ms>0) qInfo()<<"scan drain submitted"<<sent<<"consumed"<<done<<"overflow"<<lost<<"complete"<<complete;
         return complete;
     }
 };
 static Service& service() { static Service s; return s; }
+void initializeReports() { (void)service(); }
 bool drain(int ms) { return service().drain(ms); }
 void noteTimeout() { service().noteTimeout(); }
 bool finishReports() { return service().finish(); }
@@ -301,26 +435,44 @@ void Source::open(quint64 session,quint64 gen,QString capture,int cards) {
      <<"，Count "<<!policy.disableCount<<"，Timeout "<<policy.timeoutSec<<" s\n\n"
      <<safe(imaging)<<"\n\n控制来源 unknown，后续仅追加可关联的本机运行。\n";
     o.flush();
-    service().post(r,"source",r->header,[r](Journal& j){
+    retry=false;
+    delivered=runs.size();
+    if (service().post(r,"source",r->header,[r](Journal& j){
         service().waiting.insert(r);
         r->write(j,"start",r->header);
-        r->header.clear();
-    });
+    })!=Service::Admission::Accepted) records.erase(gen);
 }
 void Source::trigger(quint64 gen,qint64 first,bool filter,Run run) {
     ++visible;
     filtered+=filter;
-    if (!run || first<=run->sent || std::find(runs.begin(),runs.end(),run)!=runs.end()) return;
-    auto end=run->end.load();
-    if ((end && first>end) || quint64(first-run->sent)/20<run->plan.pulses[7].delay) return;
-    runs.push_back(run);
-    starts.push_back(visible);
+    if (run && first>run->sent && std::find(runs.begin(),runs.end(),run)==runs.end()) {
+        auto end=run->end.load();
+        if ((!end || first<=end) && quint64(first-run->sent)/20>=run->plan.pulses[7].delay) {
+            runs.push_back(run);
+            starts.push_back(visible);
+        }
+    }
+    submitRuns(gen);
+}
+void Source::submitRuns(quint64 gen) {
     auto it=records.find(gen);
-    if (it!=records.end()) service().post(it->second,"control",QString::number(visible),[r=it->second,run,at=visible](Journal&){ r->runs.push_back(run); r->starts.push_back(at); },run);
+    if (it==records.end() || (retry && service().full())) return;
+    while (delivered<runs.size()) {
+        auto run=runs[delivered];
+        auto at=starts[delivered];
+        if (service().post(it->second,"control",QString::number(at),[r=it->second,run,at](Journal&){
+                r->runs.push_back(run);
+                r->starts.push_back(at);
+            },run)!=Service::Admission::Accepted) { retry=true; break; }
+        retry=false;
+        ++delivered;
+    }
 }
 void Source::close(quint64 gen,quint64 n,quint64 k,QString why) {
     auto it=records.find(gen);
     if (it==records.end() || k>n) return;
+    submitRuns(gen);
+    if (delivered<runs.size()) it->second->incomplete->store(true);
     service().post(it->second,"source",why+QString(" visible=%1 filtered=%2").arg(n).arg(k),[r=it->second,n,k,why](Journal& j){
         if (!r->reason.isEmpty()) return;
         r->reason=why;

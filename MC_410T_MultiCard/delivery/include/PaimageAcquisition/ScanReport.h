@@ -23,6 +23,9 @@ struct Source {
     std::map<quint64,std::shared_ptr<Record>> records;
     std::vector<Run> runs;
     std::vector<quint64> starts;
+    bool retry=false;
+    size_t delivered=0;
+    void submitRuns(quint64 gen);
     quint64 cacheSpan=0;
     PhysicalRoundPolicy policy;
     quint64 visible=0,filtered=0;
@@ -38,6 +41,7 @@ inline std::atomic<unsigned> delayTerminal{0};
 inline std::atomic<bool> holdWriter{false};
 inline std::atomic<quint64> peak{0};
 #endif
+void initializeReports();
 void noteTimeout();
 bool finishReports();
 bool drained();

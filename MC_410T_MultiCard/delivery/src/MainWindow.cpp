@@ -282,6 +282,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_chkRealtimeImaging(nullptr)
     , m_grpImaging(nullptr)
 {
+    paimage::scan::initializeReports(); // Start journal recovery even without a new capture.
     // Inspect historical keys before any component can create settings.
     startMotorScanLinkage();
     m_ringVideoConfig = RingConfigDialog::loadVideoRecordDefaults();

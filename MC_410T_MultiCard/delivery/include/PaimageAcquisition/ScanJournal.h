@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QSaveFile>
@@ -70,11 +71,12 @@ class Journal {
     bool persist(const QString& name,const QJsonObject& j) {
         QSaveFile file(name);
         auto data=QJsonDocument(j).toJson(QJsonDocument::Compact);
-        if (file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && file.commit()) return true;
+        if (file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && file.commit() &&
+            load(name)==j) return true;
         qCritical()<<"扫描待办未持久化"<<name<<j["path"]<<file.errorString();
         return false;
     }
-    bool commit(const QString& name,QJsonObject& j) {
+    bool commit(const QString& name,QJsonObject& j,const QJsonObject& prefix={}) {
         const auto path=j["path"].toString();
         Handle parent{directory(QFileInfo(path).absolutePath())};
         if (parent.id().isEmpty() || parent.id()!=j["parent"].toString() || j["conflict"].toBool()) return false;
@@ -105,6 +107,12 @@ class Journal {
         DWORD n=0;
         if (!ReadFile(file.h,before.data(),before.size(),&n,nullptr) || n!=before.size() ||
             n<offset || hash(before.left(offset))!=j["digest"].toString()) return false;
+        if (!prefix.isEmpty()) {
+            auto size=prefix["size"].toInteger(-1);
+            if (size<=0 || size>offset || hash(before.left(size))!=prefix["digest"].toString()) return false;
+            // Persist only after pinning and verifying the latest file and cutoff prefix.
+            if (!persist(name,j)) return false;
+        }
         const auto pending=bytes(j,"pending");
         if (!pending.startsWith(before.mid(offset))) return false;
         auto tail=pending.mid(n-offset);
@@ -156,7 +164,102 @@ public:
             if (!j["os"].toString().isEmpty() && !bytes(j,"pending").isEmpty() &&
                 name==root+"/"+j["key"].toString()+".json") commit(name,j);
         }
+        recoverTimeouts();
     }
+    bool preserve(const QJsonObject& item) {
+        return persist(root+"/"+uuid()+".unsettled",{{"format",2},{"bindings",QJsonArray{item}}});
+    }
+    bool retained(const Target& t,const QString& id,int rev,const QString& digest) const {
+        auto j=load(root+"/"+indexKey(t)+".json");
+        return !bytes(j,"pending").isEmpty() && j[id+"/"+QString::number(rev)].toString()==digest;
+    }
+    QJsonObject proof(const Target& t) const {
+        const auto j=files.value(indexKey(t));
+        QJsonObject proof;
+        for (auto k:{"key","path","parent","fileId","os","size","digest","seq","owner"})
+            proof[k]=j[k];
+        proof["pending"]=!j["pending"].toString().isEmpty();
+        return proof;
+    }
+private:
+    static void stage(QJsonObject& j,QString record,int revision,QString kind,QString body,bool conflict) {
+        auto key=record+"/"+QString::number(revision);
+        auto content=body.toUtf8();
+        auto id=j["fileId"].toString();
+        auto open=j["open"].toObject();
+        if (kind=="summary") open.remove(record);
+        else if (kind!="fragment") open[record]=QJsonObject{{"revision",revision},{"phase",kind},{"evidence",body}};
+        j["open"]=open;
+        j["indexed"]=false;
+        j[key]=hash(content);
+        auto seq=j["seq"].toInt()+1;
+        j["seq"]=seq;
+        if (conflict) j["conflict"]=true;
+        auto block=QString("\n<!-- PAE-SCAN v4 fileId=%1 seq=%2 recordId=%3 revision=%4 kind=%5 -->\n")
+            .arg(id).arg(seq).arg(record).arg(revision).arg(kind).toUtf8()+content+
+            "\n<!-- committed sha256="+hash(content).toLatin1()+" -->\n";
+        j["pending"]=QString::fromLatin1((bytes(j,"pending")+block).toBase64());
+    }
+    bool recover(const QJsonObject& item) {
+        const auto saved=item["proof"].toObject();
+        const auto id=item["record"].toString();
+        const auto dir=item["directory"].toString();
+        const auto key=indexKey({dir,item["parent"].toString(),0});
+        const auto name=root+"/"+key+".json";
+        QLockFile lock(name+".lock");
+        if (!item["complete"].toBool() || id.isEmpty() || saved["key"]!=key ||
+            saved["os"].toString().isEmpty() || saved["fileId"].toString().isEmpty() ||
+            !lock.tryLock() || QFile::exists(name)) return false;
+        auto j=load(root+"/"+key+".state");
+        for (auto k:{"key","path","parent","fileId","os"})
+            if (saved[k]!=j[k]) return false;
+        if (j["path"].toString()!=dir+"/"+QFileInfo(dir).fileName()+"_scandata.md" ||
+            j["seq"].toInt()<saved["seq"].toInt() || j["conflict"].toBool() ||
+            !bytes(j,"pending").isEmpty()) return false;
+        int rev=item["revision"].toInt();
+        if (rev<1 || j[id+"/"+QString::number(rev)]!=item["lastHash"] ||
+            item["lastHash"].toString().isEmpty()) return false;
+        auto open=j["open"].toObject();
+        for (const auto value:item["blocks"].toArray()) {
+            auto b=value.toObject();
+            auto kind=b["kind"].toString();
+            auto body=b["body"].toString();
+            auto revision=id+"/"+QString::number(++rev);
+            if (b["revision"].toInt()!=rev || hash(body.toUtf8())!=b["sha256"].toString()) return false;
+            if (j.contains(revision)) {
+                if (j[revision]!=b["sha256"]) return false;
+                continue;
+            }
+            if (j["owner"]!=saved["owner"] || open[id].toObject()["revision"].toInt()!=rev-1 ||
+                (kind!="control" && kind!="summary" && kind!="excluded" && kind!="plan")) return false;
+            stage(j,id,rev,kind,body,false);
+            open=j["open"].toObject();
+        }
+        if (open.contains(id)) return false;
+        return commit(name,j,saved) && !QFile::exists(name);
+    }
+    void recoverTimeouts() {
+        for (auto leaf:QDir(root).entryList({"*.unsettled"},QDir::Files)) {
+            const auto path=root+"/"+leaf;
+            auto report=load(path);
+            if (report["format"].toInt()!=2) continue;
+            QJsonArray remaining;
+            for (auto value:report["bindings"].toArray()) {
+                auto item=value.toObject();
+                if (!recover(item)) {
+                    item["error"]="未定稿：缺少结算或原文件身份、内容、修订、锁未通过核验";
+                    remaining.append(item);
+                }
+            }
+            if (remaining.isEmpty() && report["unconfirmed"].toArray().isEmpty() &&
+                !report["overflow"].toInteger()) QFile::remove(path);
+            else {
+                report["bindings"]=remaining;
+                persist(path,report);
+            }
+        }
+    }
+public:
     bool append(const Target& t,QString record,int revision,QString kind,QString body,bool conflict=false) {
         auto leaf=QFileInfo(t.dir).fileName();
         const QString path=t.dir+"/"+leaf+"_scandata.md";
@@ -193,7 +296,6 @@ public:
                                 {"size",0},{"digest",hash({})}};
             j["owner"]=instance;
         }
-        QString id=j["fileId"].toString();
         auto key=record+"/"+QString::number(revision);
         auto content=body.toUtf8();
         if (j.contains(key)) {
@@ -202,19 +304,7 @@ public:
             if (!ok) qWarning()<<"扫描重复修订冲突或待写"<<key<<path;
             return ok;
         }
-        auto open=j["open"].toObject();
-        if (kind=="summary") open.remove(record);
-        else if (kind!="fragment") open[record]=QJsonObject{{"revision",revision},{"phase",kind},{"evidence",body}};
-        j["open"]=open;
-        j["indexed"]=false;
-        j[key]=hash(content);
-        auto seq=j["seq"].toInt()+1;
-        j["seq"]=seq;
-        if (conflict) j["conflict"]=true;
-        auto block=QString("\n<!-- PAE-SCAN v4 fileId=%1 seq=%2 recordId=%3 revision=%4 kind=%5 -->\n")
-            .arg(id).arg(seq).arg(record).arg(revision).arg(kind).toUtf8()+content+
-            "\n<!-- committed sha256="+hash(content).toLatin1()+" -->\n";
-        j["pending"]=QString::fromLatin1((bytes(j,"pending")+block).toBase64());
+        stage(j,record,revision,kind,body,conflict);
         persist(name,j);
         if (commit(name,j)) {
             j["indexed"]=!locks.contains(name);
