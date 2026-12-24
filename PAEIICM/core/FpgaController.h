@@ -90,6 +90,7 @@ class FpgaController
     std::array<bool,8> invalid{};
     StopIntent intent{};
     bool quit = false, opened = false, startAttempted_ = false, temporary = false, cancelConnect = false;
+    bool recheckIdle_ = false;
     bool allowFinalPublish_ = false, stoppingStart_ = false;
     uint32_t stopRunId_ = 0;
     uint64_t stopConnGen_ = 0;

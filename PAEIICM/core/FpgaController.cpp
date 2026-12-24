@@ -172,6 +172,10 @@ bool FpgaController::submit(Compiled c, bool returning)
 }
 void FpgaController::stopping(I why, std::string msg, bool requested)
 {
+    // The motion credential is immutable while Stopping holds the operation.
+    recheckIdle_ = requested && why == I::KeepConnected && view.state == S::ConnectedIdle &&
+        view.remaining && lastId && view.verified && !view.takeover &&
+        motionConnection == view.connectionGen && motionOp == view.opGen;
     allowFinalPublish_ = requested && view.state == S::Running;
     stoppingStart_ = view.state == S::Starting;
     stopRunId_ = view.activeRunId;
@@ -301,7 +305,13 @@ void FpgaController::confirm(Lock &l)
         reason += startAttempted_ ? " / 本轮启动未确认，最终计数未确认" : " / 本轮未启动，最终计数未确认";
     view.takeover = false;
     startAttempted_ = false;
-    finishMotion(trusted ? &finalStatus : nullptr);
+    if (recheckIdle_ && !reopened && !quit && intent == I::KeepConnected && view.verified &&
+        motionConnection == view.connectionGen && motionOp + 1 == view.opGen &&
+        !finalStatus.state && !finalStatus.fault && finalStatus.quiescent &&
+        finalStatus.runId == lastId && finalStatus.counts[0] == lastSteps)
+        motionOp = view.opGen;
+    else
+        finishMotion(trusted ? &finalStatus : nullptr);
     view.closeReady = intent == I::CloseAppAfter;
     if (intent != I::KeepConnected || !view.verified || reopened)
         release();
