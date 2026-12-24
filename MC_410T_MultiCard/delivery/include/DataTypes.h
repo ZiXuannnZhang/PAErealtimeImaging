@@ -6,6 +6,7 @@
 #include <atomic>
 #include <string>
 #include "Constants.h"
+#include "TriggerSeqMath.h"
 #include "RoundIdentity.h"
 #include "PaimageAcquisition/PhysicalRoundNormalizer.h"
 
@@ -14,7 +15,7 @@
 // ============================================================
 struct DataPacket {
     uint16_t packetSeq  = 0;                       // 包序号（0-based，单次触发内）
-    uint16_t triggerSeq = 0;                       // 触发序号（uint16 回绕，200Hz 时 327s 回绕）
+    uint16_t triggerSeq = 0;                       // 触发序号（15-bit 回绕 0..32767，200Hz 约 164s / 40Hz 约 819s 回绕）
     int      cardIndex  = -1;                      // 卡号（0-based）
     uint16_t dataSize   = UDP_PAYLOAD_BYTES;       // 有效载荷字节数（最后一包可能 < 1440）
     uint32_t sourceIPv4 = 0;                       // 源 IP（uint32 网络字节序），FileSaver 用于判断是否切换文件
@@ -239,7 +240,7 @@ struct CardStats {
 
         const uint16_t latestTrigger = rawLastTriggerSeq.load(std::memory_order_relaxed);
         const uint16_t latestPacket = rawLastPacketSeq.load(std::memory_order_relaxed);
-        const int16_t triggerDelta = static_cast<int16_t>(triggerSeq - latestTrigger);
+        const int16_t triggerDelta = paimage::diffTriggerSeq(triggerSeq, latestTrigger);
         if (triggerDelta < 0) {
             crossTriggerLateArrivalEvents.fetch_add(1, std::memory_order_relaxed);
             return;

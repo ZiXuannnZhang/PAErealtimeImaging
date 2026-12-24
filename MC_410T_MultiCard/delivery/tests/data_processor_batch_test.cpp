@@ -154,13 +154,26 @@ bool testRawReceiveOrderTracker()
                    && packetWrapSnapshot.sameTriggerBackstepEvents == 0,
                QStringLiteral("packet sequence uint16 wrap")) && ok;
 
+    CardStats stream;
+    for (int i = 0; i < 4100; ++i)
+        for (int p = 0; p < 42; ++p)
+            stream.observeRawReceive((30574 + i) % 32768, p);
+    const auto end = stream.snapshot();
+    if (!check(end.lastTriggerSeq == 1905 && end.crossTriggerLateArrivalEvents == 0,
+               QStringLiteral("4100 trigger raw receive rollover"))) return false;
+    QTextStream(stdout) << "PASS CardStats 4100x42 last=1905 late=0" << Qt::endl;
+
     CardStats triggerWrap;
-    triggerWrap.observeRawReceive(65535, 1);
+    triggerWrap.observeRawReceive(32767, 41);
     triggerWrap.observeRawReceive(0, 0);
-    triggerWrap.observeRawReceive(65535, 2);
+    triggerWrap.observeRawReceive(0, 2);
+    triggerWrap.observeRawReceive(32767, 42);
     const auto triggerWrapSnapshot = triggerWrap.snapshot();
-    return check(triggerWrapSnapshot.crossTriggerLateArrivalEvents == 1,
-                 QStringLiteral("trigger sequence uint16 wrap/late arrival")) && ok;
+    return check(triggerWrapSnapshot.lastTriggerSeq == 0
+                     && triggerWrapSnapshot.crossTriggerLateArrivalEvents == 1
+                     && triggerWrapSnapshot.sameTriggerForwardGapEvents == 1
+                     && triggerWrapSnapshot.sameTriggerForwardGapPackets == 1,
+                 QStringLiteral("trigger sequence 15-bit wrap/late arrival")) && ok;
 }
 
 bool testAssemblyRejectionClassification()
@@ -284,14 +297,26 @@ bool testMissingTriggerEmptyBufferGapPath()
                  QStringLiteral("B3 empty-buffer gap accumulates per missing trigger"));
 }
 
-// B4 uint16 wrap / backstep / reset recovery
+// B4 15-bit wrap / backstep / reset recovery
 bool testMissingTriggerWrapForward()
 {
+    {
+        DataProcessor partial(0, nullptr, nullptr, sixPacketConfig());
+        partial.setMeasureEnabled(true);
+        for (int p = 0; p < 3; ++p) partial.enqueuePacket(triggerPacket(32767, p));
+        for (int p = 0; p < 6; ++p) partial.enqueuePacket(triggerPacket(0, p));
+        partial.drainBatchForTest();
+        const auto s = partial.statsSnapshot();
+        if (!check(s.triggersPartial == 1 && s.triggersComplete == 1 &&
+                   s.missingTriggerCount == 0 && s.staleTriggerPacketsDiscarded == 0 &&
+                   s.packetsDropped == 3, QStringLiteral("wrap before first flush"))) return false;
+        QTextStream(stdout) << "PASS first flush 32767->0 partial=1 complete=1 missing=0 stale=0 dropped=3" << Qt::endl;
+    }
     DataProcessor processor(0, nullptr, nullptr, testConfig());  // 1 包/触发
     processor.setMeasureEnabled(true);
 
-    processor.enqueuePacket(triggerPacket(65534, 0));  // 完成并 flush
-    processor.enqueuePacket(triggerPacket(1, 0));      // wrap forward：T65535/T0 缺失
+    processor.enqueuePacket(triggerPacket(32766, 0));  // 完成并 flush
+    processor.enqueuePacket(triggerPacket(1, 0));      // wrap forward：T32767/T0 缺失
     processor.enqueuePacket(triggerPacket(0, 0));      // 小幅回退=迟到包：stale，不计跳号
     processor.drainBatchForTest();
     const auto stats = processor.statsSnapshot();

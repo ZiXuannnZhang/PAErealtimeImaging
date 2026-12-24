@@ -1,4 +1,5 @@
 #include "ImagingSvc.h"
+#include "TriggerSeqMath.h"
 #include "ImagingSvcExit.h"
 #include "ImagingSharedMemory.h"
 #include "RingFbpArtifact.h"
@@ -25,7 +26,7 @@ static int faultChild(QCoreApplication& app) {
 static paimage::RingBlockEvidence prefixLoss(int size){
     paimage::RingTriggerOrder order;
     for(int n=6;n<6+size;++n)
-        order.observe(n,uint16_t(65532+n+1),0,65532);
+        order.observe(n,paimage::addTriggerSeq(32764,n+1),0,32764);
     const auto proof=order.evidence(size-1,size+5,size);
     need(proof.mismatch() && proof.logicalBlock==0,"missing prefix evidence");
     return proof;

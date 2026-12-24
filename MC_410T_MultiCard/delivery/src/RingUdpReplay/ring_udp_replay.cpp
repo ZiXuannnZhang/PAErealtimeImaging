@@ -10,9 +10,10 @@
 //
 // 用法：
 //   ring_udp_replay --data D:\zzx\data\20260519\14.dat --id 14
-//                    [--depth 4000] [--bits 32] [--rate 0] [--triggers 0]
+//                    [--depth 4000] [--bits 32] [--rate 0] [--triggers 0] [--start-trigger 0]
 
 #include "Constants.h"
+#include "TriggerSeqMath.h"
 
 #include <algorithm>
 #include <chrono>
@@ -55,6 +56,26 @@ int argInt(const std::vector<std::string>& args, const std::string& key, int def
     return def;
 }
 
+bool parseStartTriggerArg(const std::vector<std::string>& args, int& outValue) {
+    outValue = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] != "--start-trigger") continue;
+        if (i + 1 >= args.size()) return false;
+        const std::string& raw = args[i + 1];
+        if (raw.empty() || raw[0] == '+' || raw[0] == '-') return false;
+        std::size_t parsedLen = 0;
+        unsigned long parsed = 0;
+        try {
+            parsed = std::stoul(raw, &parsedLen, 10);
+        } catch (...) {
+            return false;
+        }
+        if (parsedLen != raw.size() || parsed > paimage::kTriggerSeqMask) return false;
+        outValue = static_cast<int>(parsed);
+    }
+    return true; // 省略时默认 0
+}
+
 bool readColumn(std::ifstream& f, int sampDepth, long long col0,
                 std::vector<double>& col) {
     col.resize(sampDepth);
@@ -80,7 +101,12 @@ int main(int argc, char** argv) {
     if (dataPath.empty()) {
         std::fprintf(stderr,
             "usage: ring_udp_replay --data <14.dat> [--id 14] [--depth 4000] "
-            "[--bits 16|32] [--rate 0] [--triggers 0]\n");
+            "[--bits 16|32] [--rate 0] [--triggers 0] [--start-trigger 0]\n");
+        return 2;
+    }
+    int startTrigger = 0;
+    if (!parseStartTriggerArg(args, startTrigger)) {
+        std::fprintf(stderr, "--start-trigger requires a decimal integer in [0, 32767]\n");
         return 2;
     }
     if (bits != 16 && bits != 32) {
@@ -114,8 +140,8 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr,
         "replay: %s id=%d depth=%d bits=%d K=%d triggers=%d "
-        "packetsPerTrig=%d ports=%d~%d\n",
-        dataPath.c_str(), id, depth, bits, K, nTriggers, packetsPerTrig,
+        "startTrigger=%d packetsPerTrig=%d ports=%d~%d\n",
+        dataPath.c_str(), id, depth, bits, K, nTriggers, startTrigger, packetsPerTrig,
         portBase, portBase + nCards - 1);
 
 #ifdef _WIN32
@@ -182,7 +208,8 @@ int main(int argc, char** argv) {
             for (int p = 0; p < packetsPerTrig; ++p) {
                 const uint16_t packetSeq =
                     static_cast<uint16_t>(static_cast<uint64_t>(g) * packetsPerTrig + p);
-                const uint16_t triggerSeq = static_cast<uint16_t>(g);
+                const uint16_t triggerSeq =
+                    paimage::maskTriggerSeq(static_cast<uint64_t>(startTrigger) + static_cast<uint64_t>(g));
                 pkt[0] = static_cast<uint8_t>(packetSeq & 0xFF);
                 pkt[1] = static_cast<uint8_t>((packetSeq >> 8) & 0xFF);
                 pkt[2] = static_cast<uint8_t>(triggerSeq & 0xFF);

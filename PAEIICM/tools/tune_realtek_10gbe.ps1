@@ -1,147 +1,237 @@
-# Tune Realtek USB 10GbE Family Controller for low-latency / burst UDP DAQ capture.
-# Must be run elevated (Administrator). Writes a summary log to $LogPath.
+# Realtek USB / PCIe 10GbE capture adapters. Audit needs no elevation.
 param(
+    [string]$AdapterName = '',
+    [string]$TargetIPv4 = '',
+    [string]$DefaultCaptureIPv4 = '192.168.0.1',
+    [switch]$AuditOnly,
+    [switch]$DisableFlowControl,
     [string]$LogPath = (Join-Path $env:TEMP 'realtek_10gbe_tune.log')
 )
 
 $ErrorActionPreference = 'Stop'
 $lines = New-Object System.Collections.Generic.List[string]
-function Log([string]$msg) {
-    $lines.Add($msg)
-    Write-Host $msg
+$failureCount = 0
+function Log([string]$message) {
+    $lines.Add($message)
+    Write-Host $message
 }
-
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Log 'ERROR: This script requires Administrator privileges.'
-    $lines | Set-Content -Path $LogPath -Encoding UTF8
-    exit 5
+function RecordFailure([string]$message) {
+    $script:failureCount++
+    Log "FAIL $message"
 }
-
-$nic = Get-NetAdapter | Where-Object { $_.InterfaceDescription -like '*Realtek USB 10GbE*' } | Select-Object -First 1
-if (-not $nic) {
-    Log 'ERROR: Realtek USB 10GbE Family Controller not found.'
-    $lines | Set-Content -Path $LogPath -Encoding UTF8
-    exit 2
+function Finish([int]$code) {
+    Log "Exit=$code failures=$failureCount"
+    $lines | Set-Content -LiteralPath $LogPath -Encoding UTF8
+    exit $code
 }
-
-Log "Target adapter: Name=$($nic.Name) | Desc=$($nic.InterfaceDescription) | PnP=$($nic.PnPDeviceID) | Status=$($nic.Status) | Speed=$($nic.LinkSpeed)"
-
-# 1. Advanced adapter properties (apply with -NoRestart, then restart adapter once)
-$desired = [ordered]@{
-    '*EEE'                   = '0'
-    'EnableExtraPowerSaving' = '0'
-    '*IdleRestriction'       = '1'
-    'GigaLite'               = '0'
-    'EnableGreenEthernet'    = '0'
-    'AdvancedEEE'            = '0'
-    'EnableAdaptiveLinkCap'  = '0'
-    'BatteryModeLinkSpeed'   = '0'
-    'WolShutdownLinkSpeed'   = '2'
-    '*PMARPOffload'          = '0'
-    '*PMNSOffload'           = '0'
-    '*WakeOnMagicPacket'     = '0'
-    '*WakeOnPattern'         = '0'
-    'WakeOnLinkChange'       = '0'
-    '*RscIPv4'               = '0'
-    '*RscIPv6'               = '0'
-    '*RSS'                   = '1'
-    '*NumRssQueues'          = '4'
-    'ReceiveBufferLen'       = '256'
-    'TransmitBufferLen'      = '256'
-    'PendingReceives'        = '64'
-    'PendingTransmits'       = '64'
+function IsAdministrator {
+    $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
-
-$existing = @{}
-foreach ($p in (Get-NetAdapterAdvancedProperty -Name $nic.Name)) {
-    $existing[$p.RegistryKeyword] = $p
+function Supported($adapter) {
+    $adapter.InterfaceDescription -like '*Realtek PCIe 10GbE*' -or
+        $adapter.InterfaceDescription -like '*Realtek USB 10GbE*'
 }
-
-foreach ($kv in $desired.GetEnumerator()) {
-    $k = $kv.Key
-    $v = $kv.Value
-    if (-not $existing.ContainsKey($k)) {
-        Log "SKIP missing property: $k"
-        continue
+function ShowAdapters($items) {
+    foreach ($item in $items) {
+        Log "Index=$($item.InterfaceIndex) Name=$($item.Name) Desc=$($item.InterfaceDescription) PnP=$($item.PnPDeviceID) LinkSpeed=$($item.LinkSpeed)"
     }
-    $cur = ($existing[$k].RegistryValue -join ',')
-    if ($cur -eq $v) {
-        Log "OK already set: $k = $v"
-        continue
+}
+function ReadProperties {
+    $map = @{}
+    foreach ($p in (Get-NetAdapterAdvancedProperty -Name $literalName -AllProperties)) {
+        if ($p.Name -ne $nic.Name) { throw "Unexpected adapter: $($p.Name)" }
+        Log ("RegistryKeyword={0} DisplayName={1} RegistryValue={2} DisplayValue={3} ValidRegistryValues={4} NumericMin={5} NumericMax={6} NumericStep={7}" -f
+            $p.RegistryKeyword, $p.DisplayName, ($p.RegistryValue -join ','), $p.DisplayValue, ($p.ValidRegistryValues -join ','),
+            $p.NumericParameterMinValue, $p.NumericParameterMaxValue, $p.NumericParameterStepValue)
+        if ($p.RegistryKeyword) { $map[$p.RegistryKeyword] = $p }
+    }
+    return $map
+}
+function NumericRange($property) {
+    $min = $max = $step = 0L
+    if (![long]::TryParse([string]$property.NumericParameterMinValue, [ref]$min) -or
+        ![long]::TryParse([string]$property.NumericParameterMaxValue, [ref]$max) -or
+        $min -gt $max) { return $null }
+    if (![long]::TryParse([string]$property.NumericParameterStepValue, [ref]$step) -or $step -le 0) {
+        $step = 1L
+    }
+    return [pscustomobject]@{Min=$min; Max=$max; Step=$step}
+}
+function IsDeclaredValue($property, [string]$target) {
+    if ($property.ValidRegistryValues) {
+        return [string[]]$property.ValidRegistryValues -ccontains $target
+    }
+    $range = NumericRange $property
+    $value = 0L
+    return $null -ne $range -and [long]::TryParse($target, [ref]$value) -and
+        $range.Min -le $value -and $value -le $range.Max -and
+        ($value - $range.Min) % $range.Step -eq 0
+}
+function ApplyPower([string[]]$arguments) {
+    try {
+        & powercfg @arguments | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "exit=$LASTEXITCODE" }
+        Log "SET powercfg $arguments"
+    } catch { RecordFailure "powercfg $arguments $_" }
+}
+
+try {
+    if (-not $AuditOnly -and -not (IsAdministrator)) {
+        Log 'Administrator privileges required for tuning.'
+        Finish 5
+    }
+    $adapters = @(Get-NetAdapter)
+    $addresses = @(Get-NetIPAddress -AddressFamily IPv4)
+    $captureIndices = @($addresses | Where-Object { $_.IPAddress -eq $DefaultCaptureIPv4 } |
+        Select-Object -ExpandProperty InterfaceIndex -Unique)
+    if ($AdapterName) {
+        $matchesByNic = $adapters | Where-Object { $_.Name -eq $AdapterName }
+    } elseif ($TargetIPv4) {
+        $indices = @($addresses | Where-Object { $_.IPAddress -eq $TargetIPv4 } |
+            Select-Object -ExpandProperty InterfaceIndex -Unique)
+        $matchesByNic = $adapters | Where-Object { $_.InterfaceIndex -in $indices }
+    } else {
+        $matchesByNic = $adapters | Where-Object { Supported $_ }
+    }
+    $candidates = @($matchesByNic | Sort-Object InterfaceIndex -Unique)
+    if (!$candidates.Count) {
+        Log 'No match. Physical adapters:'
+        ShowAdapters (Get-NetAdapter -Physical)
+        Finish 2
+    }
+    if ($candidates.Count -gt 1) {
+        $preferred = @($candidates | Where-Object { $_.InterfaceIndex -in $captureIndices })
+        if ($preferred.Count -ne 1) {
+            Log 'Ambiguous selection. Specify -AdapterName or -TargetIPv4.'
+            ShowAdapters $candidates
+            Finish 3
+        }
+        $candidates = $preferred
+    }
+    $nic = $candidates[0]
+    ShowAdapters $nic
+    $usb = $nic.PnPDeviceID -like 'USB\*'
+    if (!(Supported $nic) -or (!$usb -and $nic.PnPDeviceID -notlike 'PCI\*')) {
+        Log 'Unsupported adapter or bus.'
+        Finish 4
+    }
+    if (!$AuditOnly -and !$AdapterName -and !$TargetIPv4 -and $nic.InterfaceIndex -notin $captureIndices) {
+        Log "No $DefaultCaptureIPv4 binding. Specify -AdapterName or -TargetIPv4 explicitly."
+        Finish 6
+    }
+    $ips = $addresses | Where-Object { $_.InterfaceIndex -eq $nic.InterfaceIndex }
+    Log "IPv4=$($ips.IPAddress -join ',')"
+    # NetAdapter -Name accepts wildcards even after literal selection.
+    $literalName = [Management.Automation.WildcardPattern]::Escape($nic.Name)
+    $before = ReadProperties
+    if ($AuditOnly) { Finish 0 }
+
+    $desired = [ordered]@{
+        '*EEE'='0'; 'AdvancedEEE'='0'; 'EnableGreenEthernet'='0'; 'GigaLite'='0'
+        'PowerSavingMode'='0'; '*PMARPOffload'='0'; '*PMNSOffload'='0'
+        '*WakeOnMagicPacket'='0'; '*WakeOnPattern'='0'; 'WakeOnLinkChange'='0'
+        'WolShutdownLinkSpeed'='2'; '*RscIPv4'='0'; '*RscIPv6'='0'; '*RSS'='1'
+    }
+    if ($DisableFlowControl) { $desired['*FlowControl'] = '0' }
+    if ($usb) {
+        $desired += [ordered]@{
+            'EnableExtraPowerSaving'='0'; '*IdleRestriction'='1'; 'BatteryModeLinkSpeed'='0'
+            'EnableAdaptiveLinkCap'='0'; 'ReceiveBufferLen'='256'; 'TransmitBufferLen'='256'
+            'PendingReceives'='64'; 'PendingTransmits'='64'; '*NumRssQueues'='4'
+        }
+        $subgroup = '2a737441-1930-4402-8d77-b2bebba308a3'
+        $setting = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+    } else {
+        $caps = @{'*ReceiveBuffers'=2048; '*TransmitBuffers'=2048; '*NumRssQueues'=4}
+        foreach ($key in $caps.Keys) {
+            $best = 0
+            $property = $before[$key]
+            if ($property.ValidRegistryValues) {
+                foreach ($value in $property.ValidRegistryValues) {
+                    $number = 0
+                    if ([int]::TryParse($value, [ref]$number) -and $number -gt $best -and $number -le $caps[$key]) {
+                        $best = $number
+                    }
+                }
+            } else {
+                $range = NumericRange $property
+                if ($range) {
+                    $upper = [Math]::Min($range.Max, [long]$caps[$key])
+                    if ($upper -ge $range.Min) {
+                        $best = $range.Min + [long][Math]::Floor(($upper - $range.Min) / $range.Step) * $range.Step
+                    }
+                }
+            }
+            if ($best -gt 0) { $desired[$key] = [string]$best }
+            else { Log "SKIP $key no declared value within cap" }
+        }
+        $subgroup = '501a4d13-42af-4429-9fd1-a8218c268e20'
+        $setting = 'ee12f906-d277-404b-b6da-e5fa1a576df5'
+    }
+
+    $verify = @{}
+    foreach ($key in $desired.Keys) {
+        $target = $desired[$key]
+        $property = $before[$key]
+        if (!(IsDeclaredValue $property $target)) {
+            Log "SKIP $key absent or value $target not declared"
+            continue
+        }
+        $verify[$key] = $target
+        if (($property.RegistryValue -join ',') -eq $target) { continue }
+        try {
+            Set-NetAdapterAdvancedProperty -Name $literalName -RegistryKeyword $key -RegistryValue $target -NoRestart
+            Log "SET $key=$target"
+        } catch { RecordFailure "set $key=$target $_" }
     }
     try {
-        Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword $k -RegistryValue $v -NoRestart
-        Log "SET $k : $cur -> $v"
-    } catch {
-        Log "FAIL $k ($cur -> $v): $($_.Exception.Message)"
-    }
-}
+        Restart-NetAdapter -Name $literalName -Confirm:$false
+        Start-Sleep -Seconds 3
+    } catch { RecordFailure "restart $_" }
 
-Log 'Restarting adapter to apply all advanced properties...'
-Restart-NetAdapter -Name $nic.Name
-Start-Sleep -Seconds 3
+    Log 'powercfg changes the entire current Windows power plan.'
+    ApplyPower @('/setacvalueindex','SCHEME_CURRENT',$subgroup,$setting,'0')
+    ApplyPower @('/setdcvalueindex','SCHEME_CURRENT',$subgroup,$setting,'0')
+    ApplyPower @('/setactive','SCHEME_CURRENT')
 
-# 2. Disable Windows Power Plan USB Selective Suspend (AC & DC)
-try {
-    & powercfg /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 | Out-Null
-    & powercfg /setdcvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 | Out-Null
-    & powercfg /setactive SCHEME_CURRENT | Out-Null
-    Log 'SET PowerPlan USB Selective Suspend (AC & DC) -> 0 (Disabled)'
-} catch {
-    Log "FAIL PowerPlan USB Selective Suspend: $($_.Exception.Message)"
-}
-
-# 3. Disable Device Manager "Allow the computer to turn off this device to save power"
-#    along the exact parent USB chain of this NIC.
-try {
-    $chain = New-Object System.Collections.Generic.List[string]
+    $chain = @()
     $curId = $nic.PnPDeviceID
-    for ($depth = 0; $depth -lt 8 -and $curId; $depth++) {
-        $chain.Add($curId)
-        $parentProp = Get-PnpDeviceProperty -InstanceId $curId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
-        if ($parentProp -and $parentProp.Data) {
-            $curId = [string]$parentProp.Data
-        } else {
-            break
+    if ($usb) {
+        while ($curId -and $curId -notin $chain) {
+            if ($curId -notlike 'USB\*') { break }
+            $chain += $curId
+            $parent = Get-PnpDeviceProperty -InstanceId $curId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
+            $curId = if ($parent -and $parent.Data) { $parent.Data } else { $null }
+        }
+    } else {
+        $chain += $curId
+    }
+    Log "Device power targets: $($chain -join ' -> ')"
+    $objects = Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable
+    foreach ($id in $chain) {
+        $pattern = '^' + [regex]::Escape($id) + '(?:_\d+)?$'
+        foreach ($obj in ($objects | Where-Object { $_.InstanceName -match $pattern })) {
+            if (!$obj.Enable) { continue }
+            try {
+                Set-CimInstance -InputObject $obj -Property @{Enable=$false}
+                Log "SET MSPower_DeviceEnable=False $($obj.InstanceName)"
+            } catch { RecordFailure "device power $($obj.InstanceName) $_" }
         }
     }
-    Log ("USB device chain: " + ($chain -join ' -> '))
-
-    $pwrObjs = Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue
-    foreach ($devId in $chain) {
-        $escaped = [Regex]::Escape($devId)
-        $matched = $pwrObjs | Where-Object { $_.InstanceName -imatch $escaped }
-        foreach ($obj in $matched) {
-            if ($obj.Enable -eq $true) {
-                $obj.Enable = $false
-                Set-CimInstance -InputObject $obj
-                Log "SET MSPower_DeviceEnable=False on $($obj.InstanceName)"
-            } else {
-                Log "OK MSPower_DeviceEnable already False on $($obj.InstanceName)"
-            }
-        }
+    $current = @(Get-NetAdapter -Name $literalName | Where-Object {
+        $_.InterfaceIndex -eq $nic.InterfaceIndex -and $_.PnPDeviceID -eq $nic.PnPDeviceID
+    })
+    if ($current.Count -ne 1) { throw 'Target missing or changed after restart' }
+    ShowAdapters $current
+    $after = ReadProperties
+    foreach ($key in $verify.Keys) {
+        $actual = $after[$key].RegistryValue -join ','
+        if ($actual -ne $verify[$key]) { RecordFailure "readback $key=$actual expected=$($verify[$key])" }
     }
+    Log "FlowControl readback=$($after['*FlowControl'].RegistryValue -join ',')"
 } catch {
-    Log "WARN MSPower_DeviceEnable step: $($_.Exception.Message)"
+    RecordFailure "$_"
 }
-
-# 4. Read back verification
-$nicAfter = Get-NetAdapter -Name $nic.Name
-Log "After restart: Status=$($nicAfter.Status) | LinkSpeed=$($nicAfter.LinkSpeed)"
-Log '=== Verified Advanced Properties ==='
-$afterMap = @{}
-foreach ($p in (Get-NetAdapterAdvancedProperty -Name $nic.Name)) {
-    $afterMap[$p.RegistryKeyword] = $p
-}
-foreach ($k in $desired.Keys) {
-    if ($afterMap.ContainsKey($k)) {
-        $p = $afterMap[$k]
-        Log ("  {0,-24} = {1} ({2})" -f $k, ($p.RegistryValue -join ','), $p.DisplayValue)
-    }
-}
-
-$lines | Set-Content -Path $LogPath -Encoding UTF8
-Log "DONE. Log written to $LogPath"
-exit 0
+if ($failureCount -gt 0) { Finish 1 }
+Finish 0

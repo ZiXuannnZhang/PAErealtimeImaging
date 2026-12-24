@@ -1,4 +1,5 @@
 #include "RingBlockAssembler.h"
+#include "TriggerSeqMath.h"
 
 #include <algorithm>
 #include <chrono>
@@ -233,13 +234,13 @@ bool testSequenceWrapOverflow(Runner &r)
 {
     Fixture f;
     f.configure({1, 1}, 1, 1);
-    for (uint32_t trigger = 65530; trigger <= 65535; ++trigger)
+    for (uint32_t trigger = 32762; trigger <= 32767; ++trigger)
         f.line(0, static_cast<uint16_t>(trigger), {static_cast<float>(trigger)});
     for (uint16_t trigger = 0; trigger <= 26; ++trigger)
         f.line(0, trigger, {static_cast<float>(trigger)});
 
     f.line(1, 0, {100.0f});
-    f.line(1, 65530, {200.0f});
+    f.line(1, 32762, {200.0f});
     r.check(f.blocks.size() == 1, "wrap overflow evicted a new trigger");
     if (f.blocks.size() != 1) return false;
     r.rawBytesEqual(f.blocks.front().raw, {0.0f, 100.0f},
@@ -509,8 +510,8 @@ bool testOverlap(Runner &r)
         g->logicalTriggerIndex = n - start;
         g->isFinalLogicalTrigger = n == 13;
         g->cardId = card;
-        g->ringSequenceOrigin = uint16_t(65528 + start);
-        g->triggerSeq = uint16_t(65528 + n);
+        g->ringSequenceOrigin = paimage::addTriggerSeq(32760, start);
+        g->triggerSeq = paimage::addTriggerSeq(32760, n);
         const float value = float((n < skip ? marker : round) * 1000 + n * 10 + card * 2);
         g->freqA = {value, float(n%2)};
         g->freqB = {value+1, float(n%2)};
@@ -531,7 +532,7 @@ bool testOverlap(Runner &r)
             } else if (n == 9 || n == 13) {
                 const auto e = a.assembler.blockEvidence();
                 r.check(e.logicalBlock == (n-6)/4 && e.ordered() && !e.relativeOnly &&
-                        e.expected == uint16_t(65528+n) && e.endsInput(2) == (n == 13), "dual indices");
+                        e.expected == paimage::addTriggerSeq(32760, n) && e.endsInput(2) == (n == 13), "dual indices");
             }
         }
     }
@@ -591,7 +592,7 @@ bool testOrderedCardGroups(Runner &r)
         group->measurementSession = 1;
         group->roundGeneration = generation;
         group->logicalTriggerIndex = index;
-        group->triggerSeq = uint16_t(65535 + index);
+        group->triggerSeq = paimage::addTriggerSeq(32767, index);
         group->freqA = {float(100 * index + card * 2)};
         group->freqB = {float(100 * index + card * 2 + 1)};
         std::weak_ptr<TriggerGroup> ref(group);

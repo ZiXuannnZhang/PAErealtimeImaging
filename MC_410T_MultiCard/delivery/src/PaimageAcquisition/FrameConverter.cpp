@@ -1,4 +1,5 @@
 #include "PaimageAcquisition/FrameConverter.h"
+#include "TriggerSeqMath.h"
 #include <optional>
 #include <stdexcept>
 namespace paimage {
@@ -76,11 +77,11 @@ void FrameConverter::ControlAnchor::observe(const PhysicalRoundClassification& n
     }
     const auto remaining = n.controlsRemaining;
     if (!remaining || remaining > total) { incomplete = true; return; }
-    // Every control must predict the same first scan ID modulo 2^16.
+    // Every control must predict the same first scan ID modulo 2^15 (MC410T 15-bit counter).
     // Compare even a previously seen slot: the same ID is idempotent, a
     // different one is a contradiction. No reordering or phase correction.
-    if (origin < 0) origin = std::uint16_t(frame.trigger + std::uint16_t(remaining));
-    const auto expected = std::uint16_t(origin - std::uint16_t(remaining));
+    if (origin < 0) origin = addTriggerSeq(frame.trigger, remaining);
+    const auto expected = subTriggerSeq(static_cast<std::uint16_t>(origin), remaining);
     if (frame.trigger != expected && fault.observed < 0)
         fault = {frame.trigger, expected};
     if (remaining < next) incomplete = true;

@@ -287,8 +287,10 @@ void cardRoundDisplayContract()
     };
     auto full = [&](int card,int seq){packet(card,seq,0);packet(card,seq,1);};
     auto expect = [&](RoundIdentity key,int ca,int cb,int visible,int filtered) {
-        const auto s=out.tryCardRoundDisplaySnapshot();
-        require(s && s->round==key && s->complete[0]==std::uint64_t(ca) &&
+        auto s=out.tryCardRoundDisplaySnapshot();
+        if (!s) require(until([&]{if (!s) s=out.tryCardRoundDisplaySnapshot(); return s.has_value();}),
+                        "card round snapshot lock remained busy");
+        require(s->round==key && s->complete[0]==std::uint64_t(ca) &&
                 s->complete[1]==std::uint64_t(cb) && s->visible==std::uint64_t(visible) &&
                 s->filtered==std::uint64_t(filtered),"physical card counts and visible round agree");
     };

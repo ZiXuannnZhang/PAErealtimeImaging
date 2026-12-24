@@ -1,4 +1,5 @@
 #include "DataProcessor.h"
+#include "TriggerSeqMath.h"
 #include "FramePublisher.h"
 #define _USE_MATH_DEFINES
 #include <cmath>
@@ -234,7 +235,7 @@ int DataProcessor::processInputBatch(PacketAssemblyBuffer& assemblyBuf) {
         // 防止系统启动时网络中残留的旧触发包污染第一个触发的组装缓冲区。
         if (m_hasFlushedOnce) {
             // flush后：seqDiff≤0 → 属于已flush触发（或更旧），丢弃
-            if (static_cast<int16_t>(pkt.triggerSeq - m_lastFlushedTriggerSeq) <= 0) {
+            if (paimage::diffTriggerSeq(pkt.triggerSeq, m_lastFlushedTriggerSeq) <= 0) {
                 // ── 新一帧/新一轮测量触发序号重置识别 ───────────────────────
                 // 模拟器重发或 FPGA 重置后，首触发序号相对上一帧末触发大幅回退
                 // （远大于乱序抖动窗口）。立即重置锚点并接受当前包，
@@ -273,7 +274,7 @@ int DataProcessor::processInputBatch(PacketAssemblyBuffer& assemblyBuf) {
             }
         } else if (assemblyBuf.receivedCount() > 0) {
             // flush前（启动期）：seqDiff<0 → 属于比当前更旧的触发，丢弃
-            if (static_cast<int16_t>(pkt.triggerSeq - assemblyBuf.triggerSeq()) < 0)
+            if (paimage::diffTriggerSeq(pkt.triggerSeq, assemblyBuf.triggerSeq()) < 0)
             {
                 m_stats.staleTriggerPacketsDiscarded.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -301,7 +302,7 @@ int DataProcessor::processInputBatch(PacketAssemblyBuffer& assemblyBuf) {
             // ② 旧触发与当前包触发之间跳过的完整触发（0包到达，int16差值处理回绕）
             //    示例：oldSeq=5, pkt.triggerSeq=8 → skipGap=2 → T6+T7全部丢失
             const int16_t skipGap =
-                static_cast<int16_t>(pkt.triggerSeq - oldSeq) - 1;
+                static_cast<int16_t>(paimage::diffTriggerSeq(pkt.triggerSeq, oldSeq) - 1);
             if (skipGap > 0) {
                 m_stats.packetsDropped.fetch_add(
                     static_cast<uint32_t>(skipGap) *
@@ -328,7 +329,7 @@ int DataProcessor::processInputBatch(PacketAssemblyBuffer& assemblyBuf) {
         // 注意：didSwitch=true时步骤2的skipGap已覆盖跳过的触发，此处不再执行
         if (!didSwitch && assemblyBuf.receivedCount() == 0 && m_hasFlushedOnce) {
             const int16_t gap =
-                static_cast<int16_t>(pkt.triggerSeq - m_lastFlushedTriggerSeq) - 1;
+                static_cast<int16_t>(paimage::diffTriggerSeq(pkt.triggerSeq, m_lastFlushedTriggerSeq) - 1);
             if (gap > 0) {
                 m_stats.packetsDropped.fetch_add(
                     static_cast<uint32_t>(gap) *

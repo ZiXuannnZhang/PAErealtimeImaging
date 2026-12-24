@@ -1,8 +1,8 @@
-# Realtek USB 10GbE 网卡采集调优配置单与排坑记录
+# Realtek USB 10GbE 与 Realtek PCIe 10GbE 采集调优指南
 
 > **归档日期**：2026-12-19（实机联调确认无启动段丢包后的稳定配置）
 > **配套一键脚本**：[`tools/tune_realtek_10gbe.ps1`](tools/tune_realtek_10gbe.ps1)
-> **适用场景**：笔记本 + 外接 Realtek USB 10GbE 网卡对接 MC410T 采集卡（与 `PAimage_FPGA.exe`、`PAimageReceiverDiagnostics.exe` 联调）
+> **历史实测场景**：笔记本 + 外接 Realtek USB 10GbE 网卡对接 MC410T 采集卡（与 `PAimage_FPGA.exe`、`PAimageReceiverDiagnostics.exe` 联调）
 
 ---
 
@@ -25,22 +25,45 @@
 ### 3. 避坑要点（换机 / 换 USB 口 / 升级驱动时必查）
 - **不要强制锁千兆速率**：`连接速度和双工模式`（`*SpeedDuplex`）必须保持 **`自动侦测`**（1000BASE-T 标准依赖自动协商，强锁 1 Gbps 反而易协商异常）。
 - **不要随意开启巨型帧**：采集卡发送标准以太网帧，`巨型帧`（`*JumboPacket`）保持 **`关闭 (1514)`**。
-- **不能只改网卡高级属性**：必须同步关闭 **Windows 电源计划 USB 选择性暂停**，以及该网卡直系父级 **USB Root Hub / xHCI 主控**的电源节能。
+- **不能只改网卡高级属性**：必须同步关闭 **Windows 电源计划 USB 选择性暂停**，并检查网卡及 USB 父链的设备节能，脚本不会调整 PCI 主控。
 - **换插笔记本其他 USB/雷电口、重装驱动或换电脑后**：网卡实例号和上游 USB 链路会变化，上述选项很可能恢复默认，务必重新跑一遍调优脚本并核对配置单。
 
 ---
 
-## 二、一键应用与复现
+## 二、审计与调优
 
-以**管理员权限**运行配套脚本即可将全部网卡高级属性、Windows 电源计划 USB 选择性暂停、以及当前 USB 直系父级链路的设备电源管理一次性配置到位（仅重启 `Realtek USB 10GbE Family Controller` 一次，闪断约 3 秒，不影响 Wi-Fi）：
+在本指南所在目录执行。先用普通终端审计，核对接口索引、型号、PnP ID、IPv4、链路速率和 `-AllProperties` 返回的全部高级属性（含隐藏项和合法值）。审计只写日志，默认路径为 `$env:TEMP\realtek_10gbe_tune.log`，可用 `-LogPath` 指定。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Antigravity\PAEFPGAMODULE\fpga_control\tools\tune_realtek_10gbe.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\tools\tune_realtek_10gbe.ps1" -TargetIPv4 192.168.0.1 -AuditOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\tools\tune_realtek_10gbe.ps1" -AdapterName "以太网 3" -AuditOnly
 ```
+
+名称按字面相等匹配，优先于 IP，不展开通配符。未指定时只筛选 Realtek USB 10GbE 或 Realtek PCIe 10GbE。按接口索引去重后，多个候选中只接受唯一绑定默认采集 IP 的网卡。自动写入要求绑定 `192.168.0.1`，可用 `-DefaultCaptureIPv4` 更改。显式指定名称或 IP 可选择其他地址。
+
+核对目标后，在管理员终端执行以下命令。目标网卡会重启一次，连接会短暂中断。默认保留流控并回读，排查反压时可追加 `-DisableFlowControl`。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\tools\tune_realtek_10gbe.ps1" -TargetIPv4 192.168.0.1
+```
+
+**powercfg 会修改整个当前 Windows 电源计划的交流和电池设置，影响范围不限于选中的网卡。** USB 关闭选择性暂停，设备节能设置沿 USB 父链处理，遇首个非 USB 节点停止。PCIe 关闭链路状态电源管理，设备节能仅处理网卡自身，不遍历桥或根复合体。
+
+脚本只设置驱动声明支持的值。PCIe 收发缓冲区上限各为 2048，RSS 队列上限为 4，取上限内最大合法值。范围未知时记录 `SKIP`。不修改速率、双工或巨型帧。重启后核对目标值并检查日志中的 `FAIL`。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 审计或调优成功 |
+| 1 | 查询、设置、重启、电源操作或回读失败 |
+| 2 | 无匹配，包括未命中的字面名称 |
+| 3 | 多个候选，无法唯一选定 |
+| 4 | 型号或总线不支持 |
+| 5 | 写入需要管理员权限 |
+| 6 | 自动选择的网卡未绑定默认采集 IP，请显式指定目标 |
 
 ---
 
-## 三、已验证稳定工作的完整配置单（2026-12-19 实机回读）
+## 三、USB 历史配置单，含旧版手动或脚本设置（2026-12-19 实机回读）
 
 ### 1. 网卡与驱动基本信息
 

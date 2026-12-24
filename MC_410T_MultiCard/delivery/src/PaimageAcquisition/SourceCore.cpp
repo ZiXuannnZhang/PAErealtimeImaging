@@ -1,4 +1,5 @@
 #include "PaimageAcquisition/SourceCore.h"
+#include "TriggerSeqMath.h"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -103,7 +104,7 @@ Decision SourceCore::ingest(int c,const std::uint8_t* p,std::size_t n,Time now,s
     if(!a.active){
         // Full-trigger-gap observation, emitted exactly once per fresh
         // assembly activation (the only point both the TriggerSwitch and the
-        // empty-assembly paths pass through). Decision order: signed uint16
+        // empty-assembly paths pass through). Decision order: signed 15-bit (MC410T 0..32767)
         // wrap-aware forward progression first (delta>0 counts delta-1 and
         // moves the anchor, so wrap forward is never mistaken for a reset);
         // then a large direct back-jump (>= kTriggerResetBackJumpThreshold)
@@ -111,7 +112,7 @@ Decision SourceCore::ingest(int c,const std::uint8_t* p,std::size_t n,Time now,s
         // the anchor without counting a gap; smaller backstep/late triggers
         // neither count nor move the anchor.
         if(a.gapAnchorValid){
-            const auto delta=static_cast<std::int16_t>(trigger-a.gapAnchor);
+            const auto delta=diffTriggerSeq(trigger,a.gapAnchor);
             if(delta>0){
                 if(delta>1)event(Decision::TriggerGap,c,trigger,packet,std::uint32_t(delta-1),now,ingressId);
                 a.gapAnchor=trigger;

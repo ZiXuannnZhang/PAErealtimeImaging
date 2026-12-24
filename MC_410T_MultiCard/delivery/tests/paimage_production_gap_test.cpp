@@ -199,11 +199,11 @@ void adjacentNoGap(){
     std::cout<<"PASS B-ADD-3 production adjacent: T200->T201 missing=0 dropped=0\n";
 }
 
-// B-ADD-4: uint16 wrap forward T65534 -> T1 == missing T65535/T0 == +2.
+// B-ADD-4: 15-bit wrap forward T32766 -> T1 == missing T32767/T0 == +2.
 void wrapForward(){
     Scenario s;s.begin(512);
-    s.card.trigger(65534,1);
-    require(until([&]{return s.stats().triggersComplete==1;}),"T65534 complete");
+    s.card.trigger(32766,1);
+    require(until([&]{return s.stats().triggersComplete==1;}),"T32766 complete");
     s.card.trigger(1,1);
     require(until([&]{return s.stats().triggersComplete==2;}),"T1 complete");
     s.settle();
@@ -211,7 +211,30 @@ void wrapForward(){
     require(v.missingTriggerCount==2,"B-ADD-4 wrap missingTriggerCount == 2");
     require(v.packetsDropped==2,"B-ADD-4 wrap packetsDropped == 2 * expectedPackets(1)");
     s.end();
-    std::cout<<"PASS B-ADD-4 production wrap forward: T65534->T1 missing=2 dropped=2\n";
+    std::cout<<"PASS B-ADD-4 production wrap forward: T32766->T1 missing=2 dropped=2\n";
+}
+
+void wrapAdjacentDropAndBackstep(){
+    auto run=[](std::initializer_list<std::uint16_t> triggers, unsigned missing){
+        Scenario s; s.begin(512);
+        unsigned count=0;
+        for(auto t:triggers){
+            s.card.trigger(t,1);
+            ++count;
+            require(until([&]{return s.stats().triggersComplete==count;}),"wrap trigger complete");
+        }
+        s.settle();
+        const auto v=s.stats();
+        require(v.missingTriggerCount==missing && v.packetsDropped==missing &&
+                v.staleTriggerPacketsDiscarded==0,"wrap gap or anchor changed");
+        s.end();
+        std::cout<<"PASS production";
+        for(auto t:triggers) std::cout<<" "<<t;
+        std::cout<<" missing="<<v.missingTriggerCount<<" dropped="<<v.packetsDropped<<" stale=0\n";
+    };
+    run({32767,0,1},0);
+    run({32767,2},2);
+    run({0,32767,3},2);
 }
 
 // B-ADD-5: recent duplicate and late backstep triggers create no gap, and the
@@ -326,6 +349,7 @@ int main(int argc,char** argv){
         partialPlusGap();
         adjacentNoGap();
         wrapForward();
+        wrapAdjacentDropAndBackstep();
         backstepNoFalseGap();
         sessionResetClearsAnchor();
         sameSessionResetRecovery();

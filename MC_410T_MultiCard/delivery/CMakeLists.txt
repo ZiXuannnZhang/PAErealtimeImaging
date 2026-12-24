@@ -68,6 +68,7 @@ set(SOURCES
 
 set(HEADERS
     include/Constants.h
+    include/TriggerSeqMath.h
     include/DiagnosticRecorder.h
     include/DiagnosticExportDialog.h
     include/MeasurementSession.h

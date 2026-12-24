@@ -1,4 +1,5 @@
 #include "PaimageAcquisition/PhysicalRoundNormalizer.h"
+#include "TriggerSeqMath.h"
 #include "PaimageAcquisition/FrameConverter.h"
 #include "RingBlockAssembler.h"
 #include "RingFbpStream.h"
@@ -24,8 +25,8 @@ static void replay(Scenario scenario, int odd, int direction, bool median, int b
     PhysicalRoundNormalizer normalizer(2000);
     normalizer.setDisableCountBoundary(capOnly);
     normalizer.beginSession(1);
-    // Include a 16-bit wrap within the round.
-    constexpr unsigned start = 65000;
+    // Include a 15-bit wrap within the round.
+    constexpr unsigned start = 32200;
     normalizer.classify(1, start);
     RingBlockAssembler a;
     int enabled[8] = {1,1};
@@ -72,7 +73,7 @@ static void replay(Scenario scenario, int odd, int direction, bool median, int b
     for (int t=1; t<=2000+(capOnly || scenario==Scenario::DropBefore); ++t) {
         if (scenario==Scenario::DropBefore && t==705) continue;
         const int actual = scenario==Scenario::Swap && (t==705 || t==706) ? 1411-t : t;
-        const auto seq = std::uint16_t(start+actual);
+        const auto seq = addTriggerSeq(start,actual);
         const auto n = normalizer.classify(1,seq);
         if ((scenario==Scenario::DropAfter && t==705) ||
             (scenario==Scenario::TailHole && t==1999)) continue;
@@ -111,7 +112,7 @@ static void replay(Scenario scenario, int odd, int direction, bool median, int b
 // phase from those dimensions or let the first valid scan self-anchor.
 static void wireAnchor(int cards, int controls, bool dropFirst, int skip = 0)
 {
-    constexpr int start = 65000;
+    constexpr int start = 32200;
     const int N = 2000 + skip;
     int enabled[8] = {1,1,cards==2,cards==2};
     PhysicalRoundNormalizer norm(N);
@@ -128,7 +129,8 @@ static void wireAnchor(int cards, int controls, bool dropFirst, int skip = 0)
         const bool fault=controls && dropFirst && !round;
         need(e.mismatch()==fault && e.ordered()!=fault,"wire order decision");
         need(e.relativeOnly==!controls,"no-control disclosure");
-        if (fault) need(e.expected==start+controls+skip && e.observed==start+controls+skip+1,
+        if (fault) need(e.expected==addTriggerSeq(start,controls+skip) &&
+                        e.observed==addTriggerSeq(start,controls+skip+1),
                         "missing wire ID before first reconstructed sample");
         if (final) ++markers[round];
     });
@@ -145,7 +147,7 @@ static void wireAnchor(int cards, int controls, bool dropFirst, int skip = 0)
     source.prepareStart(1); source.completeStart(true,1);
     for(int i=0;i<2*(N+controls)+int(dropFirst);++i) {
         if(dropFirst && i==controls+skip/2) continue;
-        const auto t=std::uint16_t(start+i);
+        const auto t=addTriggerSeq(start,i);
         std::array<std::uint8_t,516> packet{};
         packet[2]=std::uint8_t(t); packet[3]=std::uint8_t(t>>8);
         for(int card=cards-1;card>=0;--card)
@@ -163,7 +165,7 @@ static void independentDomains()
     for(int generation=0;generation<3;++generation) {
         RingTriggerOrder order;
         for(int i=0;i<=4;++i) for(int card=0;card<2;++card) {
-            const auto t=std::uint16_t((card?140:65534)+generation*10+i);
+            const auto t=addTriggerSeq(card?140:32766,generation*10+i);
             auto& normalizer=card?card1:card0;
             auto n=normalizer.classify(9,t);
             if (!i && generation==1 && card) continue; // no anchor for this card only
@@ -213,7 +215,7 @@ static void prefixProperty(int cards, const std::vector<int>& permutation, Prefi
         if(final) ++markers[round];
     });
     for(int round=0;round<2;++round) {
-        const int base=round ? 300 : 65533; // cross wrap in controls or scan
+        const int base=round ? 300 : 32765; // cross wrap in controls or scan
         PhysicalRoundClassification replay;
         for(int i=0;i<controls+scan;++i) {
             int t=i;
@@ -226,12 +228,13 @@ static void prefixProperty(int cards, const std::vector<int>& permutation, Prefi
                 // same control slot must invalidate every subsequent block.
                 auto bad=std::make_shared<CardFrame>();
                 bad->measurementSession=11; bad->card=targetCard;
-                bad->trigger=++replay.triggerSeq;
+                replay.triggerSeq=addTriggerSeq(replay.triggerSeq,1);
+                bad->trigger=replay.triggerSeq;
                 converter.tagNormalization(bad,replay);
             }
             for(int card=cards-1;card>=0;--card) {
                 auto f=std::make_shared<CardFrame>();
-                f->measurementSession=11; f->card=card; f->trigger=std::uint16_t(base+t);
+                f->measurementSession=11; f->card=card; f->trigger=addTriggerSeq(base,t);
                 f->bytes.resize(4);
                 auto n=norm.classify(11,f->trigger);
                 if(!round && i==targetSlot && card==targetCard) {
@@ -293,8 +296,87 @@ static void directionWarnings()
     need(ringReconProgressState(p,2000)==RingReconProgressState::Complete,"relative software coverage");
 }
 
+static_assert(addTriggerSeq(30574,2194)==0 && addTriggerSeq(30574,4099)==1905);
+static_assert(subTriggerSeq(50,100)==32718);
+static_assert(diffTriggerSeq(0,32767)==1 && diffTriggerSeq(2,32767)==3);
+static_assert(diffTriggerSeq(32767,0)==-1 && diffTriggerSeq(10,1000)==-990);
+
+static void rolloverWire(int start, int controls, int skip, int dropped)
+{
+    constexpr int recon=4000, block=10;
+    PhysicalRoundNormalizer norm(skip+recon);
+    norm.setStartupFilterTriggerCount(controls);
+    norm.beginSession(1);
+    FrameConverter converter(16,1,0);
+    RingBlockAssembler assembler;
+    int enabled[8]={1,1};
+    assembler.configure(enabled,block,128,180.,180.,.09,2000,1,0.,1,skip);
+    int blocks=0, last=-1;
+    const int faultBlock=dropped<0 ? recon/block : (controls ? 0 : 209);
+    assembler.setBlockCallback([&](auto&&,auto&&,auto&&,int,auto const&,bool final) {
+        const auto e=assembler.blockEvidence();
+        need(e.logicalBlock==blocks && final==(blocks==399),"rollover block boundary");
+        need(e.relativeOnly==(controls==0),"rollover phase reference");
+        if(blocks<faultBlock) {
+            need(e.ordered() && !e.mismatch(),"unexpected rollover fault");
+        } else {
+            need(e.mismatch() && !e.ordered() && e.observed==(controls ? 0 : 1) &&
+                 e.expected==dropped,"first rollover contradiction");
+        }
+        if(blocks==faultBlock || (!controls && blocks==209))
+            std::cout<<"PASS block="<<blocks<<" mismatch="<<e.mismatch()
+                     <<" observed="<<e.observed<<" expected="<<e.expected<<"\n";
+        ++blocks;
+    });
+    SourceCore source({1,128,16,0},[&](Frame f) {
+        converter.tagNormalization(f,norm.classify(1,f->trigger,f->first));
+    },[&](std::uint16_t t,auto const& frames,bool) {
+        for(const auto& f:frames) {
+            const auto n=norm.classify(1,t,f->first);
+            converter.tagNormalization(f,n);
+            if(n.logicalTriggerIndex<0) continue;
+            auto g=converter.convert(f);
+            if(controls && dropped<0 && n.logicalTriggerIndex==0)
+                need(t==1 && g->ringSequenceOrigin==1,"control rollover origin");
+            last=t;
+            need(assembler.pushCardGroup(g,1),"rollover fan-in");
+        }
+    });
+    source.prepareStart(1); source.completeStart(true,1);
+    for(int i=0;i<controls+skip+recon+int(dropped>=0);++i) {
+        const int t=(start+i)%32768; // Independent wire reference.
+        if(t==dropped) continue;
+        std::array<std::uint8_t,516> packet{};
+        packet[2]=std::uint8_t(t); packet[3]=std::uint8_t(t>>8);
+        need(source.ingest(0,packet.data(),packet.size(),25000000LL*(i+1))==
+             Decision::Accepted,"rollover input");
+    }
+    need(blocks==400 && (controls || last==(dropped<0 ? 1905 : 1906)),"rollover coverage");
+    std::cout<<"PASS start="<<start<<" controls="<<controls<<" skip="<<skip
+             <<" dropped="<<dropped<<" ordered="<<faultBlock<<"/"<<blocks<<" last="<<last<<"\n";
+}
+
+static void rolloverLog1Reproduction()
+{
+    rolloverWire(30574,0,100,-1);
+    rolloverWire(30574,0,100,0);
+}
+
+static void rolloverControlAndMalformedCases()
+{
+    rolloverWire(32766,3,0,-1);
+    rolloverWire(32766,3,0,32767);
+    RingTriggerOrder order;
+    order.observe(0,32768);
+    const auto proof=order.evidence(0,1);
+    need(proof.mismatch() && !proof.ordered() && proof.observed==32768,"raw bit 15 lost");
+    std::cout<<"PASS malformed observed="<<proof.observed<<" expected="<<proof.expected<<"\n";
+}
+
 int main()
 {
+    rolloverLog1Reproduction();
+    rolloverControlAndMalformedCases();
     for (int cards : {1,2}) for (int controls : {0,1,3}) for (bool drop : {false,true})
         for (int skip : {0,6})
             wireAnchor(cards,controls,drop,skip);

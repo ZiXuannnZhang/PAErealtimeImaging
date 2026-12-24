@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include "TriggerSeqMath.h"
 
 namespace paimage {
 // Relative order is testable. The laser phase itself is not.
@@ -10,7 +11,7 @@ struct RingBlockEvidence {
     int observed = -1, expected = -1;
     bool relativeOnly = false;
     bool ordered() const noexcept {
-        return logicalBlock >= 0 && observed >= 0 && observed <= 65535 && observed == expected;
+        return logicalBlock >= 0 && isValidTriggerSeq(observed) && observed == expected;
     }
     bool mismatch() const noexcept { return logicalBlock >= 0 && observed != expected; }
     bool endsInput(int blocks) const noexcept {
@@ -37,14 +38,15 @@ public:
             actual_ = controlObserved;
             expected_ = controlExpected;
         }
-        if (origin < -1 || origin > 65535) unknown_ = true;
+        if (origin < -1 || origin > static_cast<int>(kTriggerSeqMask)) unknown_ = true;
         if (origin == -1) relativeOnly_ = true;
         if (!anchored_[card]) {
-            origin_[card] = origin >= 0 && origin <= 65535
-                ? std::uint16_t(origin) : std::uint16_t(seq - std::uint16_t(index));
+            origin_[card] = isValidTriggerSeq(origin)
+                ? static_cast<std::uint16_t>(origin)
+                : subTriggerSeq(seq, index);
             anchored_[card] = true;
         }
-        const auto expected = std::uint16_t(origin_[card] + std::uint16_t(index));
+        const auto expected = addTriggerSeq(origin_[card], index);
         if (seq != expected && actual_ < 0) {
             actual_ = seq;
             expected_ = expected;
@@ -59,7 +61,7 @@ public:
         if (block > std::uint64_t((std::numeric_limits<int>::max)())) return {};
         if (actual_ >= 0) return {int(block), actual_, expected_, relativeOnly_};
         if (unknown_) return {int(block), -1, -1};
-        const auto seq = std::uint16_t(origin_[lastCard_] + std::uint16_t(rawLast));
+        const auto seq = addTriggerSeq(origin_[lastCard_], rawLast);
         return {int(block), seq, seq, relativeOnly_};
     }
 };
