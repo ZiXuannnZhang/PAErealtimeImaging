@@ -92,7 +92,30 @@ struct Board {
         std::cout<<"reverse STEP="<<s.counts[0]<<" DAQ="<<s.counts[7]<<"\n";
     }
 };
+void idleStopBalance() {
+    for (int returned:{-1,0,500}) {
+        Board b;
+        b.start(2302,1300);
+        b.finish();
+        if (returned>=0) {
+            checkThat(b.ctl.returnMotor());
+            b.wait(Board::S::Running);
+            if (returned) b.sim->advance(b.p.edge(0,returned-1)+b.p.pulses[0].width);
+            checkThat(b.ctl.stopRun());
+            b.wait(Board::S::ConnectedIdle);
+        }
+        const unsigned balance=1300-std::max(0,returned);
+        for (int n=0;n<2;++n) {
+            checkThat(b.ctl.stopRun());
+            b.wait(Board::S::ConnectedIdle);
+            checkThat(b.ctl.snapshot().remaining==balance);
+        }
+        b.back(balance);
+        checkThat(!b.ctl.snapshot().remaining && !b.ctl.returnMotor());
+    }
+}
 void rounds() {
+    idleStopBalance();
     QTemporaryDir root;root.setAutoRemove(false);
     std::cout<<"ROUNDS ROOT "<<root.path().toStdString()<<"\n";
     Board board;
@@ -220,7 +243,8 @@ void rounds() {
             scan::deliver(r,e);
             a.expect("001","等待运行终值");
             if (replace) {
-                checkThat(QFile::rename(a.path("001"),a.path("001")+".old"));
+                // The text becomes readable before the journal releases its write handle.
+                until([&]{return QFile::rename(a.path("001"),a.path("001")+".old");});
                 QFile f(a.path("001"));
                 checkThat(f.open(QIODevice::NewOnly|QIODevice::WriteOnly) && f.write("sentinel")==8);
             }
