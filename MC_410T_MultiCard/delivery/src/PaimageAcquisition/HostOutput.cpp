@@ -37,6 +37,7 @@ HostOutput::HostOutput(int bits,int block,std::vector<DataProcessor*> processors
     if(processors_.size()!=savers_.size())throw std::invalid_argument("host card mapping");
     scan_.listener=QUuid::createUuid().toString(QUuid::WithoutBraces);
     activeAssemblies_.resize(processors_.size());
+    reportHeads_.resize(processors_.size());
     auditCards_.resize(savers_.size());
     tails_.resize(processors_.size());cardSaveRounds_.resize(processors_.size());
     if(logicalTriggersPerRound){
@@ -127,6 +128,7 @@ void HostOutput::assemblyStarted(int card,std::uint64_t session,std::uint64_t in
     if(normalizer_){const auto s=normalizer_->snapshot();
         if(s.measurementSession==session && s.currentPhysicalDistinctCount)
             a.round={session,s.roundGeneration};}
+    if (session==captureSession_) reportHeads_[card]=a;
 }
 void HostOutput::beginCapture(const PhysicalRoundNormalizer::Snapshot& s)
 {
@@ -235,11 +237,25 @@ RawAuditPtr HostOutput::roundFor(int c,RoundIdentity id,const PhysicalRoundPolic
 
 void HostOutput::observeSourceGap(const Observation& o)
 {
-    if (o.decision==Decision::StartupIdleClear || o.decision==Decision::StartupActiveDiscard ||
+    if (o.decision==Decision::StartupBuffered || o.decision==Decision::StopTruncated ||
+        o.decision==Decision::ListenerActiveDiscard || o.decision==Decision::ListenerBufferedDiscard ||
+        o.decision==Decision::StartupIdleClear || o.decision==Decision::StartupActiveDiscard ||
         o.decision==Decision::StartupOverflowDiscard || o.decision==Decision::StartFenceFailedDiscard ||
         o.decision==Decision::StartFenceResetDiscard || o.decision==Decision::StopBufferedDiscard) {
         std::lock_guard<std::mutex> lock(normalizationMutex_);
-        if (o.card>=0 && o.card<int(activeAssemblies_.size()) && activeAssemblies_[o.card].ingress==o.firstIngressId)
+        if (o.card<0 || o.card>=int(reportHeads_.size())) return;
+        auto& head=reportHeads_[o.card];
+        auto key=std::make_pair(o.card,o.firstIngressId);
+        if (o.decision==Decision::StartupBuffered) {
+            if (head.ingress==o.firstIngressId && bufferedHeads_.size()<4096) {
+                bufferedHeads_[key]=head;
+                head={};
+            }
+            return;
+        }
+        bufferedHeads_.erase(key);
+        if (head.ingress==o.firstIngressId) head={};
+        if (activeAssemblies_[o.card].ingress==o.firstIngressId)
             activeAssemblies_[o.card].scanRun.reset();
     }
     if (o.decision!=Decision::TriggerGap && o.decision!=Decision::StopTruncated &&
@@ -569,6 +585,21 @@ bool HostOutput::pollPhysicalRoundTimeout(Time idleWatermark, const std::vector<
 void HostOutput::card(Frame f){
     if(!f)return;
     std::lock_guard<std::mutex> lock(normalizationMutex_);
+    // Consume only the exact ingress, including on early returns below.
+    ActiveAssembly own;
+    auto take=[&](ActiveAssembly& h) {
+        if (h.ingress==f->firstIngressId && h.session==f->measurementSession &&
+            h.first==f->first && h.trigger==f->trigger) {
+            own=h;
+            h={};
+        }
+    };
+    take(reportHeads_.at(f->card));
+    auto buffered=bufferedHeads_.find({f->card,f->firstIngressId});
+    if (buffered!=bufferedHeads_.end()) {
+        take(buffered->second);
+        if (!buffered->second.session) bufferedHeads_.erase(buffered);
+    }
     PhysicalRoundClassification classification;
     bool preBoundaryLate=false, unknownStartup=false;
     if(normalizer_){
@@ -629,10 +660,14 @@ void HostOutput::card(Frame f){
         }
         if (classification.newDistinct && captureSession_==classification.measurementSession) {
             Time earliest=f->first;
-            auto run=std::atomic_load(&paf8::currentScan);
-            for (const auto& a:activeAssemblies_)
-                if (a.session==captureSession_ && a.ingress && a.trigger && *a.trigger==f->trigger)
-                    if (a.first<=earliest) { earliest=a.first; run=a.scanRun; }
+            auto run=own.scanRun;
+            auto consider=[&](const ActiveAssembly& h) {
+                if (!own.ingress || !h.ingress || h.session!=captureSession_ || h.trigger!=f->trigger) return;
+                if (h.first<earliest) { earliest=h.first; run=h.scanRun; }
+                else if (h.first==earliest && h.scanRun!=run) run.reset();
+            };
+            for (const auto& h:reportHeads_) consider(h);
+            for (const auto& entry:bufferedHeads_) if (entry.first.first!=f->card) consider(entry.second);
             scan_.trigger(classification.roundGeneration,earliest,classification.logicalTriggerIndex<0,run);
             if (classification.roundComplete) {
                 const auto end=normalizer_->snapshot();

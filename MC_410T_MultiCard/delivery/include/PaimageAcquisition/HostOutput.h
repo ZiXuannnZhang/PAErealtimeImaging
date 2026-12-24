@@ -61,6 +61,8 @@ public:
         scan_.visible=scan_.filtered=0;
         scan_.runs.clear();
         scan_.starts.clear();
+        reportHeads_.assign(processors_.size(), {});
+        bufferedHeads_.clear();
         captureSession_ = s;
         captureId_ = std::make_shared<const std::string>(
             QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
@@ -90,6 +92,8 @@ public:
         // visible values before endSession clears the normalizer's current counts.
         if (captureSession_) frozenDisplay_ = liveDisplayLocked();
         finishCapture(reason);
+        reportHeads_.assign(processors_.size(), {});
+        bufferedHeads_.clear();
         captureSession_=0;
         if (normalizer_) normalizer_->endSession();
         lastFrontendGateClosedRound_ = {};
@@ -250,6 +254,9 @@ private:
         scan::Run scanRun;
     };
     std::vector<ActiveAssembly> activeAssemblies_;
+    // Report evidence survives save fences. Startup buffering is bounded by SourceCore.
+    std::vector<ActiveAssembly> reportHeads_;
+    std::map<std::pair<int,std::uint64_t>,ActiveAssembly> bufferedHeads_;
     struct Tail {
         ActiveAssembly active; RoundIdentity round; PhysicalRoundPolicy policy;
         std::uint64_t generation=0; Time deadline=0; bool waiting=false, writerArmed=false;
