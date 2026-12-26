@@ -2,7 +2,7 @@
 
 ## 当前交接（2026-12-26）自动复位与仅 CLK 预热
 
-源码与回归提交 `964eb6e` 基于 `70ef1ac`。运行候选使用 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 和同目录配套运行库。正式 `build/mingw_debug/bin` 未更新。离线证据见 `MC_410T_MultiCard/delivery/build/auto-return-evidence`。
+源码与回归提交：`964eb6e`（基于 `70ef1ac`）→ 收口修复 `1ace08c`（`Uncertain` 单击恢复 `STOP`、`queueAutoReturnEvent` 改用 `QPointer<NetworkController>`、`paimage_start_overflow` 溢出测试竞态修复）。洁净树串行回归：`paimage_start_overflow` 10/10、`build/tests` 74/74、`auto-return-warmup-mingw_debug` 59/59（含 `scan_return` 与 100%/125% DPI 集成测试）。运行候选使用 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 和同目录配套运行库。正式 `build/mingw_debug/bin` 未更新。离线证据见 `MC_410T_MultiCard/delivery/build/auto-return-evidence`。
 
 - 仅超时分圈的有限运行等待本圈边界和可信 DONE，不发 STOP。计数边界只用边界后发起的同次 STATUS 判别剩余 DAQ 周期。连续运行按有效边界停机。仅本次自动 STOP 经 IDLE 确认后允许反向。人工停止、断开、新启动、停测、停听或关窗先取消。关闭再开启不追溯。
 - 日志中的「已提交」表示已交控制器预检，「已启动」表示收到反向 START ACK。只退实发 STEP 余额。自动开关不持久化，纯电机保留手动入口。

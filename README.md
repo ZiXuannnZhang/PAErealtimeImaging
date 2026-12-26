@@ -2,9 +2,9 @@
 
 ## 自动复位与仅 CLK 预热（2026-12-26）
 
-本地分支 `codex/fpga-ui-layout-polish-20261221-212645` 在 `70ef1ac` 上完成源码与测试提交 `964eb6e`，版本保持 v1.1.0。集成端在方向滑块下方提供默认关闭的「自动复位」。本机电机和 DAQ 同时运行时可随时切换。纯电机请用「复位本轮」。中途停止反向后可关闭自动开关，手动退完可信余额。
+本地分支 `codex/fpga-ui-layout-polish-20261221-212645` 在 `70ef1ac` 上完成源码与测试提交 `964eb6e` 及收口修复 `1ace08c`（`Uncertain` 单击恢复 `STOP`、`QPointer` 来源校验、`paimage_start_overflow` 测试竞态修复），版本保持 v1.1.0。集成端在方向滑块下方提供默认关闭的「自动复位」。本机电机和 DAQ 同时运行时可随时切换。纯电机请用「复位本轮」。中途停止反向后可关闭自动开关，手动退完可信余额。
 
-双端预热只接受 1–85 整数秒。启用预热并等待激光时，只有 CLK 持续输出，正式窗口才输出 Q、电机和 DAQ。双激光从 1 开始交替。旧配置报错时保留原值，修正后点击「离线检查」保存。隔离构建位于 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin`。离线验收及待实机项见 [交接记录](HANDOFF.md)。
+双端预热只接受 1–85 整数秒。启用预热并等待激光时，只有 CLK 持续输出，正式窗口才输出 Q、电机和 DAQ。双激光从 1 开始交替。旧配置报错时保留原值，修正后点击「离线检查」保存。隔离构建位于 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin`（串行回归 `build/tests` 74/74、`auto-return-warmup-mingw_debug` 59/59 全部通过）。离线验收及待实机项见 [交接记录](HANDOFF.md)。
 
 ## 本地开发进展：前端精修 R2（2026-12-26，UTC+8）
 

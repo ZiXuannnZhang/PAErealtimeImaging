@@ -2,7 +2,14 @@
 
 ## 2026-12-26 自动复位与仅 CLK 预热
 
-基线 `70ef1ac`，源码和测试 `964eb6e`。仅本地分支验证，v1.1.0 与 PAF8 v6.8 保持不变。独立端核心、浅色 UI、零 Qt 符号检查和交付端 74 项单测、59 项集成用例均已有通过记录。隔离目录为 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug`。原始日志保存在同级 `auto-return-evidence`，两档截图在隔离目录 `fpga-shots-100` 和 `fpga-shots-125`。
+基线 `70ef1ac`，初版源码和测试 `964eb6e`，收口修复源码和测试 `1ace08c`（`1ace08c6d54cced39ce9f8447391873ea7cfb8b4`）。仅本地分支 `codex/fpga-ui-layout-polish-20261221-212645` 验证，`v1.1.0` 与 `PAF8 v6.8` 保持不变，正式目录 `MC_410T_MultiCard/delivery/build/mingw_debug/bin` 未更新。隔离构建目录为 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug`（候选程序 `bin/PAimageReceiverDiagnostics_v_1_1_0.exe`）。原始日志保存在同级 `auto-return-evidence`，两档截图在隔离目录 `fpga-shots-100` 和 `fpga-shots-125`。
+
+收口修复 `1ace08c` 闭环三项边界与测试问题：
+1. **自动 `STOP` 落入 `Uncertain` 时单次点击立即恢复**：`FpgaControlWorkspace.cpp` 点击「停止运行」时仅在 `alreadyStopping && (st == S::Stopping || st == S::ConnectedIdle)` 下跳过冗余 `STOP`；若自动 `STOP` 因离线转入 `Uncertain` 且 `pollFpga()` 尚未清理 `cancelPendingStop`，首次点击即可发出恢复 `STOP` 退出 `Uncertain` 且不触发自动反向（`scan_return.inc` 新增定向回归）。
+2. **`queueAutoReturnEvent` 跨线程指针安全**：`MainWindow.cpp` 改用 `QPointer<NetworkController>` 捕获 `source` 并以 `!source || source.data() != m_netController` 校验，与同文件 L2517 风格统一。
+3. **`#50 paimage_start_overflow` 既有测试竞态**：`SocketReceiver.cpp:350` 在获取 `coreMutex_` 进入 `admitOrHold()` 前先执行 `ingress_.fetch_add(1)`，旧测试仅等待 `state.failedDiscard > 0 && receiver->ingress() >= sent` 会在第 9000 包完成 `StartFenceFailedDiscard` 前推进 `completeStart`；现改为等待 `state.overflow > 0 && state.failedDiscard >= sent && receiver->ingress() >= std::uint64_t(sent)`。
+
+洁净工作树全量串行回归：`paimage_start_overflow` 10 连跑 **10/10 PASS**；`MC_410T_MultiCard/delivery/build/tests` 串行 **74/74 PASS**；隔离构建 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug` 串行 **59/59 PASS**（含 `scan_return` 新增 `Uncertain` 单击恢复用例与 100%/125% DPI 集成测试）。前序独立端核心、浅色 UI 与零 Qt 符号检查保持通过记录。
 
 多采回放的两种 DONE / 超时顺序均保存 4400 条 A/B，计数边界 0 次，超时 1 次，主动 STOP 0 次，各退回 8800 STEP。计数边界后新增的 STEP 计入终值，3 步到停稳 5 步的用例退回 5 步。原运行先结算，反向不生成扫描报告。保护停机、人工取消、旧事件和复位预检失败均不自动反向。100% 和 125% 下复位行等高 30 逻辑像素，已目视复核。
 
