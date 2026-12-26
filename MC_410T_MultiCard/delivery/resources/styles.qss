@@ -265,11 +265,11 @@ QPushButton#btnStart, QPushButton#btnStop, QPushButton#btnOfflineCheck { min-hei
 QPushButton#btnStop[runActive="false"]:enabled {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2D323D,stop:1 #262A34);
 }
-QPushButton#btnStart:enabled, QPushButton#btnStartMeasure:enabled {
+QPushButton#btnStart:enabled, QPushButton#btnStartMeasure:enabled, QPushButton#btnStartListen:enabled {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #3B86F7,stop:1 #2C74E5);
     border-color: #5596FA; color: white;
 }
-QPushButton#btnConnect[connState="connected"]:enabled, QPushButton#btnStartListen:enabled {
+QPushButton#btnConnect[connState="connected"]:enabled {
     background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #279B6E,stop:1 #1F855D);
     border-color: #38AC80; color: white;
 }
@@ -300,6 +300,9 @@ QFrame#warmupRow[level="2"] { background: #D6E0DD; border-color: rgba(255,255,25
 QFrame#warmupRow QLineEdit#editWarmupSeconds { padding: 0px 2px; border-radius: 5px; }
 QFrame#warmupRow[level="2"] QLineEdit#editWarmupSeconds { background: #191E26; color: #F2F5FA; }
 QFrame#warmupRow[level="2"] QLabel#warmupUnit { color: #2A3432; }
+QFrame#warmupRow[level="3"] { background: #5B6866; border-color: rgba(255,255,255,41); }
+QFrame#warmupRow[level="3"] QLineEdit#editWarmupSeconds { background: #232A31; border-color: #39434D; color: #8E98A4; }
+QFrame#warmupRow[level="3"] QLabel#warmupUnit { color: #B4C0BE; }
 QFrame#warmupRow[level="0"] QLabel#warmupUnit { color: #6E7787; }
 
 QTabWidget#tabWidget::pane, QTabWidget#displayTabs::pane {

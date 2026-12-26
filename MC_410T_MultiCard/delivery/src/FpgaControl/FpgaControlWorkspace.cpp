@@ -69,18 +69,22 @@ private:
         p.setPen(hasFocus() ? QPen(QColor("#FFFFFF"), 1.5) :
                  QPen(QColor(255,255,255, main || child ? (on ? 90 : 16) : 0)));
         p.drawRoundedRect(QRectF(rect()).adjusted(.8,.8,-.8,-.8), 8, 8);
-        if (!isEnabled()) p.setOpacity(available ? .72 : .45);
+        const bool noTarget = heat && parentWidget() && parentWidget()->property("level").toInt() == 3;
+        if (!isEnabled() && !noTarget) p.setOpacity(available ? .72 : .45);
         const int mid = height()/2;
         const bool master = kind_ == Master;
         const int trackWidth = master ? 34 : 28;
         const int x = heat ? 5 : width()-trackWidth-(master ? 2 : 9);
+        p.save();
+        if (noTarget) p.setOpacity(0.55);
         CapsuleSwitchStyle::drawTrack(p, QRectF(x,mid-(master ? 9.5 : 8),trackWidth,master ? 19 : 16),
                                       isChecked(), !heat);
+        p.restore();
         QFont face = font();
         face.setPixelSize(main ? 13 : 12);
         face.setBold(true);
         p.setFont(face);
-        p.setPen(QColor(!on ? "#A6B0BF" : main ? "#151921" : master ? "#131D1B" : "#141C1A"));
+        p.setPen(QColor(noTarget ? "#D5DEDC" : !on ? "#A6B0BF" : main ? "#151921" : master ? "#131D1B" : "#141C1A"));
         const int left = heat ? 39 : master ? 2 : 9;
         p.drawText(QRect(left,0,width()-left,main ? 26 : height()), Qt::AlignVCenter,text());
         if (main) {
@@ -170,17 +174,21 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     const QStringList startupWarnings = reloadActiveLowFromIni(c);
     applyActiveLow(c);
     auto stack = new QVBoxLayout(this);
-    stack->setContentsMargins(6, 6, 6, 6);
+    stack->setContentsMargins(0, 6, 0, 0);
     stack->setSpacing(5);
-    auto group = [&](QString title) {
+    auto topBox = new QVBoxLayout;
+    topBox->setContentsMargins(6, 0, 6, 0);
+    topBox->setSpacing(5);
+    stack->addLayout(topBox);
+    auto group = [](QVBoxLayout *target, QString title) {
         auto g = new QGroupBox(title);
         g->setProperty("graphiteCard", true);
-        stack->addWidget(g);
+        target->addWidget(g);
         auto layout = new QVBoxLayout(g);
         layout->setSpacing(4);
         return layout;
     };
-    auto conn = group("连接");
+    auto conn = group(topBox, "连接");
     auto row = new QHBoxLayout;
     conn->addLayout(row);
     conn->parentWidget()->setObjectName("grpFpgaConnect");
@@ -224,7 +232,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
             record("蜂鸣器设置保存失败：" + QString::fromUtf8(e.what()));
         }
     });
-    auto run = group("运行");
+    auto run = group(topBox, "运行");
     auto actions = new QHBoxLayout;
     run->addLayout(actions);
     start = button("btnStart", "开始运行", "run");
@@ -258,7 +266,19 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         for (auto &message : portCombo->refreshPortsWithLog())
             record(message);
     });
-    auto scroll = paramScroll_ = named(new QScrollArea, "paramScroll");
+    class ParameterScrollArea final : public QScrollArea {
+        bool viewportEvent(QEvent *event) override {
+            if (event->type() == QEvent::Resize && widget()) {
+                const int spare = qBound(0, viewport()->width() - 244, 12);
+                widget()->layout()->setContentsMargins(spare / 2, 0, spare - spare / 2, 6);
+                // Apply the new margins before the next paint when the scrollbar disappears.
+                widget()->layout()->activate();
+            }
+            return QScrollArea::viewportEvent(event);
+        }
+    };
+    auto scroll = paramScroll_ = named(new ParameterScrollArea, "paramScroll");
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     motor = new MotorParamPanel(c.motor, edited, changed, {true,false,true});
@@ -281,7 +301,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     motor->steps->setMinimumWidth(72);
     auto settings = new QWidget;
     auto form = new QVBoxLayout(settings);
-    form->setContentsMargins(0, 0, 0, 0);
+    form->setContentsMargins(6, 0, 6, 6);
     motor->setProperty("graphiteCard", true);
     outputs = new QGroupBox("输出开关与预热");
     outputs->setProperty("graphiteCard", true);
@@ -335,15 +355,13 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     connect(seconds, &QLineEdit::textChanged, this, edited);
     form->addWidget(outputs);
     form->addWidget(motor);
-    form->addStretch();
-    scroll->setWidget(settings);
-    scroll->setMinimumHeight(110);
-    stack->addWidget(scroll, 6);
+    form->addStretch(1);
     log = named(new QPlainTextEdit, "fpgaLogView");
     log->setReadOnly(true);
     log->setMaximumBlockCount(500);
     log->setFixedHeight(112);
-    auto logs = group("控制日志");
+    auto logs = group(form, "控制日志");
+    logs->parentWidget()->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     logs->parentWidget()->setObjectName("grpFpgaLog");
     logs->setContentsMargins(9,9,9,9);
     logs->setSpacing(6);
@@ -353,6 +371,9 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     bottom->setContentsMargins(0,0,0,0);
     bottom->addWidget(buzzer,0,Qt::AlignVCenter);
     logs->addWidget(footer);
+    scroll->setWidget(settings);
+    scroll->setMinimumHeight(110);
+    stack->addWidget(scroll, 6);
     for (const auto &warning : startupWarnings) record(warning);
     side = named(new QWidget(this), "fpgaSidePanel");
     side->setMinimumWidth(360);
@@ -661,8 +682,10 @@ void FpgaControlWorkspace::syncOutputStyle()
     auto plate = laser->parentWidget();
     auto row = warmup->parentWidget();
     const bool master = laser->isChecked();
-    const int level = !master ? 0 : warmup->isChecked() ? 2 : 1;
-    if (row->property("level").isValid() && row->property("level").toInt() == level) return;
+    const bool waits = master && (daq->isChecked() || motorOn->isChecked());
+    const int level = !master ? 0 : !warmup->isChecked() ? 1 : waits ? 2 : 3;
+    if (plate->property("active").isValid() && plate->property("active").toBool() == master &&
+        row->property("level").isValid() && row->property("level").toInt() == level) return;
     plate->setProperty("active",master);
     row->setProperty("level",level);
     for (auto widget : {plate,row,static_cast<QWidget *>(seconds),row->findChild<QWidget *>("warmupUnit")}) {

@@ -189,7 +189,9 @@ QRect TimingChart::plotRect() const
         return {};
     const int top = plan_->warmupBoundaryTicks ? 34 : 12;
     const int h = (hint_->y() - top - 31) / 7 * 7;
-    return width() > 165 && h >= 56 ? QRect(149, top, width() - 165, h) : QRect{};
+    const int left = mode_ == Mode::Integrated ? 98 : 149;
+    const int rightPad = 16;
+    return width() > left + rightPad && h >= 56 ? QRect(left, top, width() - left - rightPad, h) : QRect{};
 }
 
 QRect TimingChart::rowGeometry(int row) const
@@ -341,7 +343,11 @@ void TimingChart::paintEvent(QPaintEvent *)
     for (int r = 0; r < 7; r += 2)
         p.fillRect(10, top + r * rowH, right - 10, rowH, QColor((dark_ ? "#1C1F26" : "#f4f8fc")));
     p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
-    p.drawText(QRect(16, bottom, left - 18, 28), Qt::AlignVCenter, "时间 μs");
+    const bool integrated = mode_ == Mode::Integrated;
+    if (integrated)
+        p.drawText(QRect(8, bottom, left - 12, 28), Qt::AlignCenter, "时间 μs");
+    else
+        p.drawText(QRect(16, bottom, left - 18, 28), Qt::AlignVCenter, "时间 μs");
     // Relative scale avoids identical labels when zooming far from t = 0.
     const bool relative = start_ / span_ > 1000;
     const int divisions = w >= 840 ? 8 : w >= 465 ? 4 :
@@ -359,10 +365,18 @@ void TimingChart::paintEvent(QPaintEvent *)
             label.prepend('+');
         p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
         const int textWidth = p.fontMetrics().horizontalAdvance(label) + 2;
-        p.drawText(QRect(std::min(right - textWidth, x - textWidth / 2), bottom, textWidth, 28), Qt::AlignCenter,
-                   label);
+        const int drawX = integrated ? std::clamp(x - textWidth / 2, left, std::max(left, right - textWidth))
+                                     : std::min(right - textWidth, x - textWidth / 2);
+        p.drawText(QRect(drawX, bottom, textWidth, 28), Qt::AlignCenter, label);
     }
 
+    QFont nameFont = mainFont, pinFont("Consolas"), stateFont = small;
+    const bool compact = rowH < 52;
+    nameFont.setPixelSize(compact ? 11 : 12);
+    nameFont.setBold(true);
+    pinFont.setPixelSize(compact ? 10 : 11);
+    stateFont.setPixelSize(compact ? 10 : 11);
+    const int lineH = compact ? rowH / 3 : QFontMetrics(nameFont).height();
     for (int row = 0; row < 7; ++row)
     {
         const int g = channelForRow(row), y = rowGeometry(row).top();
@@ -370,12 +384,7 @@ void TimingChart::paintEvent(QPaintEvent *)
         const auto &pulse = plan_->pulses[dir ? 0 : g];
         const bool enabled = pulse.period != 0;
         const QColor line = channelColor(g);
-        p.setFont(mainFont);
-        p.setPen(enabled ? QColor((dark_ ? "#eeeeee" : "#162e48")) : QColor("#74889a"));
         const QString name = rowName(row);
-        p.drawText(QRect(18, y, left - 20, rowH / 2), Qt::AlignBottom, name);
-        p.setFont(small);
-        p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
         // Preview-only timing plans may have no serialized CONFIG payload.
         const bool dirHigh = plan_->config.size() > 1
             ? (plan_->config[1] & 1) != 0
@@ -384,8 +393,29 @@ void TimingChart::paintEvent(QPaintEvent *)
                           : pulse.activeLow ? "低有效" : "高有效";
         if (!enabled)
             sub = "未启用";
-        sub.prepend(QString("J3-%1  ·  ").arg(dir ? 19 : paf8::pins[g]));
-        p.drawText(QRect(18, y + rowH / 2, left - 20, rowH / 2), Qt::AlignTop, sub);
+        const auto pin = QString("J3-%1").arg(dir ? 19 : paf8::pins[g]);
+        if (integrated)
+        {
+            QRect label(8, y + (rowH - 3 * lineH) / 2, left - 12, lineH);
+            auto drawLine = [&](const QFont &font, const char *color, const QString &text) {
+                p.setFont(font);
+                p.setPen(QColor(color));
+                p.drawText(label, Qt::AlignCenter, text);
+                label.translate(0, lineH);
+            };
+            drawLine(nameFont, enabled ? "#6CAEFF" : "#8E97A8", name);
+            drawLine(pinFont, enabled ? "#9AA3B2" : "#6E7787", pin);
+            drawLine(stateFont, enabled ? "#8E97A8" : "#6E7787", sub);
+        }
+        else
+        {
+            p.setFont(mainFont);
+            p.setPen(enabled ? QColor((dark_ ? "#eeeeee" : "#162e48")) : QColor("#74889a"));
+            p.drawText(QRect(18, y, left - 20, rowH / 2), Qt::AlignBottom, name);
+            p.setFont(small);
+            p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
+            p.drawText(QRect(18, y + rowH / 2, left - 20, rowH / 2), Qt::AlignTop, pin + "  ·  " + sub);
+        }
         if (!enabled)
             continue;
         const int high = y + rowH / 4, low = y + rowH * 3 / 4;

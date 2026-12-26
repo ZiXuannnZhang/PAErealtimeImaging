@@ -105,6 +105,18 @@
             }
         }
         clear();
+        {
+            auto seed=paf8::ControlConfig::makeDefault();
+            seed.switches.laser=seed.warmup.enabled=true;
+            seed.switches.daq=seed.switches.motor=false;
+            const auto path=temp.path()+"/cold.json";
+            ConfigStore::save(path,seed);
+            FpgaControlWorkspace cold(path,std::make_shared<paf8::SimulatedPaf8Firmware>(),true,
+                                      paf8::enumerateSerialPorts,paimageSettingsPath());
+            check(cold.laser->isChecked() && !cold.daq->isChecked() && !cold.motorOn->isChecked() &&
+                  cold.warmup->isChecked() && !cold.warmup->isEnabled() &&
+                  widget<QFrame>(cold,"warmupRow")->property("level").toInt()==3,"cold no-target memory");
+        }
         write(config,"{broken");
         rawSessionReplay({"--controls","1","--fpga-faults"});
         clear();
@@ -128,7 +140,8 @@
             checkStop(false,true);
             check(widget<QFrame>(p,"LaserMasterPlate")->property("active").toBool()==p.laser->isChecked() &&
                   widget<QFrame>(p,"warmupRow")->property("level").toInt()==
-                      (!p.laser->isChecked()?0:p.warmup->isChecked()?2:1),"restored plate before first input");
+                      (!p.laser->isChecked()?0:!p.warmup->isChecked()?1:
+                       (p.daq->isChecked() || p.motorOn->isChecked())?2:3),"restored plate before first input");
             fw->busy=true;
             p.link->click();
             wait(S::Disconnected);
@@ -294,9 +307,43 @@
                 button->style()->unpolish(button);
                 button->style()->polish(button);
             }
+            auto sample=[](QWidget *control,int x,const char *key) {
+                const auto img=control->parentWidget()->grab(control->geometry()).toImage();
+                const auto color=img.pixelColor(qRound(x*img.devicePixelRatio()),img.height()/2);
+                std::cout<<"R2 pixel "<<key<<" "<<color.name().toStdString()<<std::endl;
+                return color;
+            };
+            auto listen=widget<QPushButton>(w,"btnStartListen");
+            const auto oldState=listen->property("state");
+            const bool wasEnabled=listen->isEnabled();
+            auto listenColor=[&](QVariant state,bool enabled,const char *key) {
+                listen->setProperty("state",state);
+                listen->setEnabled(enabled);
+                listen->style()->unpolish(listen);
+                listen->style()->polish(listen);
+                return sample(listen,12,key);
+            };
+            auto colorNear=[](QColor actual,QColor target) {
+                return qAbs(actual.red()-target.red())<=3 && qAbs(actual.green()-target.green())<=3 &&
+                       qAbs(actual.blue()-target.blue())<=3;
+            };
+            check(colorNear(listenColor({},true,"listen"),QColor("#347DEE")) &&
+                  colorNear(listenColor("stopping",true,"stopping"),QColor("#C84247")) &&
+                  colorNear(listenColor({},true,"restored"),QColor("#347DEE")) &&
+                  listenColor("stopping",false,"disabled")==QColor("#22262F"),"listener palette");
+            listenColor(oldState,wasEnabled,"original");
+            check(p.link->property("connState")=="connected" && p.link->isEnabled() &&
+                  colorNear(sample(p.link,8,"connected"),QColor("#239066")),"connected green");
             auto plate=widget<QFrame>(p,"LaserMasterPlate");
             auto heat=widget<QFrame>(p,"warmupRow");
             auto unit=widget<QLabel>(p,"warmupUnit");
+            auto checkHeat=[&](int level) {
+                const char *colors[]={"#1B1F27","#2A313B","#D6E0DD","#5B6866"};
+                check(heat->property("level").isValid() && heat->property("level").toInt()==level &&
+                      sample(heat,p.seconds->mapTo(heat,QPoint()).x()-3,colors[level])==QColor(colors[level]),
+                      "warmup logical state and fill");
+            };
+            checkHeat(2);
             check(qAbs(rect(plate).left()-rect(p.daq).left())<=2 &&
                   qAbs(rect(plate).right()-rect(p.motorOn).right())<=2 && plate->property("active").toBool() &&
                   heat->property("level").toInt()==2,"initial master geometry and state");
@@ -364,6 +411,76 @@
                   rect(buzzer).top()>rect(p.log).bottom() && !p.motor->summary->isVisible() &&
                   qAbs(rect(p.log).top()-rect(txt).top())<=2 && qAbs(rect(p.log).bottom()-rect(txt).bottom())<=2 &&
                   qAbs(rect(left).bottom()-rect(right).bottom())<=2,"paired logs");
+            auto controlBar=params->verticalScrollBar(), acqBar=acq->verticalScrollBar();
+            auto outputs=p.daq->parentWidget();
+            auto connection=widget<QGroupBox>(p,"grpFpgaConnect");
+            auto run=p.stop->parentWidget();
+            const int controlHeight=left->height(), acqHeight=right->height();
+            auto verifyLogs=[&] {
+                // A slow offscreen paint can consume a whole pump interval before queued resize events.
+                QApplication::processEvents();
+                std::cout<<"R2 layout "<<w.width()<<"x"<<w.height()<<" max="<<controlBar->maximum()
+                         <<","<<acqBar->maximum();
+                for(QWidget *card:QList<QWidget*>{left,right,p.log,txt,outputs,p.motor}) {
+                    const auto box=rect(card);
+                    std::cout<<" "<<box.x()<<","<<box.y()<<","<<box.width()<<","<<box.height();
+                }
+                std::cout<<std::endl;
+                check(left->height()==controlHeight && right->height()==acqHeight &&
+                      p.log->height()==112 && txt->height()==112,"fixed log dimensions");
+                for(auto area:{params,acq}) {
+                    const auto viewport=rect(area->viewport());
+                    const auto bar=area->verticalScrollBar();
+                    const auto margins=area->widget()->layout()->contentsMargins();
+                    const int pad=bar->maximum()?1:6;
+                    check(bar->isVisible()==(bar->maximum()>0) && margins.left()==pad && margins.right()==pad &&
+                          area->horizontalScrollBar()->maximum()==0,"responsive margins");
+                    for(auto card:area->widget()->findChildren<QGroupBox*>(QString(),Qt::FindDirectChildrenOnly)) {
+                        auto box=rect(card);
+                        check(box.width()==244 && box.left()>=viewport.left() && box.right()<=viewport.right(),
+                              "244 px card inside viewport");
+                    }
+                }
+                check(connection->width()==244 && run->width()==244 && rect(&p).contains(rect(run)) &&
+                      rect(&p).contains(rect(connection)) && rect(run).contains(rect(p.stop)),"fixed cards fit");
+                if(!controlBar->maximum() && !acqBar->maximum()) {
+                    check(qAbs(rect(left).top()-rect(right).top())<=2 && qAbs(rect(left).bottom()-rect(right).bottom())<=2 &&
+                          qAbs(rect(p.log).top()-rect(txt).top())<=2 && qAbs(rect(p.log).bottom()-rect(txt).bottom())<=2 &&
+                          rect(params->viewport()).bottom()-rect(left).bottom()==6 &&
+                          rect(acq->viewport()).bottom()-rect(right).bottom()==6,"aligned logs at bottom");
+                }
+            };
+            verifyLogs();
+            auto resizeHeight=[&](int h) {
+                w.resize(1920,h);
+                pump(35);
+                check(w.height()==h,"logical resize");
+            };
+            auto threshold=[&](QScrollBar *bar) {
+                int low=768,high=1080;
+                while(high-low>1) {
+                    const int mid=(low+high)/2;
+                    resizeHeight(mid);
+                    if(bar->maximum()) low=mid;
+                    else high=mid;
+                }
+                return low;
+            };
+            const int controlLimit=threshold(controlBar), acqLimit=threshold(acqBar);
+            std::cout<<"R2 first overflow control="<<controlLimit<<" acquisition="<<acqLimit<<std::endl;
+            check(controlLimit<acqLimit,"independent overflow interval");
+            const int medium=(1080+acqLimit)/2;
+            for(int h:{medium,acqLimit+1,acqLimit,acqLimit-1,controlLimit+1,controlLimit,controlLimit-1}) {
+                resizeHeight(h);
+                verifyLogs();
+                check((controlBar->maximum()>0)==(h<=controlLimit) &&
+                      (acqBar->maximum()>0)==(h<=acqLimit),"independent scrollbar threshold");
+                if(h==medium) capture("18-medium");
+                if(h==acqLimit) capture("19-single-scroll");
+            }
+            resizeHeight(1080);
+            verifyLogs();
+            check(!controlBar->maximum() && !acqBar->maximum(),"large restored");
             int changes=0;
             auto listener=QObject::connect(direction,&QAbstractButton::toggled,[&]{++changes;});
             auto gesture=[&](int from,int to,bool expected,bool enabled=true) {
@@ -378,7 +495,9 @@
                       plan().clockwise==(enabled && expected),"direction gesture");
             };
             gesture(1,1,false);
+            check(sample(direction,12,"ccw")==QColor("#BDC6D4"),"CCW fill");
             gesture(3,3,true);
+            check(sample(direction,direction->width()-12,"cw")==QColor("#BDC6D4"),"CW fill");
             gesture(3,3,false);
             gesture(1,3,true);
             gesture(3,1,false);
@@ -390,6 +509,13 @@
             check(changes==1 && p.motor->read().clockwise && plan().clockwise,"space direction");
             p.motorOn->click();
             gesture(1,1,true,false);
+            const auto muted=sample(direction,direction->width()-12,"cw-disabled");
+            const auto trackColor=sample(direction,12,"track-disabled");
+            auto blend=[](int base,int ink){return qRound(.52*base+.48*ink);};
+            const QColor composite(blend(trackColor.red(),189),blend(trackColor.green(),198),blend(trackColor.blue(),212));
+            check(direction->isChecked() && !direction->isEnabled() && colorNear(muted,composite) &&
+                  muted.lightness()>trackColor.lightness()+60,"disabled direction contrast");
+            checkHeat(2);
             QObject::disconnect(listener);
             p.daq->click();
             p.warmup->click();
@@ -397,7 +523,15 @@
                   p.laser2->isEnabled(),"waitsForLaser gate");
             hit(p.warmup,gap,0);
             hit(p.warmup,rect(unit).center(),0);
+            checkHeat(3);
             capture("06-disabled");
+            for(auto target:{p.daq,p.motorOn}) {
+                target->click();
+                checkHeat(2);
+                check(p.warmup->isChecked() && p.seconds->isEnabled(),"single target restores memory");
+                target->click();
+                checkHeat(3);
+            }
             p.motorOn->click();
             p.daq->click();
             p.warmup->setChecked(true);
@@ -408,6 +542,7 @@
             hit(p.warmup,rect(unit).center(),0);
             hit(p.laser1,track(p.laser1),0);
             check(!plate->property("active").toBool() && heat->property("level").toInt()==0,"master off");
+            checkHeat(0);
             capture("07-master-off");
             p.laser->click();
             check(p.seconds->isEnabled() && p.laser1->isChecked() && p.laser2->isChecked(),"restore children");
@@ -457,9 +592,89 @@
             QSet<QRgb> traces;
             for(auto color:colors) traces.insert(QColor(color).rgb());
             dark(p.chart,traces);
+            auto checkChart=[&] {
+                const auto pr=p.chart->plotRect();
+                const int rowH=pr.height()/7;
+                std::cout<<"R2 chart "<<p.chart->width()<<"x"<<p.chart->height()<<" plot="
+                         <<pr.x()<<","<<pr.y()<<","<<pr.width()<<","<<pr.height()<<" row="<<rowH<<std::endl;
+                check(!pr.isEmpty() && pr.left()==98 && pr.width()==p.chart->width()-114,"integrated plot");
+                QFont name("Microsoft YaHei UI"),pin("Consolas"),stateFont=name;
+                name.setPixelSize(rowH<52?11:12);
+                name.setBold(true);
+                stateFont.setPixelSize(rowH<52?10:11);
+                pin.setPixelSize(stateFont.pixelSize());
+                const int lineH=rowH<52?rowH/3:QFontMetrics(name).height();
+                auto fits=[&](QFont font,QString label) {
+                    QFontMetrics fm(font);
+                    return fm.horizontalAdvance(label)<=86 && fm.height()<=lineH;
+                };
+                check(3*lineH<=rowH && fits(name,"Motor1 STEP") && fits(pin,"J3-21") &&
+                      fits(stateFont,"低 · 顺时针") && fits(stateFont,"高 · 逆时针"),"three-line metrics");
+                auto hint=p.chart->findChild<QLabel*>();
+                check(hint && hint->y()>pr.bottom()+28 && hint->height()>=hint->heightForWidth(hint->width()),
+                      "timing hint clears axis");
+            };
+            checkChart();
+            auto zoom=[](TimingChart *chart,QPoint pt,int steps) {
+                QWheelEvent event(pt,chart->mapToGlobal(pt),QPoint(),QPoint(0,120*steps),
+                                  Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+                QApplication::sendEvent(chart,&event);
+            };
+            const auto origin=p.chart->plotRect().topLeft()+QPoint(1,12);
+            auto chartMouse=[&](QEvent::Type type,QPoint pt,Qt::MouseButtons buttons) {
+                QMouseEvent e(type,pt,p.chart->mapToGlobal(pt),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                              buttons,Qt::NoModifier);
+                QApplication::sendEvent(p.chart,&e);
+            };
+            chartMouse(QEvent::MouseMove,origin,Qt::NoButton);
+            check(!p.chart->hoverText().isEmpty(),"hover near new axis");
+            capture("21-hover");
+            zoom(p.chart,origin,3);
+            check(p.chart->windowSpan()<plan().sequenceEnd,"wheel near new axis");
+            const auto beforePan=p.chart->windowStart();
+            chartMouse(QEvent::MouseButtonPress,origin+QPoint(30,0),Qt::LeftButton);
+            chartMouse(QEvent::MouseMove,origin,Qt::LeftButton);
+            chartMouse(QEvent::MouseButtonRelease,origin,Qt::NoButton);
+            check(p.chart->windowStart()>beforePan,"drag near new axis");
+            chartMouse(QEvent::MouseButtonDblClick,origin,Qt::LeftButton);
+            TimingChart probe(nullptr,TimingChart::Mode::Integrated);
+            probe.setDarkTheme(true);
+            probe.setPlan(plan());
+            probe.setAttribute(Qt::WA_ShowWithoutActivating);
+            probe.show();
+            for(int width:{244,245,246,464,465,466,839,840,841}) {
+                probe.resize(width+114,460);
+                pump(20);
+                probe.jumpOverview();
+                const auto plot=probe.plotRect();
+                check(!plot.isEmpty() && plot.width()==width,"division probe width");
+                auto axisImage=[&] {
+                    const auto img=probe.grab().toImage();
+                    const auto dpr=img.devicePixelRatio();
+                    return img.copy(0,qCeil((plot.bottom()+2)*dpr),qRound((width+98)*dpr),qFloor(26*dpr));
+                };
+                const auto before=axisImage();
+                zoom(&probe,plot.center(),55);
+                check(probe.windowStart()/probe.windowSpan()>1000,"far relative zoom");
+                const auto after=axisImage();
+                const int boundary=qFloor(98*after.devicePixelRatio());
+                const QRect unitBox(0,0,boundary,after.height());
+                check(before.copy(unitBox)==after.copy(unitBox),"relative ticks clear time unit");
+                const auto axis=after.copy(boundary,0,after.width()-boundary,after.height());
+                const int divisions=width>=840?8:width>=465?4:width>=245?2:1;
+                for(int i=0;i<=divisions;++i) {
+                    const int x=i*axis.width()/divisions;
+                    int ink=0;
+                    for(int j=qMax(0,x-18);j<qMin(axis.width(),x+18);++j)
+                        for(int y=0;y<axis.height();++y)
+                            ink+=axis.pixelColor(j,y).lightness()>90;
+                    check(ink>5,"tick label visible");
+                }
+            }
             for(int row=0;row<7;++row)
                 check(p.chart->channelForRow(row)==order[row] && p.chart->rowName(row)==chartNames[row] &&
                       p.chart->channelColor(order[row])==QColor(colors[row]),"timing order/color");
+            probe.hide();
             check(p.chart->windowStart()==0 && p.chart->windowSpan()==plan().sequenceEnd &&
                   plan().sequenceEnd==115ull*paf8::kClockHz,"true overview");
             ChartTestAccess::scanWindow(*p.chart);
@@ -513,6 +728,13 @@
                     for(int j=0;j<3;++j)
                         check(restarted.table->fields[r][j]->text()==field(r,j)->text(),"six channels restart");
             }
+            p.warmup->setChecked(true);
+            p.start->click(); wait(S::Running);
+            check(!p.daq->parentWidget()->isEnabled() && p.warmup->isChecked() && buzzer->isEnabled() &&
+                  params->isEnabled(),"running output lock with live buzzer");
+            checkHeat(2);
+            capture("17-running-warmup");
+            p.stop->click(); wait(S::ConnectedIdle);
             p.warmup->setChecked(false);
             p.chart->jumpOverview();
             p.tabs->setCurrentIndex(2);
@@ -560,6 +782,7 @@
             hit(p.warmup,gap,0);
             hit(p.laser,track(p.laser),0);
             check(plate->property("active").toBool() && !p.laser->isEnabled(),"running lock retains plate");
+            checkHeat(1);
             capture("04-status");
             dark(p.status);
             p.stop->click(); wait(S::ConnectedIdle);
@@ -570,6 +793,36 @@
             checkLayout();
             check(w.size()==QSize(1280,768) && w.m_sideWidth==520,"narrow preserves preference");
             verifyWidth();
+            verifyLogs();
+            check(controlBar->maximum()>0 && acqBar->maximum()>0 && !controlBar->value() &&
+                  rect(params->viewport()).contains(rect(outputs)) && rect(params->viewport()).contains(rect(p.motor)),
+                  "both parameter cards fully visible");
+            const auto fixedConnect=rect(connection), fixedRun=rect(run), fixedStop=rect(p.stop);
+            const bool initialBuzzer=buzzer->isChecked();
+            controlBar->setValue(controlBar->maximum());
+            capture("16-control-scroll");
+            check(!acqBar->value() && rect(connection)==fixedConnect && rect(run)==fixedRun &&
+                  rect(p.stop)==fixedStop && rect(params->viewport()).contains(rect(left)) &&
+                  w.childAt(rect(buzzer).center())==buzzer,"fixed STOP and reachable buzzer");
+            hit(buzzer,rect(buzzer).center(),1);
+            hit(buzzer,rect(buzzer).center(),1);
+            check(buzzer->isChecked()==initialBuzzer,"buzzer restored");
+            controlBar->setValue(0);
+            acqBar->setValue(acqBar->maximum());
+            pump(30);
+            check(!controlBar->value() && rect(acq->viewport()).contains(rect(right)),"independent acquisition scroll");
+            for(auto name:{"chkDiagnosticMode","btnExportDiagnostic"}) {
+                auto action=widget<QWidget>(w,name);
+                check(action->isEnabled() && w.childAt(rect(action).center())==action,"acquisition footer hit");
+            }
+            acqBar->setValue(0);
+            w.resize(1920,1080);
+            pump(80);
+            verifyLogs();
+            check(!controlBar->maximum() && !acqBar->maximum(),"reverse resize");
+            capture("20-restored");
+            w.resize(1280,768);
+            checkLayout();
             auto tabsAtWidth=[&](QString prefix) {
                 for(int tab=0;tab<3;++tab) {
                     p.tabs->setCurrentIndex(tab);
@@ -584,20 +837,32 @@
                             auto cell=p.table->cellWidget(r,0);
                             check(cell->height()>=cell->sizeHint().height() && cell->width()>=cell->sizeHint().width(),"channel fit");
                         }
-                    } else if(tab==1) check(!p.chart->plotRect().isEmpty() &&
-                        p.tabs->rect().contains(QRect(p.chart->mapTo(p.tabs,QPoint()),p.chart->size())),"chart fit");
+                    } else if(tab==1) {
+                        checkChart();
+                        check(p.tabs->rect().contains(QRect(p.chart->mapTo(p.tabs,QPoint()),p.chart->size())),"chart fit");
+                    }
                 }
             };
             tabsAtWidth("11-auto-1280-");
             w.m_rightSplitter->setSizes({w.m_rightSplitter->width()-w.m_rightSplitter->handleWidth()-360,360});
+            p.warmup->setChecked(true);
             tabsAtWidth("12-minimum-");
-            p.motor->steps->setText("0");
-            p.offline->click();
-            capture("13-invalid");
-            check(p.motor->error->isVisible() && rect(params->viewport()).contains(rect(p.motor->error)),
-                  "invalid form scrolled into view");
-            p.motor->steps->setText("1");
-            p.offline->click();
+            check(plan().warmupBoundaryTicks>0 && p.side->width()==360,"narrow warmup");
+            p.warmup->setChecked(false);
+            const int normalRange=controlBar->maximum();
+            for(bool bottom:{false,true}) {
+                controlBar->setValue(bottom?normalRange:0);
+                p.motor->steps->setText("0");
+                p.offline->click();
+                capture(bottom?"13-invalid-bottom":"13-invalid");
+                check(p.motor->error->isVisible() && rect(params->viewport()).contains(rect(p.motor->error)) &&
+                      controlBar->maximum()>normalRange,"invalid form scrolled into view");
+                p.motor->steps->setText("1");
+                p.offline->click();
+                pump(80);
+                check(!p.motor->error->isVisible() && controlBar->maximum()==normalRange,"error range restored");
+            }
+            controlBar->setValue(0);
             polarity(0);
             widget<QCheckBox>(w,"chkTileView")->setChecked(true);
             checkLayout();
@@ -973,6 +1238,16 @@
                 if(test=="stopping") {fw->delayNext(0x23,100);p.stop->click();}
                 if(test=="uncertain") fw->offline=true;
             }
+            auto verifyAlert=[&](bool uncertain) {
+                w.resize(1280,768);
+                p.refresh();
+                pump(60);
+                auto run=p.stop->parentWidget();
+                check(p.alert->isVisible() && p.reset->isVisible()==uncertain && p.stop->isEnabled() &&
+                      run->rect().contains(p.alert->geometry()) && (!uncertain || run->rect().contains(p.reset->geometry())) &&
+                      w.childAt(p.stop->mapTo(&w,p.stop->rect().center()))==p.stop,"expanded run controls");
+            };
+            if(test=="takeover") verifyAlert(false);
             auto published=std::make_shared<std::atomic<int>>(0);
             const auto output=temp.path()+"/close/recon_png";
             if(test=="running") {
@@ -995,6 +1270,7 @@
             if(test=="uncertain") {
                 waitFor([&]{return state()==S::Uncertain && !w.m_fpgaClosePending;},"uncertain pending released");
                 check(w.isEnabled() && !w.m_closing && w.isVisible(),"recoverable close");
+                verifyAlert(true);
                 fw->offline=false;
                 p.refresh();
                 mouse(p.stop);

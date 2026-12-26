@@ -47,21 +47,21 @@ class DirectionCapsuleSwitch final : public QAbstractButton
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        if (!isEnabled()) p.setOpacity(.55);
+        if (!isEnabled()) p.setOpacity(.48);
         p.setBrush(QColor("#14171C"));
         p.setPen(QColor(hasFocus() ? "#EEEEEE" : "#2A303B"));
         p.drawRoundedRect(QRectF(rect()).adjusted(1,1,-1,-1),8,8);
         const auto pos = dragging_ && isDown() ? position_ : qreal(isChecked());
         const bool cw = pos >= .5;
         QRectF slider(3 + pos * width()/2., 3, width()/2. - 6, height()-6);
-        p.setBrush(QColor("#2D3340"));
+        p.setBrush(QColor("#BDC6D4"));
         p.setPen(Qt::NoPen);
         p.drawRoundedRect(slider,6,6);
         for (int i=0; i<2; ++i) {
             QFont face = font();
             face.setBold(i == cw);
             p.setFont(face);
-            p.setPen(QColor(i == cw ? "#F4F7FB" : "#8992A3"));
+            p.setPen(QColor(i == cw ? "#151921" : "#8992A3"));
             p.drawText(QRect(i*width()/2,0,width()/2,height()), Qt::AlignCenter, i ? "顺时针" : "逆时针");
         }
     }

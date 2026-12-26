@@ -1143,6 +1143,8 @@ void MainWindow::setupUI()
     auto column = ui->leftPanelLayout;
     column->setContentsMargins(6,6,6,6);
     column->insertStretch(column->indexOf(ui->grpLog), 1);
+    ui->grpLog->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    ui->txtLog->setFixedHeight(112);
     ui->horizontalLayout_2->setSpacing(3);
     ui->cmbDisplayType->setMinimumWidth(110);
     ui->cmbDisplayType->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -1163,6 +1165,8 @@ void MainWindow::setupUI()
                 if (event->type() == QEvent::Resize && widget()) {
                     const int spare = qBound(0, viewport()->width() - 244, 12);
                     widget()->layout()->setContentsMargins(spare / 2, 6, spare - spare / 2, 6);
+                    // Apply the new margins before the next paint when the scrollbar disappears.
+                    widget()->layout()->activate();
                 }
                 return QScrollArea::viewportEvent(event);
             }
