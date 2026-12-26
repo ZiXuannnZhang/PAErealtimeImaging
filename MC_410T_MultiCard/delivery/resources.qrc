@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
+        <file>resources/default_settings.ini</file>
         <file>resources/styles.qss</file>
         <file>resources/icons/arrow_up.svg</file>
         <file>resources/icons/arrow_down.svg</file>

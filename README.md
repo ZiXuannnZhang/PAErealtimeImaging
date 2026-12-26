@@ -5,7 +5,7 @@
 分支：`release/v1.1.0`（同步推进开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，打标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号升级至 **`v1.1.0`**（主程序 `PAimageReceiverDiagnostics_v_1_1_0.exe`、标题栏 `光声内窥实时成像系统 v1.1.0-<7位SHA>`，配置文件 `PAimageReceiverDiagnostics.ini` 与 `%LOCALAPPDATA%\PAEIICM\config.json` 保持无版本号继承）。
 
 本版本主要变更：
-- **前端视觉优化（风格 1 静谧暗灰 + 方案 α）**：重构集成控制与采集卡片配色、6 处纯 `QPainter` 胶囊开关（零 SVG 插件依赖）、输出开关与预热三阶低饱和反色大底板、「连接」卡片横向并排并与「网络控制」等宽等高、停止运行按钮按运行态动态变色、顶部圆角统一蓝色标签页、侧栏三页柔和暗色主题与底栏卡状态「丢失:」文案；隐藏「刷新间隔」与「文件后缀」至 EXE 同目录 `PAimageReceiverDiagnostics.ini`（缺键默认 `RefreshRate=1`、`FileSuffix=""`）。
+- **前端视觉优化（风格 1 静谧暗灰 + 方案 α）**：重构集成控制与采集卡片配色、6 处纯 `QPainter` 胶囊开关（零 SVG 插件依赖）、输出开关与预热三阶低饱和反色大底板、「连接」卡片横向并排并与「网络控制」等宽等高、停止运行按钮按运行态动态变色、顶部圆角统一蓝色标签页、侧栏三页柔和暗色主题与底栏卡状态「丢失:」文案；隐藏「刷新间隔」与「文件后缀」至 EXE 同目录 `PAimageReceiverDiagnostics.ini`（缺键默认 `RefreshRate=1`、`FileSuffix=""`），并将实机验证参数内置为 `resources/default_settings.ini` 首次启动出厂默认模板。
 - **仓库结构精简**：自本分支起永久移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/` 两个目录，后续不再纳入本项目；留存 `docs/scan-control-v3/` 最终扫描记录与复位本轮设计规范以备查。
 - **验收边界与下一轮待办**：已完成本机目视与联合采集卡实机测试（未发现与预期不符）；物理电机与激光器带载测试待后续实机执行；`06-disabled` 场景下预热行禁用态背景亮度微调归入下一轮改进。详见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [HANDOFF.md](HANDOFF.md)。
 

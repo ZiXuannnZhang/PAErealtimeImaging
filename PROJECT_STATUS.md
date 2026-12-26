@@ -5,6 +5,7 @@
 - **分支与版本**：`release/v1.1.0`（同步 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号由 `MC_410T_MultiCard/delivery/CMakeLists.txt` 升至 `1.1.0`，派生 `PAimageReceiverDiagnostics_v_1_1_0.exe` 与标题 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。
 - **本轮改动**：
   - **前端视觉与交互优化**：全局切换风格 1 静谧暗灰主题；6 处开关改纯 `QPainter` 胶囊开关（零 SVG 依赖）；输出开关与预热改方案 α 低饱和反色大底板（保留 `c.waitsForLaser()` 与输入框点击隔离）；「连接」卡片横向并排并与「网络控制」等宽等高；停止运行按钮空闲次级灰、运行珊瑚红、停止中禁用灰；顶部圆角统一蓝标签页；侧栏三页柔和暗色主题并保持原显示结构；底栏卡 1–4「累计部分」改回「丢失:」（仍绑定 `stats.triggersPartial`）；隐藏「刷新间隔」与「文件后缀」至 `PAimageReceiverDiagnostics.ini`（默认 `1` 与 `""`，限幅 `1–1000`）。
+  - **内置实机默认 INI 模板**：新增 `MC_410T_MultiCard/delivery/resources/default_settings.ini` 并编入 `resources.qrc`，首次启动缺 INI 时由 `seedPaimageSettings()` 自动落盘（保留实机测试的采集/显示/环扫/FBP/滤波/录像/色标参数，清洗本机目录、临时后缀、窗口坐标与迁移时间戳）。
   - **目录精简与规范归档**：移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/`；归档 `docs/scan-control-v3/` 作为最终扫描记录与「复位本轮」设计规范。
 - **离线验证与回归**：
   - `build/tests` 串行 **74/74 PASS**（含更新后的 `card_status_formatting_test`）；

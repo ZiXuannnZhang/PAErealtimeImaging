@@ -50,6 +50,26 @@
         auto fw = MainWindow::testFirmware = std::make_shared<paf8::SimulatedPaf8Firmware>();
         clear();
         {
+            QFile::remove(paimageSettingsPath());
+            check(seedPaimageSettings() && !seedPaimageSettings(),
+                  "built-in default_settings.ini seeds once when INI is missing");
+            MainWindow seeded;
+            check(widget<QLineEdit>(seeded,"edtDataTime")->text()=="30000" &&
+                  widget<QLineEdit>(seeded,"edtADelay")->text()=="15000" &&
+                  widget<QLineEdit>(seeded,"edtBDelay")->text()=="15000" &&
+                  widget<QLineEdit>(seeded,"edtPkEnd")->text()=="7500" &&
+                  seeded.m_displayInterval==1 &&
+                  widget<QLineEdit>(seeded,"edtFileSuffix")->text().isEmpty() &&
+                  widget<QComboBox>(seeded,"cmbImagingMode")->currentIndex()==1 &&
+                  seeded.m_ringVideoConfig.enabled && seeded.m_ringVideoConfig.resolution==1920 &&
+                  seeded.m_ringVideoConfig.fps==60 && seeded.m_directionMode==1,
+                  "built-in real-machine INI defaults loaded");
+            const auto policy = RoundPolicySettings::loadDefault();
+            check(policy.startupFilterTriggerCount==0 && policy.disableCountBoundary,
+                  "built-in ring round policy defaults");
+            createdPortableSettings=false;
+        }
+        {
             QSettings seed(temp.filePath("legacy.ini"),QSettings::IniFormat);
             seed.setValue("DisplayParams/RefreshRate",10);
             seed.setValue("SaveParams/FileSuffix","test01");

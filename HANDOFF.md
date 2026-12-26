@@ -4,7 +4,7 @@
 
 发布分支：`release/v1.1.0`（开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`）。在 `MC_410T_MultiCard/delivery` 执行 `cmd /c build_mingw_debug.cmd` 生成主程序 `build/mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe`（`POST_BUILD` 自动清理遗留无版本号可执行文件），窗口标题为 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。
 
-1. **隐藏配置项（INI 生效规则）**：`刷新间隔` 与 `文件后缀` 已从前端隐藏并下沉至实际 EXE 同目录的 `PAimageReceiverDiagnostics.ini`（`DisplayParams/RefreshRate` 缺键默认 `1`，范围 `1–1000`；`SaveParams/FileSuffix` 缺键默认空串）。修改配置请先退出程序、编辑 INI、再重启生效；已有旧配置与只读迁移逻辑保持不变。
+1. **隐藏配置项与内置出厂默认 INI**：`刷新间隔` 与 `文件后缀` 已从前端隐藏并下沉至实际 EXE 同目录的 `PAimageReceiverDiagnostics.ini`（`DisplayParams/RefreshRate` 缺键默认 `1`，范围 `1–1000`；`SaveParams/FileSuffix` 缺键默认空串）。首次启动且同目录无 INI 时，程序自动从内置 `resources/default_settings.ini` 生成默认配置（已内置本轮实机测试的采集/显示/环扫/FBP/滤波/录像/色标默认参数；保存目录保持便携默认 `<运行目录>/data`，文件后缀默认空串）。修改配置请先退出程序、编辑 INI、再重启生效；已有 INI 保持原样不覆盖。
 2. **目录精简与规范归档**：本分支已移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/`；当圈扫描记录与「复位本轮」最终设计规范留存在 `docs/scan-control-v3/`。
 3. **当前实机边界与下一轮待办**：
    - 已完成：本机视觉目视验收、联合采集卡实机测试（暂未发现与预期不符）；
