@@ -20,7 +20,7 @@ def main():
         raise RuntimeError('reconfigure/rebuild committed sources first')
     out.mkdir(parents=True,exist_ok=True)
     exe_match=re.search(r'#define PAIMAGE_EXECUTABLE_NAME "([^"]+)"',identity)
-    required_bins={exe_match.group(1) if exe_match else 'PAimageReceiverDiagnostics_v_1_0_0.exe','ImagingSvc.exe'}
+    required_bins={exe_match.group(1) if exe_match else 'PAimageReceiverDiagnostics_v_1_1_0.exe','ImagingSvc.exe'}
     built_bins={p.name for p in (build/'bin').glob('*.exe')}
     missing=sorted(required_bins-built_bins)
     if missing:

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(MC410T_Receiver VERSION 1.0.0 LANGUAGES CXX)
+project(MC410T_Receiver VERSION 1.1.0 LANGUAGES CXX)
 
 # ============================================================
 # 全局编译设置
@@ -144,6 +144,7 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools"
     COMMAND ${CMAKE_COMMAND} -E rm -f
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/PAimageReceiverDiagnostics.exe"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/PAimageReceiverDiagnostics_v_1_0_0.exe"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/receiver_system_capture.ps1"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/startup_ingress_capture.ps1"
         "$<TARGET_FILE_DIR:${PROJECT_NAME}>/diagnostic-tools/startup_ingress_capture_stop.ps1"
