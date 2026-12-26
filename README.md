@@ -1,5 +1,14 @@
 # PAERealtimeImaging
 
+## 发布分支：release/v1.1.0（2026-12-26，UTC+8）
+
+分支：`release/v1.1.0`（同步推进开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，打标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号升级至 **`v1.1.0`**（主程序 `PAimageReceiverDiagnostics_v_1_1_0.exe`、标题栏 `光声内窥实时成像系统 v1.1.0-<7位SHA>`，配置文件 `PAimageReceiverDiagnostics.ini` 与 `%LOCALAPPDATA%\PAEIICM\config.json` 保持无版本号继承）。
+
+本版本主要变更：
+- **前端视觉优化（风格 1 静谧暗灰 + 方案 α）**：重构集成控制与采集卡片配色、6 处纯 `QPainter` 胶囊开关（零 SVG 插件依赖）、输出开关与预热三阶低饱和反色大底板、「连接」卡片横向并排并与「网络控制」等宽等高、停止运行按钮按运行态动态变色、顶部圆角统一蓝色标签页、侧栏三页柔和暗色主题与底栏卡状态「丢失:」文案；隐藏「刷新间隔」与「文件后缀」至 EXE 同目录 `PAimageReceiverDiagnostics.ini`（缺键默认 `RefreshRate=1`、`FileSuffix=""`）。
+- **仓库结构精简**：自本分支起永久移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/` 两个目录，后续不再纳入本项目；留存 `docs/scan-control-v3/` 最终扫描记录与复位本轮设计规范以备查。
+- **验收边界与下一轮待办**：已完成本机目视与联合采集卡实机测试（未发现与预期不符）；物理电机与激光器带载测试待后续实机执行；`06-disabled` 场景下预热行禁用态背景亮度微调归入下一轮改进。详见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [HANDOFF.md](HANDOFF.md)。
+
 ## 当前实机候选：按测量状态开放操作（2026-12-23）
 
 先启动监听，再开始测量。确认测量已启动后，实时成像、自动保存和手动保存才可操作，默认都未开启。测量中成像与保存相互独立；手动和自动保存互斥。成功停止测量会清除本次选择，并按原有顺序结算保存。再次测量或重新监听时不会自动恢复上一轮的选择。[复测步骤与运行入口](HANDOFF.md) · [离线验证证据](PROJECT_STATUS.md)。
@@ -108,7 +117,7 @@ cmd /c build_mingw_debug.cmd
 主要产物：
 
 ```text
-PAimageReceiverDiagnostics_v_1_0_0.exe  # release/fpga-integration-v1.0.0 版本化主程序（canonical main 为 PAimageReceiverDiagnostics.exe）
+PAimageReceiverDiagnostics_v_1_1_0.exe  # release/v1.1.0 版本化主程序（由 CMakeLists.txt 单源派生）
 ImagingSvc.exe
 ring_svc_selftest.exe
 ring_udp_replay.exe
@@ -120,11 +129,10 @@ ring_udp_replay.exe
 
 - `MC_410T_MultiCard/delivery/` — production application / ImagingSvc / Ring reconstruction；
 - `PAEIICM/` — 独立 FPGA 控制模块（`core/` 纯 C++17 控制库 `paf8_core`、`ui/` Qt 6 独立程序与复用控件、`firmware_v6_8/` Zynq-7010 PAF8 v6.8 固件源码）；
-- `PALiveImagingSimSender/` — loopback simulator；
-- `RadiusCalibration/` — MATLAB offline radius calibration；
 - `实时重建脚本/` — historical MATLAB algorithm reference；
 - `CODEX_REPORTS/` — engineering history/evidence archive；
 - `docs/history/` — repository migration history；
+- `docs/scan-control-v3/` — 扫描记录与「复位本轮」最终设计规范；
 - `_migration_pack/` — frozen migration/provenance package。
 
 ## New development

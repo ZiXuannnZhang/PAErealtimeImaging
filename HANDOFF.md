@@ -1,5 +1,16 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 当前发布接力：release/v1.1.0（2026-12-26，UTC+8）
+
+发布分支：`release/v1.1.0`（开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`）。在 `MC_410T_MultiCard/delivery` 执行 `cmd /c build_mingw_debug.cmd` 生成主程序 `build/mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe`（`POST_BUILD` 自动清理遗留无版本号可执行文件），窗口标题为 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。
+
+1. **隐藏配置项（INI 生效规则）**：`刷新间隔` 与 `文件后缀` 已从前端隐藏并下沉至实际 EXE 同目录的 `PAimageReceiverDiagnostics.ini`（`DisplayParams/RefreshRate` 缺键默认 `1`，范围 `1–1000`；`SaveParams/FileSuffix` 缺键默认空串）。修改配置请先退出程序、编辑 INI、再重启生效；已有旧配置与只读迁移逻辑保持不变。
+2. **目录精简与规范归档**：本分支已移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/`；当圈扫描记录与「复位本轮」最终设计规范留存在 `docs/scan-control-v3/`。
+3. **当前实机边界与下一轮待办**：
+   - 已完成：本机视觉目视验收、联合采集卡实机测试（暂未发现与预期不符）；
+   - 待实机验证：物理电机带载转向/复位与物理 Laser 1 / Laser 2 带载联调；
+   - 下一轮微调待办：`06-disabled` 场景（总控开、预热已勾、DAQ 与 Motor1 双关）下 `warmupRow` 禁用态背景亮度区分优化。
+
 ## 测量期操作门控：下一次实机复测（2026-12-23）
 
 运行本次包的 `bin/PAimageReceiverDiagnostics_v_1_0_0.exe`。包名取新提交的 8 位 SHA；窗口标题的 7 位 SHA 应与之相符，不能拿父提交 `58652f5d` 的包替代。完整构建/哈希/验收凭据在 `artifacts/build-delivery/<时间>_<8位SHA>/`，D 盘对外目录只含异机运行所需文件。

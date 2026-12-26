@@ -1,5 +1,18 @@
 # PAERealtimeImaging 当前项目状态
 
+## 2026-12-26：v1.1.0 发布（前端视觉优化、目录精简与单源版本升级）
+
+- **分支与版本**：`release/v1.1.0`（同步 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号由 `MC_410T_MultiCard/delivery/CMakeLists.txt` 升至 `1.1.0`，派生 `PAimageReceiverDiagnostics_v_1_1_0.exe` 与标题 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。
+- **本轮改动**：
+  - **前端视觉与交互优化**：全局切换风格 1 静谧暗灰主题；6 处开关改纯 `QPainter` 胶囊开关（零 SVG 依赖）；输出开关与预热改方案 α 低饱和反色大底板（保留 `c.waitsForLaser()` 与输入框点击隔离）；「连接」卡片横向并排并与「网络控制」等宽等高；停止运行按钮空闲次级灰、运行珊瑚红、停止中禁用灰；顶部圆角统一蓝标签页；侧栏三页柔和暗色主题并保持原显示结构；底栏卡 1–4「累计部分」改回「丢失:」（仍绑定 `stats.triggersPartial`）；隐藏「刷新间隔」与「文件后缀」至 `PAimageReceiverDiagnostics.ini`（默认 `1` 与 `""`，限幅 `1–1000`）。
+  - **目录精简与规范归档**：移除 `PALiveImagingSimSender/` 与 `RadiusCalibration/`；归档 `docs/scan-control-v3/` 作为最终扫描记录与「复位本轮」设计规范。
+- **离线验证与回归**：
+  - `build/tests` 串行 **74/74 PASS**（含更新后的 `card_status_formatting_test`）；
+  - `build/mingw_debug` 串行 **57/57 PASS**，`fpga_mainwindow_integration_test` `V1–V12` 在 100% 与 125% 缩放均全通过；
+  - `PAEIICM` 新源码重建 `PAEIICM_v_1_1_0.exe`，F08/E10/核心测试及浅色 `--test-ui` T01–T10 全通过；
+  - 四卡 UDP 回环（40 Hz × 400 采集触发）：单通道与「平铺 + 环形实时成像 + 保存」下对比 `RefreshRate=10` vs `1`，最重组合场景 `RefreshRate=1` CPU `2.12%`、UI P95 `12.68 ms`（最大 `18.42 ms`）、STOP `3.14 ms`，四卡均为 `401/0` 零丢失。
+- **实机验证与下一轮待办**：已完成实机目视确认与联合采集卡实机测试（未发现与预期不符）；电机与激光器尚未实机测试；`06-disabled` 场景下预热行禁用态背景亮度微调归入下一轮改动。
+
 ## 2026-12-23：测量期操作门控与保存收尾（实机候选）
 
 - 基线 `58652f5db133f71140d15bf28048191733f0e4b1`。监听成功才可开测；确认 START 后只开放操作，不预勾。成像与保存独立；手动只能显式点击，自动与手动保持互斥，不会跨监听恢复。
