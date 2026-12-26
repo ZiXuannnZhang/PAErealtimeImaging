@@ -321,16 +321,17 @@ void frequencies()
     c.channels[0].frequencyHz = 20;
     c.channels[7].frequencyHz = 25;
     c.channels[4].frequencyHz = 100;
-    c.switches.laser2 = true;
     c.channels[6].frequencyHz = 200;
     auto expect = [&](unsigned motor, unsigned daq) {
         auto p = compile(c, 1);
         REQUIRE(p.cycleTicks == motor && p.pulses[7].period == daq);
-        REQUIRE(p.pulses[3].period == 5000000 && p.pulses[5].period == 5000000);
+        REQUIRE(p.pulses[3].period == 5000000 && !p.pulses[5].period);
     };
     expect(2500000, 2000000);
     c.channels[4].frequencyHz = 300;
     expect(2500000, 2000000);
+    c.switches.laser2 = true;
+    mustFail([&] { compile(c, 1); });
 }
 
 void vectorTest()
@@ -790,146 +791,175 @@ void noMotor()
 
 void warmup()
 {
-    auto c = heated();
-    for (int seconds : {5, 100})
+    for (unsigned hz : {10u, 20u})
         for (unsigned n : {5u, 0u})
         {
             Wire w;
-            c.warmup.seconds = seconds;
+            auto c = heated();
             c.motor.totalSteps = n;
+            for (int g : visible)
+                c.channels[g].frequencyHz = hz;
             auto p = compile(c, 1);
-            uint64_t b = seconds == 5 ? 250000000ULL : 5000000000ULL;
-            REQUIRE(!p.laserRefTick && p.warmupBoundaryTicks == b);
-            REQUIRE(p.sequenceEnd == b + (n ? 25000000 : 5000000));
-            auto word = [&](int j) {
-                uint32_t v = 0;
-                for (int i = 3; i >= 0; --i)
-                    v = (v << 8) | p.config[j+i];
-                return v;
-            };
-            if (seconds == 100)
-                REQUIRE(word(139) == 1 && word(223) == 1 && word(19) == 705037704 && word(131) == 705037704);
+            constexpr uint64_t b = 250000000;
+            const auto period = kClockHz / hz;
+            REQUIRE(!p.laserRefTick && p.warmupRequestedTicks == b && p.warmupBoundaryTicks == b);
+            REQUIRE(p.sequenceEnd == b + (n ? n : 1) * period);
+            REQUIRE(p.pulses[3].count == (n ? hz * 5 + 5 : 0) && p.pulses[4].count == n);
             w.start(p);
-            if (n)
-            {
-                std::cout << "\nCONFIG delay_lo=" << word(19) << "/" << word(131)
-                          << " delay_hi=" << word(139) << "/" << word(223) << "\n";
-                for (const auto &frame : w.board.frames())
-                {
-                    for (auto byte : frame)
-                        std::cout << std::hex << std::setfill('0') << std::setw(2) << unsigned(byte);
-                    std::cout << std::dec << "\n";
-                }
-            }
-            w.board.advance(b + 4999);
-            for (int g : {0, 7})
+            w.board.advance(b - 1);
+            REQUIRE(w.board.edges(3).size() == 5 * hz);
+            for (int g : {0, 4, 6, 7})
                 REQUIRE(w.board.edges(g).empty());
+            w.board.advance(5 * period);
+            const auto s = w.board.status();
+            REQUIRE(s.counts[0] == 5 && s.counts[7] == 5);
+            REQUIRE(s.counts[3] == 5 * hz + 5 && s.counts[4] == 5);
+            for (int g : {0, 3, 4, 7})
+            {
+                const auto edges = w.board.edges(g);
+                const uint64_t first = g == 3 ? 0 : (g == 4 ? b : b + 5000);
+                for (size_t i = 0; i < edges.size(); ++i)
+                    REQUIRE(edges[i] == first + i * period);
+            }
             w.board.advance(1);
-            for (int g : {0, 7})
-                REQUIRE(w.board.edges(g) == std::vector<uint64_t>{b + 5000});
-            w.board.advance(24995000);
-            auto s = w.board.status();
-            REQUIRE(s.state == (n ? 3 : 2) && s.counts[0] == 5 && s.counts[7] == 5);
-            REQUIRE(s.counts[4] == unsigned(seconds * 10 + (n ? 5 : 6)));
-            REQUIRE(w.board.edges(3) == w.board.edges(4));
-            auto edges = w.board.edges(4);
-            for (size_t i = 0; i < edges.size(); ++i)
-                REQUIRE(edges[i] == i * 5000000ULL);
-            std::cout << " B=" << b << " N=" << n << " first=" << w.board.edges(0)[0]
-                      << " end=" << p.sequenceEnd << " Q=" << s.counts[4] << " ";
+            REQUIRE(w.board.status().state == (n ? 3 : 2));
             w.send(0x23);
+            std::cout << hz << "Hz N=" << n << " CLK/Q=" << s.counts[3] << "/" << s.counts[4] << " ";
         }
-    c = heated();
+}
+
+void dualLaser()
+{
+    auto c = heated();
     c.switches.laser2 = true;
-    c.channels[5].frequencyHz = c.channels[6].frequencyHz = 1;
-    c.channels[6].delayUs = 500000;
-    c.warmup.seconds = .1;
-    mustFail([&]{ compile(c, 1); });
-    c.motor.totalSteps = 10;
-    mustFail([&]{ compile(c, 1); }); // A8: second CLK cannot be paired before cutoff.
-    c.motor.totalSteps = 15;
-    auto p = compile(c, 1);
-    REQUIRE(p.asyncRates && !p.laserRefTick && p.warmupBoundaryTicks == 5000000 && p.sequenceEnd == 80000000);
-    REQUIRE(p.pulses[5].count == 2 && p.pulses[6].count == 2);
-    c.warmup.seconds = .100000001;
-    REQUIRE(compile(c, 1).warmupBoundaryTicks == 10000000);
+    c.channels[0].frequencyHz = c.channels[7].frequencyHz = 40;
+    for (int g : {3, 4, 5, 6})
+        c.channels[g].frequencyHz = 20;
+    c.channels[4].delayUs = c.channels[6].delayUs = 160;
+    for (unsigned shift : {0u, 100u})
+        for (unsigned seconds = 0; seconds <= 85; ++seconds)
+            for (unsigned n : {4399u, 4400u, 0u})
+            {
+                c.warmup = {seconds != 0, seconds ? double(seconds) : 5.0};
+                c.channels[3].delayUs = shift;
+                c.channels[5].delayUs = 25000 + shift;
+                c.channels[7].delayUs = 160 + shift;
+                c.motor.totalSteps = n;
+                const auto p = compile(c, 1);
+                const uint64_t b = uint64_t(seconds) * kClockHz + (seconds && shift ? 2500000 : 0);
+                REQUIRE(p.warmupBoundaryTicks == b);
+                if (seconds == 5 && shift)
+                {
+                    REQUIRE(b == 252500000 && p.edge(4, 0) == 252513000 && p.edge(6, 0) == 253763000);
+                    if (n) std::cout << "B=" << b << " Q1/Q2=" << p.pulses[4].count << "/" << p.pulses[6].count << " ";
+                }
+                REQUIRE(p.pulses[4].count == (n + 1) / 2 && p.pulses[6].count == n / 2);
+                if (n)
+                    for (int q : {4, 6})
+                        REQUIRE(p.pulses[q - 1].count == b / 2500000 + p.pulses[q].count);
+                else
+                    for (int g : visible)
+                        REQUIRE(!p.pulses[g].count);
+                Wire wire;
+                wire.start(p);
+                if (!n)
+                {
+                    wire.board.advance(b + 50000); // Interrupt after Q1. Restart must also begin with Q1.
+                    REQUIRE(wire.board.edges(4).size() == 1 && wire.board.edges(6).empty());
+                    wire.send(0x23);
+                    wire.start(p);
+                }
+                const unsigned shots = n ? n : 4400;
+                wire.board.advance(b + shots * 1250000ULL);
+                const auto l1 = wire.board.edges(4), l2 = wire.board.edges(6), daq = wire.board.edges(7);
+                REQUIRE(l1.size() == (shots + 1) / 2 && l2.size() == shots / 2 && daq.size() == shots);
+                size_t i = 0, j = 0;
+                for (size_t k = 0; k < shots; ++k)
+                {
+                    const bool first = j == l2.size() || (i < l1.size() && l1[i] < l2[j]);
+                    REQUIRE(first == (k % 2 == 0));
+                    REQUIRE((first ? l1[i++] : l2[j++]) == daq[k]);
+                    REQUIRE(daq[k] == b + (shift + 160) * kTicksPerUs + k * 1250000ULL);
+                }
+                REQUIRE(wire.board.status().state == (n ? 3 : 2));
+            }
+    // 25 ms and 40 ms have a 200 ms common period.
+    c.warmup.seconds = 5;
+    for (int g : {3, 4, 5, 6})
+        c.channels[g].frequencyHz = 25;
+    REQUIRE(compile(c, 1).warmupBoundaryTicks == 260000000);
+    for (int g : {3, 4, 5, 6})
+        c.channels[g].frequencyHz = 20;
     c.warmup.enabled = false;
-    REQUIRE(!compile(c, 1).warmupBoundaryTicks && compile(c, 1).pulses[0].delay == 5000);
-    for (double bad : {0., -1., 3601., std::numeric_limits<double>::infinity()})
-    {
-        c.warmup = {true, bad};
-        mustFail([&]{ compile(c, 1); });
-    }
+    std::swap(c.channels[3].delayUs, c.channels[5].delayUs);
+    mustFail([&] { compile(c, 1); });
+    std::swap(c.channels[3].delayUs, c.channels[5].delayUs);
+    c.channels[6].frequencyHz = 19;
+    mustFail([&] { compile(c, 1); }); // Unequal Q periods cannot alternate continuously.
+    c.motor.totalSteps = 4;
+    REQUIRE(compile(c, 1).pulses[6].count == 2);
+    c.motor.totalSteps = 4400;
+    mustFail([&] { compile(c, 1); });
 }
 
 void clkMatrix()
 {
-    auto c = ControlConfig::makeDefault();
-    c.warmup = {true, 5};
-    c.motor.totalSteps = 5;
-    for (int hz : {10, 20})
+    auto c = heated();
+    c.motor = {2, 5, true};
+    auto p = compile(c, 1);
+    REQUIRE(p.groups == 3 && p.pulses[0].count == 5 && p.pulses[7].count == 3);
+    REQUIRE(p.pulses[3].count == 53 && p.pulses[4].count == 3);
+    for (double bad : {0., -1., 5.01, 86., 100., std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::quiet_NaN()})
     {
-        for (int g : visible)
-            c.channels[g].frequencyHz = hz;
-        auto p = compile(c, 1);
-        REQUIRE(!p.laserRefTick && p.warmupRequestedTicks == 250000000 && p.warmupBoundaryTicks == 250000000);
-        REQUIRE(p.sequenceEnd == (hz == 10 ? 275000000 : 262500000));
-        for (int g : {3, 4})
-            REQUIRE(p.pulses[g].count == unsigned(5 * hz + 5));
-        for (int g : {0, 7})
-            REQUIRE(p.pulses[g].count == 5 && p.pulses[g].delay == 250005000);
+        c.warmup = {true, bad};
+        mustFail([&] { compile(c, 1); });
     }
-    c.switches.laser2 = true;
-    for (int g : {3, 5})
-    {
-        c.channels[g].delayUs = 25000;
-        auto p = compile(c, 1);
-        REQUIRE(!p.laserRefTick && p.warmupBoundaryTicks == 250000000);
-        c.channels[g].delayUs = 0;
-    }
-    c = ControlConfig::makeDefault();
-    c.warmup = {true, .1};
+    c = heated();
+    c.warmup = {true, 1};
     c.switches.laser1 = false;
     c.switches.laser2 = true;
     c.channels[5].frequencyHz = c.channels[6].frequencyHz = 1;
     c.channels[5].delayUs = 500000;
     c.motor.totalSteps = 10;
-    for (auto boundary : {30000000u, 35000000u})
-    {
-        auto p = compile(c, 1);
-        REQUIRE(p.laserRefTick == 25000000 && p.warmupBoundaryTicks == boundary);
-        REQUIRE(p.warmupRequestedTicks == (boundary == 30000000 ? 5000000 : 5000001));
-        REQUIRE(p.sequenceEnd == boundary + 50000000);
-        for (int g : {5, 6})
-            REQUIRE(p.pulses[g].count == 2 && p.edge(g, 1) >= boundary && p.edge(g, 1) + p.pulses[g].width <= p.sequenceEnd);
-        c.warmup.seconds = .100000001;
-    }
-    c.warmup.seconds = .1;
-    c.motor.totalSteps = 5;
+    p = compile(c, 1);
+    REQUIRE(p.laserRefTick == 25000000 && p.warmupBoundaryTicks == 75000000);
+    REQUIRE(p.pulses[5].count == 2 && p.pulses[6].count == 1 && p.edge(6, 0) == 75005000);
+    c.channels[6].delayUs = -100; // Formal CLK at B has Q before B. Skip this pair together.
     mustFail([&] { compile(c, 1); });
-    c = ControlConfig::makeDefault();
-    c.motor = {2, 5, true};
-    c.warmup = {true, 5};
-    auto p = compile(c, 1);
-    REQUIRE(p.groups == 3 && p.pulses[0].count == 5 && p.pulses[7].count == 3);
-    REQUIRE(p.pulses[3].count == 53 && p.pulses[4].count == 53);
-    c.motor.stepsPerCycle = 1;
-    c.warmup.seconds = 100;
-    for (unsigned n : {5u, 0u})
+    c.motor.totalSteps = 11;
+    p = compile(c, 1);
+    REQUIRE(p.pulses[5].count == 3 && p.pulses[6].count == 1 && p.edge(6, 0) == 124995000);
+    // Ch0 and Ch7 retain their 64-bit delay even when the Q delay still fits in 32 bits.
+    c = heated();
+    c.warmup.seconds = 85;
+    for (int g : {0, 7})
     {
-        c.motor.totalSteps = n;
-        p = compile(c, 1);
-        REQUIRE(p.warmupBoundaryTicks == 5000000000ULL);
-        REQUIRE(p.pulses[0].delay == 5000005000ULL && p.pulses[7].delay == 5000005000ULL);
-        if (!n)
-        {
-            for (auto &lane : p.pulses)
-                REQUIRE(!lane.count);
-            Wire w;
-            w.start(p);
-            w.board.advance(p.sequenceEnd + 1);
-            REQUIRE(w.board.status().state == 2);
-        }
+        c.channels[g].frequencyHz = 1.0 / .9;
+        c.channels[g].delayUs = 700000;
+    }
+    p = compile(c, 1);
+    Wire wire;
+    wire.start(p);
+    wire.board.advance(p.sequenceEnd);
+    REQUIRE(p.warmupBoundaryTicks == 4275000000ULL);
+    for (int g : {0, 7})
+        REQUIRE(wire.board.edges(g).at(0) == 4310000000ULL);
+    for (int q : {4, 6})
+    {
+        c = heated();
+        c.switches.laser1 = q == 4;
+        c.switches.laser2 = q == 6;
+        c.warmup.seconds = 85;
+        c.channels[q - 1].frequencyHz = c.channels[q].frequencyHz = 1;
+        c.channels[q].delayUs = double(UINT32_MAX - 4250000000u) / kTicksPerUs;
+        c.motor.totalSteps = 10;
+        REQUIRE(compile(c, 1).edge(q, 0) == UINT32_MAX);
+        c.channels[q].delayUs += .02;
+        mustFail([&] { compile(c, 1); });
+        c.channels[q].delayUs = 0;
+        c.channels[q - 1].delayUs = 100;
+        mustFail([&] { compile(c, 1); }); // B=85.1 s, matching CLK/Q skip to 86.0001 s.
     }
 }
 
@@ -1015,7 +1045,7 @@ void warmupStop()
     {
         w.start(p);
         w.board.advance(t);
-        REQUIRE(!w.board.edges(4).empty());
+        REQUIRE(!w.board.edges(3).empty() && w.board.edges(4).empty());
         w.send(0x23);
         auto counts = w.board.status().counts;
         w.board.advance(p.sequenceEnd + 1);
@@ -1024,7 +1054,7 @@ void warmupStop()
     w.start(p);
     w.board.advance(250005000);
     REQUIRE(w.board.edges(0).at(0) == 250005000);
-    for (int g : {0, 7, -1})
+    for (int g : {0, 4, 6, 7, -1})
     {
         Rig r;
         r.connect();
@@ -1041,6 +1071,7 @@ void warmupStop()
             r.board->setStatus(s);
             WAIT(r.state() == State::ConnectedIdle);
             REQUIRE(!r.ctl.snapshot().report && r.ctl.snapshot().raw.empty());
+            REQUIRE(!r.ctl.snapshot().remaining && !r.ctl.returnMotor() && r.sent(0x22) == 1);
             REQUIRE(r.sent(0x23) == 1 && r.ctl.snapshot().message.find("提前触发") != std::string::npos);
         }
     }
@@ -1052,9 +1083,9 @@ int main()
     try
     {
         for (auto test : std::initializer_list<std::pair<const char *, void (*)()>>{{"E03 E04 A02", versions},
-        {"E02 E05 A01 A03", noMotor}, {"E06 E07 A04 A05 A06", warmup}, {"A07", warmupStop},
+        {"E02 E05 A01 A03", noMotor}, {"W1 CLK", warmup}, {"W2 516 cases", dualLaser}, {"W3 protection", warmupStop},
         {"F01", finalFrame}, {"F02", stopBoundaries}, {"F03", buzzer},
-        {"C1 P2-6", portsAndTimeouts}, {"P1-1 P1-4", revisions}, {"A1-A8 CLK", clkMatrix},
+        {"C1 P2-6", portsAndTimeouts}, {"P1-1 P1-4", revisions}, {"W3 limits", clkMatrix},
         {"T01", handshake},
                                                                                     {"T03", frequencies},
                                                                                     {"T04", vectorTest},

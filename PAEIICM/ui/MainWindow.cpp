@@ -160,7 +160,7 @@ MainWindow::MainWindow(QString configPath, std::shared_ptr<SerialTransport> io, 
     daq = add("checkDaq", "DAQ 开关（J3-21）", sw.daq, 2, 0, 3);
     warmup = add("checkWarmup", "激光器预热", c.warmup.enabled, 3, 0);
     lastSeconds = c.warmup.seconds;
-    seconds = named(new QLineEdit(QString::number(lastSeconds, 'g', QLocale::FloatingPointShortest)), "editWarmupSeconds");
+    seconds = named(warmupEditor(lastSeconds), "editWarmupSeconds");
     seconds->setAccessibleName("预热时间 (s)");
     grid->addWidget(seconds, 3, 1);
     grid->addWidget(new QLabel("s"), 3, 2);
@@ -332,18 +332,11 @@ void MainWindow::evaluate(bool save, bool run)
     laser2->setEnabled(c.switches.laser);
     warmup->setEnabled(c.waitsForLaser());
     bool waiting = c.waitsForLaser() && warmup->isChecked();
-    seconds->setEnabled(waiting);
     c.motor.stepsPerCycle = motor->steps->text().toUInt();
     table->mirror(c);
     try
     {
-        if (waiting)
-        {
-            auto w = number(seconds->text(), "预热时间");
-            if (w <= 0 || w > 3600)
-                throw std::runtime_error("预热时间须大于 0 且不超过 3600 s");
-            lastSeconds = w;
-        }
+        lastSeconds = readWarmupSeconds(seconds, waiting || migration.requiresConfirm);
         c.warmup = {warmup->isChecked(), lastSeconds};
         c.motor = motor->read();
         c.port = resolvedPort();
@@ -353,6 +346,7 @@ void MainWindow::evaluate(bool save, bool run)
         timingError_.clear();
         lastValidPlan_ = p;
         chart->setPlan(lastValidPlan_);
+        table->updateTooltips(c.motor.stepsPerCycle, &p);
         auto n = c.motor.totalSteps;
         QStringList active;
         if (p.hasMotor)
@@ -371,16 +365,11 @@ void MainWindow::evaluate(bool save, bool run)
             summary += QString("\n组内 STEP  %1 Hz").arg(double(kClockHz) / p.pulses[0].period, 0, 'g', 8);
         if (p.warmupBoundaryTicks)
         {
-            auto sec = [](uint64_t ticks) { return QString::number(double(ticks) / kClockHz, 'f', 3); };
-            auto wait = p.warmupBoundaryTicks - p.laserRefTick;
-            bool aligned = wait > p.warmupRequestedTicks;
-            if (!p.laserRefTick && !aligned)
-                summary += "\n预热等待 B = " + sec(wait) + " s（自首路激光外触发 CLK 起算）";
-            else
-                summary += QString("\n首 CLK %1 s · 实际等待 %2 s · 正式窗口起点 B = %3 s")
-                    .arg(sec(p.laserRefTick), sec(wait), sec(p.warmupBoundaryTicks));
-            if (aligned)
-                summary += "（输入 " + seconds->text().trimmed() + " s，按基准周期向上对齐）";
+            summary += warmupSummary(p, "\n");
+            summary += QString("\n自首路激光外触发 CLK 起算，正式窗口起点 B = %1 s")
+                           .arg(double(p.warmupBoundaryTicks) / kClockHz, 0, 'g', 12);
+            if (p.warmupBoundaryTicks - p.laserRefTick > p.warmupRequestedTicks)
+                summary += "（按周期向上对齐）";
             if (p.pulses[3].period && p.pulses[5].period && p.pulses[3].delay != p.pulses[5].delay)
                 summary += "\n双激光首 CLK 存在偏置，以上等待以最早一路起算，较晚一路至 B 的等待略短。";
         }
@@ -391,7 +380,7 @@ void MainWindow::evaluate(bool save, bool run)
         if (p.warmupBoundaryTicks)
             summary += "\n定时到达不代表实测光强已稳定。";
         if (p.asyncRates)
-            summary += "\n异步频率模式，仅按基准周期对齐边界 B，后续周期不锁相。";
+            summary += "\n异步频率模式，各通道按编译后的周期输出。";
         motor->summary->setText(summary);
         previewText_ = migration.requiresConfirm ? migration.warning :
                      output + QString("    |    基准周期 %1 μs").arg(p.baseCycleTicks / 50., 0, 'g', 9) +

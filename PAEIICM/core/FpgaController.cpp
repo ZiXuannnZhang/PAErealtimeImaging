@@ -53,6 +53,7 @@ void FpgaController::release()
 void FpgaController::clearRun()
 {
     view.report.reset();
+    view.statusRequestedAt = {};
     view.raw.clear();
     view.hasPlanSummary = view.plannedFinite = false;
     view.plannedSequenceEnd = 0;
@@ -130,11 +131,21 @@ void FpgaController::finishMotion(const Status* s)
     }
     view.remaining = 0;
     if (!s || !plan.hasMotor || invalid[0] || view.takeover || !view.verified ||
-        !view.startAckAt.time_since_epoch().count() || s->runId != plan.runId) return;
-    auto steps = s->counts[0];
-    if (view.returning && (steps > target || (s->state == 3 && steps != target))) return;
-    if (!view.returning) original = plan;
+        !view.startAckAt.time_since_epoch().count() || s->runId != plan.runId ||
+        (view.returning && (s->counts[0] > target || (s->state == 3 && s->counts[0] != target))))
+    {
+        view.returnHasDaq = false;
+        return;
+    }
+    const auto steps = s->counts[0];
+    if (!view.returning)
+    {
+        original = plan;
+        view.returnHasDaq = original.hasDaq;
+    }
     view.remaining = view.returning ? target - steps : steps;
+    if (!view.remaining)
+        view.returnHasDaq = false;
     view.returnClockwise = !original.clockwise;
     lastId = s->runId;
     lastSteps = steps;
@@ -153,6 +164,8 @@ bool FpgaController::submit(Compiled c, bool returning)
     view.warmupBoundaryTicks = c.warmupBoundaryTicks;
     target = returning ? view.remaining : 0;
     view.remaining = 0;
+    if (!returning)
+        view.returnHasDaq = false;
     view.returning = returning;
     view.returnPreflight.reset();
     view.returnPreflightRaw.clear();
@@ -187,9 +200,12 @@ void FpgaController::stopping(I why, std::string msg, bool requested)
     ++view.opGen;
     transition(S::Stopping, msg);
 }
-bool FpgaController::stopRun(I why, std::string port)
+bool FpgaController::stopRun(I why, std::string port, std::optional<uint64_t> expectedRunningOp)
 {
     Lock l(mutex);
+    // A conditional STOP must never adopt a concurrent protection stop or supersede DONE.
+    if (expectedRunningOp && (view.state != S::Running || view.opGen != *expectedRunningOp))
+        return false;
     if (view.state == S::Stopping)
     {
         if (why == I::CloseAppAfter || (why == I::DisconnectAfter && intent == I::KeepConnected))
@@ -234,6 +250,7 @@ void FpgaController::confirm(Lock &l)
     Status finalStatus;
     Bytes finalRaw;
     Clock::time_point finalAt;
+    std::chrono::steady_clock::time_point finalRequestedAt;
     auto port = view.port;
     if (!cancelConnect)
     {
@@ -257,6 +274,7 @@ void FpgaController::confirm(Lock &l)
                 {
                     reason += " / STOP: " + std::string(e.what());
                 }
+                finalRequestedAt = std::chrono::steady_clock::now();
                 finalRaw = io->exchange(frame(0x24), never);
                 finalAt = Clock::now();
                 finalStatus = check(0x24, finalRaw);
@@ -297,6 +315,7 @@ void FpgaController::confirm(Lock &l)
         view.report = finalStatus;
         view.raw = std::move(finalRaw);
         view.receivedAt = finalAt;
+        view.statusRequestedAt = finalRequestedAt;
         view.stale = false;
     }
     else if (allowFinalPublish_)
@@ -349,9 +368,12 @@ void FpgaController::work()
         cancelBackground_ = false;
         Bytes raw;
         std::string stage;
+        std::chrono::steady_clock::time_point statusRequestedAt;
         auto exchange = [&](int cmd, const std::string &name, const Bytes &payload) {
             stage = name;
             auto request = frame(cmd, payload);
+            if (cmd == 0x24)
+                statusRequestedAt = std::chrono::steady_clock::now();
             l.unlock();
             raw = io->exchange(request, cancelBackground_);
             l.lock();
@@ -371,6 +393,7 @@ void FpgaController::work()
             view.report = s;
             view.raw = raw;
             view.receivedAt = Clock::now();
+            view.statusRequestedAt = statusRequestedAt;
             view.stale = false;
             bumpRevision();
         };
@@ -459,6 +482,7 @@ void FpgaController::work()
                 if (view.returning && (!current() || !view.verified || view.takeover ||
                     cg != motionConnection || op != motionOp+1 || !lastId ||
                     prior.runId != lastId || prior.counts[0] != lastSteps)) {
+                    view.returnHasDaq = false;
                     transition(S::ConnectedIdle, "复位 STATUS 失配，取消返回。期望 ID/STEP " +
                         std::to_string(lastId)+"/"+std::to_string(lastSteps)+" 实读 "+
                         std::to_string(prior.runId)+"/"+std::to_string(prior.counts[0]));
@@ -511,11 +535,13 @@ void FpgaController::work()
                 {
                     if (view.remaining && (s.runId!=lastId || s.counts[0]!=lastSteps)) {
                         view.remaining=0;
+                        view.returnHasDaq = false;
                         transition(S::ConnectedIdle,"最近运动身份或步数已变化，复位已失效");
                     }
                     if (!idle(s))
                     {
                         view.remaining=0;
+                        view.returnHasDaq = false;
                         view.activeRunId = s.runId;
                         transition(S::Uncertain, "空闲探测异常，请停止运行");
                     }
@@ -526,9 +552,9 @@ void FpgaController::work()
                         throw std::runtime_error("runId 或板端状态异常");
                     auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - view.runOrigin);
                     if (!view.takeover && elapsed.count() + 0.5 < double(view.warmupBoundaryTicks) / kClockHz &&
-                        (s.counts[0] || s.counts[7]))
+                        (s.counts[0] || s.counts[4] || s.counts[6] || s.counts[7]))
                     {
-                        stopping(I::KeepConnected, "预热期时序异常：电机或 DAQ 提前触发");
+                        stopping(I::KeepConnected, "预热期时序异常：电机、DAQ 或激光 Q 提前触发");
                         continue;
                     }
                     if (!view.takeover) observeCounts(s);

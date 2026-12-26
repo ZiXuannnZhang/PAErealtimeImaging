@@ -96,8 +96,13 @@ add_test(NAME mainwindow_imaging_toggle_editor_test COMMAND mainwindow_start_int
 set_tests_properties(mainwindow_imaging_toggle_editor_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")
 add_test(NAME fpga_mainwindow_integration_test COMMAND mainwindow_start_integration_test --fpga)
-set_tests_properties(fpga_mainwindow_integration_test PROPERTIES
-    RUN_SERIAL TRUE TIMEOUT 180 ENVIRONMENT "${_startup_environment}")
+add_test(NAME fpga_mainwindow_integration_test_125 COMMAND mainwindow_start_integration_test --fpga)
+set_tests_properties(fpga_mainwindow_integration_test PROPERTIES RUN_SERIAL TRUE TIMEOUT 180
+    ENVIRONMENT "${_startup_environment};QT_SCALE_FACTOR=1;FPGA_SHOTS=${CMAKE_BINARY_DIR}/fpga-shots-100")
+set_tests_properties(fpga_mainwindow_integration_test_125 PROPERTIES RUN_SERIAL TRUE TIMEOUT 180
+    ENVIRONMENT "${_startup_environment};QT_SCALE_FACTOR=1.25;FPGA_SHOTS=${CMAKE_BINARY_DIR}/fpga-shots-125")
+add_test(NAME scan_return COMMAND mainwindow_start_integration_test --scan-return)
+set_tests_properties(scan_return PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 ENVIRONMENT "${_startup_environment}")
 add_test(NAME mainwindow_start_integration_test COMMAND mainwindow_start_integration_test)
 add_test(NAME mainwindow_ring_field_input_test COMMAND mainwindow_start_integration_test --ring-field --cancel-draft)
 add_test(NAME mainwindow_ring_cancel_imaging_first_test COMMAND mainwindow_start_integration_test

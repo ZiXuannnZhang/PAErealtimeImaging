@@ -1,5 +1,5 @@
 #pragma once
-#include "FpgaConfig.h"
+#include "Paf8Protocol.h"
 #include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -15,7 +15,7 @@ class ChannelTable : public QTableWidget
     int rowForChannel(int g) const;
     void setDarkTheme(bool dark);
     ChannelTable(const paf8::ControlConfig &, std::function<void()> changed, std::function<void()> immediate, Mode mode = Mode::Standalone);
-    void updateTooltips(uint32_t steps);
+    void updateTooltips(uint32_t steps, const paf8::Compiled *plan = nullptr);
     void commitPendingEdit();
     void read(paf8::ControlConfig &) const;
     void mirror(const paf8::ControlConfig &);

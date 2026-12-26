@@ -36,7 +36,7 @@ struct ControllerSnapshot
     std::chrono::system_clock::time_point receivedAt{}, startSentAt{}, startAckAt{};
     uint8_t firmwareMinor = 0;
     uint64_t warmupBoundaryTicks = 0;
-    std::chrono::steady_clock::time_point runOrigin{};
+    std::chrono::steady_clock::time_point runOrigin{}, statusRequestedAt{};
     bool hasPlanSummary = false, plannedFinite = false;
     uint64_t plannedSequenceEnd = 0;
     std::array<uint8_t, 8> plannedActive{};
@@ -44,7 +44,7 @@ struct ControllerSnapshot
     uint32_t remaining = 0;
     std::optional<Status> returnPreflight;
     Bytes returnPreflightRaw;
-    bool returning = false, returnClockwise = false;
+    bool returning = false, returnClockwise = false, returnHasDaq = false;
     Bytes raw;
 };
 class FpgaController
@@ -56,7 +56,8 @@ class FpgaController
     void setBuzzerAlertOnly(bool);
     bool startRun(Compiled);
     bool returnMotor();
-    bool stopRun(StopIntent intent = StopIntent::KeepConnected, std::string port = {});
+    bool stopRun(StopIntent intent = StopIntent::KeepConnected, std::string port = {},
+                 std::optional<uint64_t> expectedRunningOp = std::nullopt);
     bool resetConfirmed();
     ControllerSnapshot snapshot();
     uint64_t currentRevision() const noexcept { return revision_.load(std::memory_order_acquire); }

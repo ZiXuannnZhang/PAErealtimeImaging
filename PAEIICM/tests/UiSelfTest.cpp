@@ -4,6 +4,7 @@
 #include "MainWindow.h"
 #include <QApplication>
 #include <QMenu>
+#include <QKeyEvent>
 #include <QPainter>
 #include <QScrollBar>
 #include <QComboBox>
@@ -351,11 +352,18 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     VERIFY(w.motor->summary->text().startsWith("实际输出：电机 1\n"));
     w.laser->click();
     w.warmup->click();
-    for (auto bad : {"0", "-1", "3601", ""})
+    for (auto bad : {"0", "-1", "5.01", "86", "100", "3601", ""})
     {
         w.seconds->setText(bad);
         w.start->click();
         VERIFY(f.sent(0x21) == 0 && w.motor->error->text().contains("预热"));
+    }
+    w.seconds->setText("5.0");
+    for (int key : {Qt::Key_Up, Qt::Key_Down})
+    {
+        QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+        QApplication::sendEvent(w.seconds, &press);
+        VERIFY(w.seconds->text().toInt() == (key == Qt::Key_Up ? 6 : 5));
     }
     w.laser->click();
     w.start->click();
@@ -364,16 +372,18 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     w.stop->click();
     f.wait(S::ConnectedIdle);
     w.laser->click();
-    w.seconds->setText(" 5 ");
+    w.seconds->setText(" 5.0 ");
     w.daq->click();
-    VERIFY(w.motor->summary->text().contains("5.000 s") && w.motor->summary->text().contains("首路激光外触发 CLK"));
+    VERIFY(w.motor->summary->text().contains("预热设定 5 s") && w.motor->summary->text().contains("实际等待 5 s"));
+    VERIFY(w.chart->visibleEdges(3).at(0) == 0 && w.chart->visibleEdges(4).at(0) == 250005000);
+    VERIFY(w.table->fields[2][2]->toolTip().contains("实际首沿 250005000 ticks"));
     VERIFY(w.chart->visibleEdges(0).at(0) == 250005000);
     w.start->click();
     f.wait(S::Running);
     auto phase = w.findChild<QLabel *>("lblPhase");
-    VERIFY(phase->text().contains("估算剩余") && phase->text().contains("PAF8 v6.8"));
+    VERIFY(phase->text().contains("估算剩余") && phase->text().contains("PAF8 v6.8") && phase->text().contains("仅激光外触发 CLK"));
     auto early = f.sim->status();
-    early.counts[7] = 1;
+    early.counts[4] = 1;
     f.sim->setStatus(early);
     f.wait(S::ConnectedIdle);
     VERIFY(phase->text().contains("提前触发") && w.log->toPlainText().contains("提前触发"));
@@ -387,7 +397,7 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
     w.stop->click();
     f.wait(S::ConnectedIdle);
     w.warmup->click();
-    w.seconds->setText("0.01");
+    w.seconds->setText("1");
     w.start->click();
     f.wait(S::Running);
     until([&] { return phase->text().contains("正式运行中"); });
@@ -408,6 +418,66 @@ void enhancements(const QTemporaryDir &temp, QTextStream &out)
         VERIFY(phaseText.contains("PAF8 v6.7") && phaseText.contains("PAF8 v6.8") && logText.contains("BOOT.bin"));
     }
     out << "A01 A07 E03 E07 E08 PASS" << Qt::endl;
+
+    for (double invalid : {5.01, 5.5, 86.0, 100.0})
+    {
+        const auto file = temp.filePath("old-" + QString::number(invalid) + ".json");
+        auto c = ControlConfig::makeDefault();
+        c.port = "COM17";
+        c.motor = {3, 173, false};
+        c.channels[0].activeLow = true;
+        c.channels[4].delayUs = 222;
+        c.switches.daq = false;
+        c.warmup = {invalid != 86, invalid};
+        ConfigStore::save(file, c);
+        const auto original = contents(file);
+        ConfigStore::Migration m;
+        const auto parsed = ConfigStore::load(file, &m);
+        VERIFY(m.requiresConfirm && m.warning.contains("预热") && parsed.port == c.port);
+        VERIFY(!parsed.motor.clockwise && parsed.motor.totalSteps == 173 && parsed.motor.stepsPerCycle == 3);
+        VERIFY(parsed.channels[0].activeLow && parsed.channels[4].delayUs == 222 && !parsed.switches.daq);
+        VERIFY(parsed.warmup.enabled == c.warmup.enabled && parsed.warmup.seconds == invalid);
+        bool rejected = false;
+        try { ConfigStore::load(file); }
+        catch (const std::runtime_error &) { rejected = true; }
+        VERIFY(rejected);
+        Fixture legacy(file);
+        legacy.connectBoard();
+        auto &u = legacy.w;
+        VERIFY(!u.start->isEnabled() && u.seconds->isEnabled() && u.seconds->text().toDouble() == invalid);
+        VERIFY(u.motor->error->text().contains("预热") && u.port->text() == "COM17");
+        u.findChild<QCheckBox *>("checkBuzzerAlertOnly")->click();
+        u.start->click();
+        u.offline->click();
+        VERIFY(contents(file) == original && !legacy.sent(0x21));
+        u.seconds->setText("5.0");
+        VERIFY(!u.start->isEnabled() && contents(file) == original);
+        u.offline->click();
+        const auto corrected = ConfigStore::load(file);
+        VERIFY(u.start->isEnabled() && corrected.warmup.seconds == 5 && corrected.buzzerAlertOnly);
+        VERIFY(corrected.port == c.port && !corrected.motor.clockwise && corrected.channels[0].activeLow);
+    }
+    for (bool overflow : {false, true})
+    {
+        const auto file = temp.filePath(overflow ? "old-overflow.json" : "old-dual.json");
+        auto c = ControlConfig::makeDefault();
+        c.switches.laser2 = !overflow;
+        if (overflow)
+        {
+            c.warmup = {true, 85};
+            c.channels[0].frequencyHz = 0.5; // B = 86 s, Q no longer fits uint32_t.
+        }
+        ConfigStore::save(file, c);
+        const auto original = contents(file);
+        Fixture legacy(file);
+        legacy.connectBoard();
+        auto &u = legacy.w;
+        VERIFY(!u.start->isEnabled() && u.motor->error->text().contains(overflow ? "32 位" : "交替"));
+        u.offline->click();
+        u.findChild<QCheckBox *>("checkBuzzerAlertOnly")->click();
+        VERIFY(contents(file) == original && !legacy.sent(0x21));
+    }
+    out << "W3 PASS legacy values preserved, START and buzzer write blocked until offline validation" << Qt::endl;
 
     const auto path = temp.filePath("legacy.json");
     auto root = QJsonDocument::fromJson(contents(temp.filePath("new.json"))).object();
@@ -629,11 +699,11 @@ void liveForm(QString path, QTextStream &out)
     fields[3][0]->setText("1");
     fields[4][0]->setText("1");
     total->setText("10");
-    w.seconds->setText("0.1");
+    w.seconds->setText("1");
     w.offline->click();
     auto summary = w.motor->summary->text();
-    VERIFY(summary.contains("实际等待 0.100 s") && summary.contains("B = 0.600 s") && !summary.contains("向上对齐"));
-    w.seconds->setText("0.100000001");
+    VERIFY(summary.contains("实际等待 1 s") && summary.contains("B = 1.5 s") && !summary.contains("向上对齐"));
+    fields[3][2]->setText("500001");
     w.offline->click();
     VERIFY(w.motor->summary->text().contains("向上对齐"));
     w.laser1->click();
@@ -661,7 +731,8 @@ void liveForm(QString path, QTextStream &out)
         VERIFY(table->item(3, 3)->text() == "未启用");
         if (heated)
         {
-            VERIFY(table->item(1, 3)->text() == "105" && table->item(5, 3)->text() == "5");
+            VERIFY(table->item(1, 3)->text() == "105" && table->item(2, 3)->text() == "5" &&
+                   table->item(5, 3)->text() == "5");
             VERIFY(phase->text().contains("估算剩余"));
             auto s = f.snapshot();
             s.runOrigin = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -689,17 +760,17 @@ void chartTools(QTextStream &out)
     chart.show();
     auto c = ControlConfig::makeDefault();
     c.motor.totalSteps = 0;
-    c.channels[0].frequencyHz = .02;
-    c.warmup = {true, 100};
+    c.channels[0].frequencyHz = .025;
+    c.warmup = {true, 80};
     auto p = Paf8Protocol::compile(c, 1);
     chart.setPlan(p);
     pump();
     chart.jumpWarmupBoundary();
-    VERIFY(chart.windowSpan() == 5000000000ULL && chart.windowStart() == 2500000000ULL);
+    VERIFY(chart.windowSpan() == 4000000000ULL && chart.windowStart() == 2000000000ULL);
     chart.jumpFirstCycle();
-    VERIFY(!chart.windowStart() && chart.windowSpan() == 2500000000ULL);
+    VERIFY(!chart.windowStart() && chart.windowSpan() == 2000000000ULL);
     chart.jumpOverview();
-    VERIFY(chart.windowSpan() == 15000000000ULL);
+    VERIFY(chart.windowSpan() == 12000000000ULL);
     auto plot = chart.plotRect();
     auto move = [&](QPoint pos) {
         QMouseEvent event(QEvent::MouseMove, pos, chart.mapToGlobal(pos), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
@@ -924,6 +995,10 @@ void tests(QString path, QTextStream &out)
     t->fields[5][0]->setText("35");
     t->fields[2][0]->setText("100");
     t->fields[4][0]->setText("200");
+    w.offline->click();
+    VERIFY(w.motor->error->text().contains("交替") && !ConfigStore::load(path).switches.laser2);
+    t->fields[4][0]->setText("100");
+    t->fields[3][2]->setText("5000");
     w.offline->click();
     auto saved = ConfigStore::load(path);
     VERIFY(saved.switches.laser2 && saved.channels[0].frequencyHz == 25 && saved.channels[7].frequencyHz == 35);

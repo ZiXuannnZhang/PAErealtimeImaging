@@ -512,7 +512,7 @@ void TimingChart::paintEvent(QPaintEvent *)
         p.setPen(QPen(QColor((dark_ ? "#E5A257" : "#aa490c")), 2, Qt::DashLine));
         p.drawLine(x, top, x, bottom);
         p.setFont(mainFont);
-        const QString label = QString("预热结束 / 扫描开始 @ B = %1 s").arg(double(b) / paf8::kClockHz, 0, 'g', 12);
+        const QString label = QString("仅 CLK 预热结束 / 正式窗口 B = %1 s").arg(double(b) / paf8::kClockHz, 0, 'g', 12);
         int width = p.fontMetrics().horizontalAdvance(label) + 8;
         p.drawText(QRect(std::max(0, std::min(x - width / 2, right - width)), top - 26, width, 23),
                    Qt::AlignCenter, label);

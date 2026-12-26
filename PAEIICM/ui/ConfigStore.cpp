@@ -100,7 +100,19 @@ paf8::ControlConfig load(const QString &path, Migration *migration)
         c.switches = {flag(sw, "motor"), flag(sw, "laser"), flag(sw, "laser1"), flag(sw, "laser2"), flag(sw, "daq")};
         auto w = root.value("warmup").toObject();
         c.warmup = {flag(w, "enabled"), number(w, "seconds")};
-        paf8::Paf8Protocol::compile(c, 1);
+        try
+        {
+            paf8::Paf8Protocol::compile(c, 1);
+        }
+        catch (const std::runtime_error &e)
+        {
+            if (!migration)
+                throw;
+            migration->requiresConfirm = true;
+            migration->preserveJsonPolarity = true;
+            migration->warning = QString("已保留原配置。%1。请修正后点击“离线检查”，此前禁止启动和覆盖保存。")
+                                     .arg(QString::fromUtf8(e.what()));
+        }
         return c;
     }
 

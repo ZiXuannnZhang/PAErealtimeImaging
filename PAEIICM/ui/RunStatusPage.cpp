@@ -49,7 +49,7 @@ RunStatusPage::RunStatusPage(QWidget *parent, Mode mode) : QWidget(parent), mode
         table->setHorizontalHeaderLabels({"输出通道", "实测计数", "计划计数"});
     else
         table->setHorizontalHeaderLabels({"输出通道", "引脚", "实测计数", "计划计数"});
-    table->horizontalHeaderItem(table->columnCount() - 1)->setToolTip("有限运行的计划计数包含预热脉冲");
+    table->horizontalHeaderItem(table->columnCount() - 1)->setToolTip("激光外触发 CLK 计数含预热，Q、电机和 DAQ 仅在正式窗口输出");
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionMode(QAbstractItemView::NoSelection);
     table->setFocusPolicy(Qt::NoFocus);
@@ -113,7 +113,7 @@ void RunStatusPage::refreshPhase(const paf8::ControllerSnapshot &s)
         double remaining = double(s.warmupBoundaryTicks) / paf8::kClockHz - elapsed.count();
         if (remaining > 0)
             text +=
-            QString("  ·  激光预热中（估算剩余 %1 s，依据实际等待 B）· 仅激光输出，电机与 DAQ 等待中")
+            QString("  ·  预热中（估算剩余 %1 s）· 仅激光外触发 CLK 输出，Q、电机和 DAQ 等待中")
                 .arg(remaining, 0, 'f', 1);
         else if (s.hasPlanSummary && s.plannedFinite)
         {

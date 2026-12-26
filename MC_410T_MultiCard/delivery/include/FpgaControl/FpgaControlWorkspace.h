@@ -27,6 +27,11 @@ class FpgaControlWorkspace : public QWidget
     QAbstractButton *motorOn, *laser, *laser1, *laser2, *daq, *warmup;
     QLineEdit *seconds;
     QPushButton *link, *start, *stop, *offline, *reset, *returnMotor_;
+    QCheckBox *autoReturn_;
+    std::function<void(QString)> cancelReturn;
+    void record(QString);
+    bool cancelPendingStop = false;
+    void updateReturnControls();
     QLabel *alert, *param;
     QPlainTextEdit *log;
     void refresh();
@@ -64,7 +69,6 @@ class FpgaControlWorkspace : public QWidget
     bool dirty = false, locked = false;
     uint64_t revision = UINT64_MAX;
     std::string lastMessage;
-    void record(QString);
     void parameters();
     void evaluate(bool save = false, bool run = false);
 };

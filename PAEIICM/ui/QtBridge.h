@@ -11,3 +11,7 @@ class QtBridge : public QObject
 };
 uint32_t parseSteps(QString text, QString field);
 double number(QString text, QString field);
+class QLineEdit;
+QLineEdit *warmupEditor(double initial);
+double readWarmupSeconds(QLineEdit *editor, bool editable);
+QString warmupSummary(const paf8::Compiled &plan, const QString &prefix = "  |  ");

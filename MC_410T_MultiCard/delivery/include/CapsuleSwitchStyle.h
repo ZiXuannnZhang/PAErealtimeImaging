@@ -11,7 +11,7 @@ class CapsuleSwitchStyle final : public QObject
 public:
     static void install(QCheckBox *box)
     {
-        static const QStringList names{"checkBuzzerAlertOnly", "chkEnableDisplay", "chkTileView",
+        static const QStringList names{"checkAutoReturn", "checkBuzzerAlertOnly", "chkEnableDisplay", "chkTileView",
                                        "chkRealtimeImaging", "chkAutoSave", "chkDiagnosticMode"};
         if (!names.contains(box->objectName())) return;
         box->setMinimumHeight(26);

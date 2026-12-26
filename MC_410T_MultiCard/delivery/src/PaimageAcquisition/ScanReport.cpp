@@ -79,7 +79,7 @@ static QString control(const Run& r) {
      <<" ticks，"<<(p.asyncRates?"异步":"同步");
     if (p.groups) o<<"，有限组数 "<<p.groups<<" 截止 "<<p.sequenceEnd<<" ticks";
     else o<<"，连续，直到停止";
-    o<<"\n\n激光含预热，Q 延迟相对 CLK。时钟 50 MHz。\n\n"
+    o<<"\n\n激光外触发 CLK 含预热，Q 仅正式窗口且延迟相对 CLK。表内同时列明设定延迟与绝对首沿。时钟 50 MHz。\n\n"
        "|输出|引脚|启用|有效|Hz|宽 μs|延迟 μs|周期 ticks|宽 ticks|绝对首沿 ticks|计划|\n"
        "|---|---|---|---|---|---|---|---|---|---|---|\n";
     for (int i:paf8::visible) {

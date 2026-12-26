@@ -46,6 +46,7 @@ public:
 #include <QDoubleSpinBox>
 #include "PaimageAcquisition/SettingsPath.h"
 #include "PaimageAcquisition/SourceCore.h"
+#include "PaimageAcquisition/HostOutput.h"
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QJsonArray>

@@ -957,13 +957,30 @@ MainWindow::MainWindow(QWidget *parent)
     m_fpga->submitted = [this](const auto &p, const auto &c, bool run) {
         if (run) {
             const auto [session,physical] = acquisitionSample();
-            const auto gen = m_fpga->bridge.controller.snapshot().connectionGen;
+            const auto current = m_fpga->bridge.controller.snapshot();
+            const auto gen = current.connectionGen;
+            m_autoReturn = {};
+            if (p.hasMotor && p.hasDaq) {
+                m_autoReturn.connection = gen;
+                m_autoReturn.operation = current.opGen;
+                m_autoReturn.run = p.runId;
+                m_autoReturn.plannedDaq = p.pulses[7].count;
+                m_autoReturn.finite = p.groups != 0;
+            } else if (m_fpga->autoReturn_->isChecked()) {
+                logAutoReturn(p.hasMotor ? "跳过：纯电机运行不适用自动复位，保留手动复位本轮" : "跳过：没有电机");
+            }
+            ++m_returnEpoch;
             m_fpgaRun.freeze(p,c,gen);
             m_fpgaRun.observation.begin(m_fpgaRun.sequence,gen,p.runId,session,physical,true);
             recordDiagnosticAction("start_accepted",{{"fpga",m_fpgaRun.details()}});
         }
         submitDirection(p.hasMotor,p.clockwise,run);
     };
+    m_fpga->cancelReturn = [this](QString reason) { cancelAutoReturn(reason); };
+    connect(m_fpga->autoReturn_, &QCheckBox::toggled, this, [this](bool enabled) {
+        ++m_toggleEpoch;
+        if (!enabled && m_autoReturn.pending) cancelAutoReturn("开关关闭");
+    });
     m_fpga->beforeCommand = [this]{ if (!m_fpgaClosePending) pollFpga(); };
     connect(&m_fpga->bridge.timer,&QTimer::timeout,this,&MainWindow::pollFpga);
     for (auto button : {m_fpga->stop,m_fpga->link,m_fpga->start})
@@ -1096,7 +1113,7 @@ void MainWindow::setupUI()
     m_lblFpgaWarmupStatus = new QLabel;
     m_lblFpgaWarmupStatus->setObjectName("lblFpgaWarmupStatus");
     m_lblFpgaWarmupStatus->setStyleSheet("color:#FFAA00");
-    m_lblFpgaWarmupStatus->setToolTip("基于本地编译预热边界 B 与启动时刻的估算倒计时");
+    m_lblFpgaWarmupStatus->setToolTip("预热期间仅 CLK 输出，Q、电机和 DAQ 等待正式窗口。倒计时按窗口起点 B 估算。");
     m_lblFpgaWarmupStatus->hide();
     m_lblImagingStatus = new QLabel("成像就绪");
     m_lblImagingStatus->setObjectName("lblImagingStatus");
@@ -2122,6 +2139,7 @@ void MainWindow::onExportDiagnosticClicked()
 // =====================================================================
 void MainWindow::onStartListenClicked()
 {
+    if (m_isListening) cancelAutoReturn("停止监听");
     if (!m_isListening) {
         // 扫描进行中，忽略重复点击
         if (m_scanning) return;
@@ -2464,6 +2482,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     };
     m_netController->setPhysicalRoundBoundarySink(
         [this, edges=videoEdges, source = m_netController](const paimage::PhysicalRoundEvent& event) {
+            queueAutoReturnEvent(source,event);
             if (event.roundGeneration && (event.kind==paimage::PhysicalRoundEvent::Kind::CountBoundary ||
                                           event.kind==paimage::PhysicalRoundEvent::Kind::TimeoutBoundary))
                 edges->notify({event.measurementSession,event.roundGeneration-1},
@@ -2738,6 +2757,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     });
     connect(m_netController, &NetworkController::measurementInputFenced, this, [this,source=m_netController](quint64 session) {
         if (source!=m_netController) return;
+        cancelAutoReturn("测量输入已关闭");
         m_lastMeasurementFence=session;
         if (m_ringVideoRecorder) m_ringVideoRecorder->endMeasurement(session);
         updateVideoStatus();
@@ -2745,6 +2765,7 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     connect(m_netController, &NetworkController::measurementStopped,
             this, [this,source=m_netController](const QString& sessionId, bool localStop) {
         if (!localStop || source!=m_netController) return;
+        cancelAutoReturn("测量已停止");
         pollFpga();
         finishObservation(false);
         m_isMeasuring = false;
@@ -2882,6 +2903,7 @@ bool MainWindow::onConfigParamsClicked(bool fromStartMeasure)
 // =====================================================================
 void MainWindow::onStartMeasureClicked()
 {
+    if (m_isMeasuring) cancelAutoReturn("停止测量");
     if (!m_isMeasuring) {
         if (!m_isListening || m_listenerStopping || !m_netController || !m_netController->isRunning() || m_measurementConfigFrozen || m_closing) return;
         recordDiagnosticAction(QStringLiteral("measure_button"),
@@ -4758,6 +4780,7 @@ void MainWindow::updateNetworkInfoIndicator()
 // =====================================================================
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    cancelAutoReturn("关窗");
     using State = paf8::ControllerState;
     const auto s = m_fpga->bridge.controller.snapshot();
     if (!m_closing && s.state != State::Disconnected && !s.closeReady) {
@@ -6885,6 +6908,126 @@ void MainWindow::finishObservation(bool final)
     recordDiagnosticAction("observation_end",{{"fpga",m_fpgaRun.details()},{"summary",text}});
 }
 
+void MainWindow::logAutoReturn(QString message)
+{
+    m_fpga->record("自动复位" + message);
+    recordDiagnosticAction("auto_return", {{"message",message},{"runId",qint64(m_autoReturn.run)},
+        {"connection",QString::number(m_autoReturn.connection)},
+        {"session",QString::number(m_autoReturn.round.measurementSession)},
+        {"round",QString::number(m_autoReturn.round.roundGeneration)}});
+}
+
+void MainWindow::cancelAutoReturn(QString reason)
+{
+    ++m_returnEpoch;
+    if (m_autoReturn.run) logAutoReturn("取消：" + reason);
+    m_autoReturn = {}; // Only a new local submission may arm another run.
+    m_fpga->cancelPendingStop = false;
+}
+
+void MainWindow::queueAutoReturnEvent(NetworkController *source, const paimage::PhysicalRoundEvent &event)
+{
+    using Kind = paimage::PhysicalRoundEvent::Kind;
+    const auto kind = event.kind;
+    if (kind != Kind::RoundStarted && (!event.roundGeneration ||
+        (kind != Kind::CountBoundary && kind != Kind::TimeoutBoundary))) return;
+    const auto epoch = m_returnEpoch.load();
+    const auto toggle = m_toggleEpoch.load();
+    const auto at = std::chrono::steady_clock::now();
+    const paimage::RoundIdentity round{event.measurementSession,
+        event.roundGeneration - (kind == Kind::RoundStarted ? 0 : 1)};
+    // Capture eligibility at the physical start. A queued start may be handled after DONE.
+    if (kind == Kind::RoundStarted) {
+        const auto s = m_fpga->bridge.controller.snapshot();
+        if (s.returning || s.takeover || !s.startSentAt.time_since_epoch().count() || s.runOrigin > at ||
+            (s.state != paf8::ControllerState::Running && s.state != paf8::ControllerState::Starting)) return;
+    }
+    QMetaObject::invokeMethod(this,[this,source,kind,epoch,toggle,round,at] {
+        auto &a = m_autoReturn;
+        if (epoch != m_returnEpoch || !a.run || a.reverseRun) return;
+        if (!source || source != m_netController || !round.valid() ||
+            acquisitionSample().first != round.measurementSession) {
+            logAutoReturn("跳过：来源或测量会话不匹配");
+            return;
+        }
+        const auto s = m_fpga->bridge.controller.snapshot();
+        if (a.pending) {
+            if (kind != Kind::RoundStarted) logAutoReturn("跳过：本次运行已登记边界");
+            return;
+        }
+        if (s.connectionGen != a.connection || s.activeRunId != a.run || s.takeover || s.returning ||
+            s.opGen != a.operation) return cancelAutoReturn("普通运行身份已改变");
+        if (kind == Kind::RoundStarted) {
+            a.round = round;
+            return;
+        }
+        if (round != a.round) {
+            logAutoReturn("跳过：圈归属不匹配");
+            return;
+        }
+        if (toggle != m_toggleEpoch || !m_fpga->autoReturn_->isChecked()) {
+            logAutoReturn("跳过：开关关闭或事件已失效");
+            a.round = {};
+            return;
+        }
+        a.pending = true;
+        a.countBoundary = kind == Kind::CountBoundary;
+        a.boundaryAt = at;
+        pollFpga();
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::advanceAutoReturn(const paf8::ControllerSnapshot &s, quint64 session)
+{
+    using State = paf8::ControllerState;
+    auto &a = m_autoReturn;
+    if (!a.run) return;
+    const bool ack = s.hasPlanSummary && s.startAckAt.time_since_epoch().count();
+    if (a.reverseRun) {
+        if (s.returning && s.activeRunId == a.reverseRun && s.connectionGen == a.connection && ack)
+            logAutoReturn("已启动：反向 START ACK，runId=" + QString::number(a.reverseRun));
+        else if (s.state == State::Starting) return;
+        else logAutoReturn("预检或启动失败：" + QString::fromStdString(s.message));
+        a = {};
+        return;
+    }
+    if (s.takeover || s.returning || s.activeRunId != a.run || s.connectionGen != a.connection ||
+        s.state == State::Uncertain || !s.verified || (a.round.valid() && a.round.measurementSession != session))
+        return cancelAutoReturn("运行或测量归属已失效");
+    if (s.opGen != (a.stopOperation ? a.stopOperation : a.operation))
+        return cancelAutoReturn("保护停机或其他操作");
+    if (s.state == State::Starting) return;
+    if (!ack) return cancelAutoReturn("启动未确认");
+    if (!a.pending || !m_fpga->autoReturn_->isChecked()) return;
+    const bool valid = s.report && !s.stale && s.report->runId == a.run && !s.report->fault;
+    auto &controller = m_fpga->bridge.controller;
+    if (s.state == State::Running && !a.stopOperation) {
+        if (a.finite) {
+            if (!a.countBoundary) return; // Timeout never truncates a finite acquisition.
+            if (!valid || s.statusRequestedAt < a.boundaryAt || s.report->state != 2 ||
+                s.report->counts[7] >= a.plannedDaq) return;
+        }
+        if (controller.stopRun(paf8::StopIntent::KeepConnected, {}, a.operation)) {
+            a.stopOperation = a.operation + 1;
+            m_fpga->cancelPendingStop = true;
+            logAutoReturn("等待 STOP 确认，点击停止运行可取消复位");
+            m_fpga->refresh();
+        }
+        return;
+    }
+    if (s.state != State::ConnectedIdle || !m_fpgaRun.ended) return;
+    m_fpga->cancelPendingStop = false;
+    if (!valid || !s.report->quiescent || s.report->state != (a.stopOperation ? 0 : 3) ||
+        !s.returnHasDaq || !s.remaining)
+        return cancelAutoReturn("终值不可信或实发 STEP 为零");
+    if (!controller.returnMotor()) return cancelAutoReturn("复位提交失败");
+    a.reverseRun = controller.snapshot().activeRunId;
+    logAutoReturn(QString("已提交：%1，%2，目标 %3 STEP")
+        .arg(a.countBoundary ? "计数边界" : "超时边界",s.returnClockwise ? "顺时针" : "逆时针")
+        .arg(s.remaining));
+    m_fpga->refresh();
+}
+
 void MainWindow::pollFpga()
 {
     using State = paf8::ControllerState;
@@ -6928,6 +7071,7 @@ void MainWindow::pollFpga()
                 recordDiagnosticAction(done ? "run_done" : "stop_confirmed",{{"fpga",run.details()}});
         }
     }
+    advanceAutoReturn(s,session);
     const bool live = same && !s.stale && session && session == o.session && !o.sealed && !o.invalid &&
                       o.paired && s.state == State::Running;
     const QString text = live ? o.describe(true) : QString();

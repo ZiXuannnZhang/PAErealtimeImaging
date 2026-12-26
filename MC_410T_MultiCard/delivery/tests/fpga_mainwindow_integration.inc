@@ -117,6 +117,46 @@
                   cold.warmup->isChecked() && !cold.warmup->isEnabled() &&
                   widget<QFrame>(cold,"warmupRow")->property("level").toInt()==3,"cold no-target memory");
         }
+        for (double seconds : {5.01,86.,100.}) {
+            auto seed=paf8::ControlConfig::makeDefault();
+            seed.port="COM24";
+            seed.motor={2,8642,false};
+            seed.channels[4].activeLow=true;
+            seed.warmup.enabled=true;
+            const auto path=temp.path()+"/legacy-warmup.json";
+            ConfigStore::save(path,seed);
+            auto root=QJsonDocument::fromJson(read(path)).object();
+            root["warmup"]=QJsonObject{{"enabled",true},{"seconds",seconds}};
+            const auto original=QJsonDocument(root).toJson();
+            write(path,original);
+            auto sim=std::make_shared<paf8::SimulatedPaf8Firmware>();
+            sim->minorVersion=8;
+            const auto ini=temp.filePath("legacy-polarity.ini");
+            write(ini,"[FpgaActiveLow]\nLaser1_Q=0\n");
+            FpgaControlWorkspace p(path,sim,true,paf8::enumerateSerialPorts,ini);
+            p.link->click();
+            waitFor([&]{p.refresh();return p.bridge.controller.snapshot().state==S::ConnectedIdle;},"legacy connect");
+            p.refresh();
+            check(p.port->text()=="COM24" && !p.motor->read().clockwise && p.motor->read().totalSteps==8642 &&
+                  p.motor->read().stepsPerCycle==2 && p.seconds->text().toDouble()==seconds &&
+                  p.warmup->isChecked() && !p.start->isEnabled() && p.motor->error->text().contains("预热"),
+                  "W3 legacy warmup retained and blocked");
+            p.start->click();
+            p.offline->click();
+            widget<QCheckBox>(p,"checkBuzzerAlertOnly")->click();
+            const auto frames=sim->frames();
+            check(read(path)==original && std::none_of(frames.begin(),frames.end(),[](auto &b){
+                return b[1]==0x21 || b[1]==0x22;
+            }),"W3 no invalid CONFIG, START or overwrite");
+            p.seconds->setText("5.0");
+            p.offline->click();
+            p.refresh();
+            const auto saved=ConfigStore::load(path);
+            check(p.start->isEnabled() && saved.warmup.seconds==5 && saved.channels[4].activeLow &&
+                  saved.port==seed.port && saved.motor.totalSteps==8642 && !saved.motor.clockwise,
+                  "W3 legacy correction preserves unrelated settings");
+        }
+        std::cout<<"W3 PASS integrated invalid legacy files and buzzer writes"<<std::endl;
         write(config,"{broken");
         rawSessionReplay({"--controls","1","--fpga-faults"});
         clear();
@@ -189,7 +229,7 @@
                     << " DAQ/Motor/Laser/L1/L2/heat/CW=";
                 for (auto b : {p.daq,p.motorOn,p.laser,p.laser1,p.laser2,p.warmup,p.motor->direction})
                     out << int(b->isChecked());
-                out << " locked=" << !p.motor->isEnabled() << " window_ticks=" << p.chart->windowStart()
+                out << " locked=" << !p.motor->steps->isEnabled() << " window_ticks=" << p.chart->windowStart()
                     << "+" << p.chart->windowSpan() << "\n";
                 QImage img(w.size()*2,QImage::Format_RGB32);
                 img.setDevicePixelRatio(2);
@@ -252,6 +292,13 @@
                     const auto viewport=rect(params->viewport());
                     check(rect(b).left()>=viewport.left() && rect(b).right()<=viewport.right(),"switch width");
                 }
+                const auto a=rect(p.autoReturn_), b=rect(p.returnMotor_), row=rect(widget<QWidget>(p,"returnRow"));
+                check(a.height()==30 && b.height()==30 && row.height()==30 && a.top()==b.top() &&
+                      a.right()+7==b.left() && row.contains(a) && row.contains(b) &&
+                      rect(p.motor->direction).bottom()<row.top() && rect(params->viewport()).contains(row) &&
+                      w.childAt(a.center())==p.autoReturn_ && w.childAt(b.center())==p.returnMotor_ &&
+                      p.autoReturn_->accessibleName()=="自动复位" && p.autoReturn_->objectName()=="checkAutoReturn",
+                      "A5 return controls placement, clipping and hit test");
                 check(widget<QLabel>(w,"label_6")->text()=="统计范围:","compact display labels");
                 check(p.stop->height()>=34 && p.start->height()>=34 && p.offline->height()>=34 &&
                       rect(p.link).left()>rect(p.portCombo).right() && p.link->height()==30 &&
@@ -394,8 +441,8 @@
             check(p.warmup->isChecked(),"editor drag exclusion");
             hit(p.warmup,gap,1);
             hit(p.warmup,rect(p.warmup).topLeft()+QPoint(16,15),1);
-            check(p.seconds->width()>=48 && p.seconds->fontMetrics().horizontalAdvance("3600")+10<=p.seconds->width() &&
-                  p.seconds->fontMetrics().horizontalAdvance("12.5")+10<=p.seconds->width(),"seconds fit");
+            check(p.seconds->width()>=48 && p.seconds->fontMetrics().horizontalAdvance("85")+10<=p.seconds->width() &&
+                  p.seconds->fontMetrics().horizontalAdvance("5.01")+10<=p.seconds->width(),"seconds fit");
             hit(p.laser2,track(p.laser2),1);
             p.laser2->clearFocus();
             displaySwitch->clearFocus();
@@ -690,8 +737,10 @@
             polarity(0x90);
             ChartTestAccess::scanWindow(*p.chart);
             capture("10-inverted-50ms");
+            // Keep both Q trains alternating while changing each channel's other fields.
+            const int rates[]={31,32,16,16,16,16};
             for(int r=0;r<6;++r) {
-                field(r,0)->setText(QString::number(31+r));
+                field(r,0)->setText(QString::number(rates[r]));
                 field(r,1)->setText(QString::number(11+r));
                 field(r,2)->setText(QString::number(21+r));
             }
@@ -705,9 +754,9 @@
                 const int g=channels[r];
                 const auto &c=loaded.channels[g];
                 const auto &pulse=plan().pulses[g];
-                check(c.frequencyHz==31+r && c.widthUs==11+r && c.delayUs==21+r &&
-                      pulse.width==uint64_t(11+r)*50 && pulse.period==std::llround(5e7/(31+r)) &&
-                      pulse.delay==(g==7||g==0?plan().warmupBoundaryTicks:0)+
+                check(c.frequencyHz==rates[r] && c.widthUs==11+r && c.delayUs==21+r &&
+                      pulse.width==uint64_t(11+r)*50 && pulse.period==std::llround(5e7/rates[r]) &&
+                      pulse.delay==(g==7||g==0||g==4||g==6?plan().warmupBoundaryTicks:0)+
                                    uint64_t(21+r+((g==4||g==6)?20+r:0))*50,"six saved pulse values");
                 check(field(r,0)->toolTip().contains("周期") && field(r,1)->toolTip().contains("ticks"),"value tips");
             }
@@ -733,7 +782,16 @@
             check(!p.daq->parentWidget()->isEnabled() && p.warmup->isChecked() && buzzer->isEnabled() &&
                   params->isEnabled(),"running output lock with live buzzer");
             checkHeat(2);
+            check(p.motor->isEnabled() && !p.motor->steps->isEnabled() && !p.motor->total->isEnabled() &&
+                  !p.motor->direction->isEnabled() && p.autoReturn_->isEnabled() && !p.autoReturn_->isChecked(),
+                  "A5 running lock leaves auto return live");
+            const auto originalConfig=read(config);
+            hit(p.autoReturn_,track(p.autoReturn_),1);
+            check(p.autoReturn_->isChecked() && !p.motor->direction->isEnabled(),"A5 running toggle");
             capture("17-running-warmup");
+            hit(p.autoReturn_,track(p.autoReturn_),1);
+            check(!p.autoReturn_->isChecked() && read(config)==originalConfig,"A5 transient toggle");
+            std::cout<<"A5 PASS return row, running toggle and direction locks DPR="<<w.devicePixelRatioF()<<std::endl;
             p.stop->click(); wait(S::ConnectedIdle);
             p.warmup->setChecked(false);
             p.chart->jumpOverview();
@@ -949,6 +1007,7 @@
             auto seed=paf8::ControlConfig::makeDefault();
             seed.channels[7].activeLow=true;
             seed.switches.laser2=true;
+            seed.channels[5].delayUs=25000; // Distinct Q phases for the dual-laser polarity fixture.
             ConfigStore::save(json,seed);
             auto panel=[&] {
                 return std::make_unique<FpgaControlWorkspace>(json,std::make_shared<paf8::SimulatedPaf8Firmware>(),

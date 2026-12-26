@@ -147,7 +147,7 @@ void ChannelTable::read(ControlConfig &c) const
     }
 }
 
-void ChannelTable::updateTooltips(uint32_t steps)
+void ChannelTable::updateTooltips(uint32_t steps, const Compiled *plan)
 {
     auto duration = [](double us) {
         return us >= 1000 ? QString::number(us / 1000, 'g', 9) + " ms" : QString::number(us, 'g', 9) + " μs";
@@ -177,17 +177,22 @@ void ChannelTable::updateTooltips(uint32_t steps)
         if (!g)
             delay = "首脉冲延迟（须 ≥ 0.02 μs 用于 DIR 建立，建议 ≥ 100 μs）";
         else if (g == 3 || g == 5)
-            delay = "外触发首沿延迟（激光预热基准取已启用激光器中最早的首 CLK 沿）";
+            delay = "CLK 首沿延迟，含预热，等待时间从最早的 CLK 首沿起算";
         else if (g == 7)
             delay = "相对基准周期起点的首沿延迟（启用预热时自动叠加正式窗口起点 B）";
         else
         {
             double ext = value(fields[rowForChannel(g - 1)][2]), q = value(f[2]), sum = ext + q;
             delay = ext >= 0 && sum >= 0 && sum * 50 < double(UINT32_MAX) + .5 ?
-                QString("相对同组外触发偏移；绝对首沿 = %1 + %2 = %3 μs (%4 ticks)")
+                QString("相对同组 CLK 的设定偏移，未加预热的首沿 = %1 + %2 = %3 μs (%4 ticks)")
                     .arg(ext, 0, 'g', 12).arg(q, 0, 'g', 12).arg(sum, 0, 'g', 12).arg(std::llround(sum * 50)) :
                 "请输入有效的外触发和 Q 延迟，绝对首沿须非负 (μs)";
         }
+        if (plan && plan->pulses[g].period)
+            delay += QString("\n%1实际首沿 %2 ticks（%3 μs）")
+                         .arg(g == 4 || g == 6 ? "Q 仅正式窗口，" : "")
+                         .arg(plan->pulses[g].delay)
+                         .arg(double(plan->pulses[g].delay) / kTicksPerUs, 0, 'g', 12);
         f[2]->setToolTip(delay);
     }
 }

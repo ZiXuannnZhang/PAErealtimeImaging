@@ -54,6 +54,7 @@ class MainWindow;
 }
 
 class NetworkController;
+namespace paimage { struct PhysicalRoundEvent; }
 class ImagingController;
 class RingConfigDialog;
 class RingVideoRecorder;
@@ -138,6 +139,19 @@ private:
     void showParameterEditor(QDialog *);
     QDialog *m_editor = nullptr;
     FpgaRunRecord m_fpgaRun;
+    // UI-owned. Only the event generations cross the acquisition thread boundary.
+    struct AutoReturn {
+        quint64 connection = 0, operation = 0, stopOperation = 0;
+        quint32 run = 0, plannedDaq = 0, reverseRun = 0;
+        bool finite = false, pending = false, countBoundary = false;
+        paimage::RoundIdentity round{};
+        std::chrono::steady_clock::time_point boundaryAt{};
+    } m_autoReturn;
+    std::atomic<quint64> m_returnEpoch{0}, m_toggleEpoch{0};
+    void queueAutoReturnEvent(NetworkController *, const paimage::PhysicalRoundEvent &);
+    void advanceAutoReturn(const paf8::ControllerSnapshot &, quint64 session);
+    void cancelAutoReturn(QString reason);
+    void logAutoReturn(QString message);
     bool m_fpgaClosePending = false;
     QLabel *m_lblFpgaWarmupStatus = nullptr;
     QElapsedTimer m_warmupThrottle;

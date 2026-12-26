@@ -171,7 +171,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     }
     for (int g : ChannelTable::kIntegratedRowChannels)
         activeLowByChannel_[g] = c.channels[g].activeLow;
-    const QStringList startupWarnings = reloadActiveLowFromIni(c);
+    const QStringList startupWarnings = migration.preserveJsonPolarity ? QStringList{} : reloadActiveLowFromIni(c);
     applyActiveLow(c);
     auto stack = new QVBoxLayout(this);
     stack->setContentsMargins(0, 6, 0, 0);
@@ -291,8 +291,21 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     returnMotor_->setObjectName("returnMotor");
     returnMotor_->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
     returnMotor_->setEnabled(false);
-    formMotor->insertRow(directionRow+1,returnMotor_);
+    auto returnRow = named(new QWidget, "returnRow");
+    auto returnLayout = new QHBoxLayout(returnRow);
+    returnLayout->setContentsMargins(0,0,0,0);
+    returnLayout->setSpacing(6);
+    autoReturn_ = named(new QCheckBox("自动复位"), "checkAutoReturn");
+    autoReturn_->setAccessibleName("自动复位");
+    CapsuleSwitchStyle::install(autoReturn_);
+    autoReturn_->setFixedHeight(30);
+    returnMotor_->setFixedHeight(30);
+    returnLayout->addWidget(autoReturn_);
+    returnLayout->addWidget(returnMotor_,1);
+    formMotor->insertRow(directionRow+1,returnRow);
+    connect(autoReturn_, &QCheckBox::toggled, this, &FpgaControlWorkspace::updateReturnControls);
     connect(returnMotor_,&QPushButton::clicked,this,[this] {
+        if (cancelReturn) cancelReturn("手动复位");
         if (beforeCommand) beforeCommand();
         bridge.controller.returnMotor();
         refresh();
@@ -337,7 +350,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     pair->addWidget(laser2,1,1);
     warmup = add("checkWarmup",new Switch("激光预热",Switch::Warmup,{},laser),c.warmup.enabled);
     lastSeconds = c.warmup.seconds;
-    seconds = named(new QLineEdit(QString::number(lastSeconds, 'g', QLocale::FloatingPointShortest)), "editWarmupSeconds");
+    seconds = named(warmupEditor(lastSeconds), "editWarmupSeconds");
     seconds->setFixedSize(56,24);
     seconds->setAlignment(Qt::AlignCenter);
     seconds->setAccessibleName("预热时间 (s)");
@@ -420,8 +433,12 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
 
     connect(port, &QLineEdit::textChanged, this, &FpgaControlWorkspace::onPortEdited);
     connect(offline, &QPushButton::clicked, this, [this] { evaluate(true); });
-    connect(start, &QPushButton::clicked, this, [this] { evaluate(true, true); });
+    connect(start, &QPushButton::clicked, this, [this] {
+        if (cancelReturn) cancelReturn("新启动");
+        evaluate(true, true);
+    });
     connect(link, &QPushButton::clicked, this, [this] {
+        if (cancelReturn) cancelReturn("连接切换");
         if (beforeCommand) beforeCommand();
         if (bridge.controller.snapshot().state == S::Disconnected)
         {
@@ -434,7 +451,14 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         refresh();
     });
     connect(stop, &QPushButton::clicked, this, [this] {
+        const bool alreadyStopping = cancelPendingStop;
+        if (cancelReturn) cancelReturn("人工 STOP");
         if (beforeCommand) beforeCommand();
+        // STOP was already accepted. The worker may even have confirmed IDLE during this click.
+        if (alreadyStopping) {
+            refresh();
+            return;
+        }
         bool direct = bridge.controller.snapshot().state == S::Disconnected;
         const auto name = resolvedPort();
         if ((direct && name.empty()) || !bridge.controller.stopRun(direct ? I::DirectUnconnected : I::KeepConnected, name))
@@ -586,30 +610,24 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
     portError_ = resolvedPort().empty() ? "请输入有效串口名（如 COM7）" : "";
     if (save)
         table->commitPendingEdit();
-    if (save && !locked && !iniPath_.isEmpty())
+    if (save && !locked && !migration.preserveJsonPolarity && !iniPath_.isEmpty())
         for (const auto &warning : reloadActiveLowFromIni(savedConfig)) record(warning);
     ControlConfig c = ControlConfig::makeDefault();
     applyActiveLow(c);
     c.buzzerAlertOnly = buzzer->isChecked();
     c.switches = {motorOn->isChecked(), laser->isChecked(), laser1->isChecked(), laser2->isChecked(), daq->isChecked()};
-    motor->direction->setEnabled(c.switches.motor);
+    motor->direction->setEnabled(!locked && motorOn->isChecked());
+    updateReturnControls();
     laser1->setEnabled(c.switches.laser);
     laser2->setEnabled(c.switches.laser);
     warmup->setEnabled(c.waitsForLaser());
     bool waiting = c.waitsForLaser() && warmup->isChecked();
-    seconds->setEnabled(waiting);
     syncOutputStyle();
     c.motor.stepsPerCycle = motor->steps->text().toUInt();
     table->mirror(c);
     try
     {
-        if (waiting)
-        {
-            auto w = number(seconds->text(), "预热时间");
-            if (w <= 0 || w > 3600)
-                throw std::runtime_error("预热时间须大于 0 且不超过 3600 s");
-            lastSeconds = w;
-        }
+        lastSeconds = readWarmupSeconds(seconds, waiting || migration.requiresConfirm);
         c.warmup = {warmup->isChecked(), lastSeconds};
         c.motor = motor->read();
         c.port = resolvedPort();
@@ -619,6 +637,7 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
         timingError_.clear();
         lastValidPlan_ = p;
         chart->setPlan(lastValidPlan_);
+        table->updateTooltips(c.motor.stepsPerCycle, &p);
         QStringList active;
         if (p.hasDaq) active << "DAQ";
         if (p.hasMotor) active << "Motor1";
@@ -627,7 +646,7 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
         QString output = "实际输出：" + active.join(" + ");
         previewText_ = migration.requiresConfirm ? migration.warning :
                      output + QString("  |  基准周期 %1 μs").arg(p.baseCycleTicks / 50., 0, 'g', 9) +
-                     (p.asyncRates ? "  |  异步频率" : "");
+                     (p.asyncRates ? "  |  异步频率" : "") + warmupSummary(p);
         renderFormErrors(save);
         if (save && portError_.isEmpty() && timingError_.isEmpty())
         {
@@ -698,6 +717,25 @@ void FpgaControlWorkspace::syncOutputStyle()
     warmup->update();
 }
 
+void FpgaControlWorkspace::updateReturnControls()
+{
+    const auto &s = lastSnapshot_;
+    const bool idle = s.state == S::ConnectedIdle;
+    autoReturn_->setEnabled(idle || s.state == S::Disconnected ||
+                            (s.state == S::Running && !s.returning && !s.takeover));
+    const bool applicable = s.remaining ? s.returnHasDaq : motorOn->isChecked() && daq->isChecked();
+    const bool automatic = applicable && autoReturn_->isChecked();
+    returnMotor_->setEnabled(idle && s.verified && s.remaining && !automatic);
+    const QString hint = applicable ? "电机与 DAQ 同时运行时，按本圈实发 STEP 自动复位"
+        : s.remaining || motorOn->isChecked() ? "纯电机运行不适用自动复位，保留手动“复位本轮”"
+        : "自动复位需要同时启用电机与 DAQ";
+    autoReturn_->setToolTip(hint);
+    returnMotor_->setToolTip(automatic ? QString("已开启自动复位，手动“复位本轮”已禁用") :
+        (applicable ? QString() : hint + "\n") + (returnMotor_->isEnabled()
+        ? QString("%1返回 %2 STEP").arg(s.returnClockwise?"顺时针":"逆时针").arg(s.remaining)
+        : QString("需同一连接下已确认停止的电机步数")));
+}
+
 void FpgaControlWorkspace::refresh()
 {
     if (revision == bridge.controller.currentRevision())
@@ -718,11 +756,10 @@ void FpgaControlWorkspace::refresh()
          uncertain = st == S::Uncertain;
     locked = !d && !idle;
     portCombo->setEnabled(d);
-    motor->setEnabled(!locked);
-    returnMotor_->setEnabled(idle && s.verified && s.remaining);
-    returnMotor_->setToolTip(returnMotor_->isEnabled()
-        ? QString("%1返回 %2 STEP").arg(s.returnClockwise?"顺时针":"逆时针").arg(s.remaining)
-        : QString("需同一连接下已确认停止的电机步数"));
+    motor->steps->setEnabled(!locked);
+    motor->total->setEnabled(!locked);
+    motor->direction->setEnabled(!locked && motorOn->isChecked());
+    updateReturnControls();
     table->setEnabled(!locked);
     outputs->setEnabled(!locked);
     syncOutputStyle();
@@ -747,7 +784,7 @@ void FpgaControlWorkspace::refresh()
         stop->style()->polish(stop);
         stop->update();
     }
-    stop->setEnabled(st != S::Stopping);
+    stop->setEnabled(st != S::Stopping || cancelPendingStop);
     reset->setVisible(uncertain);
     alert->setVisible(uncertain || s.takeover);
     alert->setText(uncertain ? "停止未确认：请恢复原串口并点击停止运行" : "已接管板端运行，请核对目标设备");
