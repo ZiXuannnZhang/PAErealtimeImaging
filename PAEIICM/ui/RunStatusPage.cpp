@@ -141,7 +141,8 @@ void RunStatusPage::refresh(const paf8::ControllerSnapshot &s)
                          : live     ? "实时回报"
                                     : "最近有效回报 · 历史计数";
     freshness->setText(note);
-    freshness->setStyleSheet(QString("font-weight:600;color:%1;").arg(outdated ? (dark_ ? "#FFA657" : "#a34700") : (dark_ ? "#00D4B2" : "#0078d4")));
+    const bool graphite = dark_ && mode_ == Mode::Integrated;
+    freshness->setStyleSheet(QString("font-weight:600;color:%1;").arg(outdated ? (dark_ ? "#FFA657" : "#a34700") : (graphite ? "#52D67B" : dark_ ? "#00D4B2" : "#0078d4")));
     const QString blank = "—";
     if (s.report)
     {
@@ -164,12 +165,12 @@ void RunStatusPage::refresh(const paf8::ControllerSnapshot &s)
         auto planned = table->item(row, table->columnCount() - 1);
         planned->setText(!s.hasPlanSummary ? blank : !s.plannedActive[g] ? "未启用" :
                          s.plannedFinite ? QString::number(s.plannedCounts[g]) : "连续 (∞)");
-        planned->setForeground(QColor(s.hasPlanSummary && !s.plannedActive[g] ? (dark_ ? "#aaaaaa" : "#75879a") : (dark_ ? "#58A6FF" : "#15578a")));
+        planned->setForeground(QColor(s.hasPlanSummary && !s.plannedActive[g] ? (graphite ? "#8E97A8" : dark_ ? "#aaaaaa" : "#75879a") : (graphite ? "#6CAEFF" : dark_ ? "#58A6FF" : "#15578a")));
         auto *item = table->item(row, table->columnCount() - 2);
         const auto count = s.report ? s.report->counts[g] : 0;
         const bool full = count == UINT32_MAX;
         item->setText(!s.report ? blank : QString::number(count) + (full ? " · 已达计数上限" : ""));
-        item->setForeground(QColor(full ? (dark_ ? "#FFA657" : "#a34700") : outdated ? (dark_ ? "#aaaaaa" : "#63758a") : (dark_ ? "#58A6FF" : "#15578a")));
+        item->setForeground(QColor(full ? (dark_ ? "#FFA657" : "#a34700") : outdated ? (graphite ? "#8E97A8" : dark_ ? "#aaaaaa" : "#63758a") : (graphite ? "#6CAEFF" : dark_ ? "#58A6FF" : "#15578a")));
     }
     const auto raw = QByteArray(reinterpret_cast<const char *>(s.raw.data()), s.raw.size());
     const auto hex = s.report ? QString::fromLatin1(raw.toHex(' ').toUpper()) : blank;
@@ -191,6 +192,23 @@ void RunStatusPage::setDarkTheme(bool dark)
             table->setColumnWidth(1, 92);
     }
     dark_ = dark;
+    if (dark_ && mode_ == Mode::Integrated) {
+        setStyleSheet("QTableWidget{background:#14171C;color:#EDF0F5;gridline-color:#252A33;border:1px solid #2D333F;border-radius:8px;}"
+                      "QHeaderView::section{background:#181B21;color:#9AA3B2;border:none;}");
+        for (int row = 0; row < table->rowCount(); ++row) {
+            auto lines = table->cellWidget(row,0)->layout();
+            lines->itemAt(0)->widget()->setStyleSheet("color:#6CAEFF;font-size:12px;font-weight:bold;");
+            lines->itemAt(1)->widget()->setStyleSheet("color:#9AA3B2;font:11px Consolas;");
+        }
+        for (auto label : findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly))
+            if (label != freshness) label->setStyleSheet("color:#9AA3B2;");
+        phase->setStyleSheet("color:#EDF0F5;font-weight:bold;");
+        for (auto label : telemetry)
+            label->setStyleSheet("background:#14171C;color:#EDF0F5;font:bold 13px Consolas;padding:4px;border-radius:5px;");
+        details->setStyleSheet("background:#14171C;color:#EDF0F5;font:13px Consolas;border:1px solid #2D333F;border-radius:6px;");
+        update();
+        return;
+    }
     setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
     for (auto label : findChildren<QLabel*>())
         if (mode_ == Mode::Standalone || !table->isAncestorOf(label))

@@ -38,7 +38,7 @@ int main(int argc, char** argv)
     const QString text = CardStatusFormatting::text(1, stats, round);
     const QString tooltip = CardStatusFormatting::tooltip(stats, round);
 
-    bool ok = check(text == QStringLiteral("卡1 | 累计部分: 3 | 本轮完整: 4000"),
+    bool ok = check(text == QStringLiteral("卡1 | 丢失: 3 | 本轮完整: 4000"),
                     QStringLiteral("resident row separates cumulative partial from this card/round complete"));
     ok = check(!text.contains(QStringLiteral("跳号数")),
                QStringLiteral("A1 跳号数 is no longer resident")) && ok;

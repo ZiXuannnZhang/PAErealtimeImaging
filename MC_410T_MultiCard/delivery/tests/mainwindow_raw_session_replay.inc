@@ -12,7 +12,9 @@
         const bool verifyImage=!imageEnd.isEmpty();
         const bool timeoutOnly = args.contains("--timeout") || hot=="unbounded" || hot=="idle" ||
             (verifyImage && imageEnd!="count" && imageEnd!="under" && imageEnd!="short");
-        const bool two = args.contains("--two-cards");
+        const bool benchmark=args.contains("--refresh-benchmark");
+        const bool combined=benchmark && args.contains("--tile-image-save");
+        const bool two = args.contains("--two-cards") || benchmark;
         const bool missing = args.contains("--missing-packet");
         const bool switchImage = args.contains("--switch-image");
         const bool shorterImage = args.contains("--short-image");
@@ -20,10 +22,10 @@
         const QString applyAt = setting("--apply-at");
         const bool applyNow = applyAt == "pre" || applyAt == "listen" || applyAt == "image-fail";
         const bool applyWaiting = applyAt == "pending" || applyAt == "running" || applyAt == "retry" || applyAt == "rebuild";
-        const int count = two ? 2 : 1;
+        const int count = benchmark ? 4 : two ? 2 : 1;
         const int skip = imageEnd.startsWith("overlap-") ? 6 : 0;
         const bool revisions = imageEnd=="overlap-revisions";
-        const int logical = revisions ? 14 : verifyImage ? 80 + skip : switchImage ? 16 : 8;
+        const int logical = benchmark ? 400 : revisions ? 14 : verifyImage ? 80 + skip : switchImage ? 16 : 8;
         const int alines = logical * count;
         const int imageLogical = shorterImage ? logical-4 : logical;
         const double timeoutSec = revisions ? 1.5 : hot=="unbounded" || imageEnd=="long" || imageEnd=="exact" || imageEnd=="late-video" || imageEnd=="overrun-race" ? 0 :
@@ -45,6 +47,8 @@
         const auto shutdownDiagnostics=std::shared_ptr<void>(nullptr,[](void*){DiagnosticRecorder::shutdown();});
         QSettings prefs(paimageSettingsPath(), QSettings::IniFormat);
         prefs.clear();
+        if (benchmark) prefs.setValue("DisplayParams/RefreshRate",setting("--rate","1"));
+        if (args.contains("--fpga-faults")) prefs.setValue("SaveParams/FileSuffix","test01");
         RoundPolicySettings::save(prefs,{quint64(controls),(applyNow || applyWaiting) ? !timeoutOnly : timeoutOnly});
         prefs.beginGroup("RingConfigDialog/Defaults");
         prefs.setValue("totalAlines",alines-skip*count); prefs.setValue("scanOverlapAlines",skip*count); prefs.setValue("timeoutResetSec",timeoutSec);
@@ -56,7 +60,12 @@
         LoopbackCard first("127.0.0.2");
         std::unique_ptr<LoopbackCard> second;
         if(two) second=std::make_unique<LoopbackCard>("127.0.0.3");
-        LoopbackCard* cards[]={&first,second.get()};
+        std::unique_ptr<LoopbackCard> third,fourth;
+        if (benchmark) {
+            third=std::make_unique<LoopbackCard>("127.0.0.4");
+            fourth=std::make_unique<LoopbackCard>("127.0.0.5");
+        }
+        LoopbackCard* cards[]={&first,second.get(),third.get(),fourth.get()};
         if (args.contains("--scan-board")) {
             MainWindow::testFirmware=std::make_shared<paf8::SimulatedPaf8Firmware>();
             MainWindow::testFirmware->minorVersion=8;
@@ -75,7 +84,13 @@
         widget<QLineEdit>(w,"edtBDelay")->setText(QString::number(delay));
         widget<QLineEdit>(w,"edtSaveDir")->setText(root.filePath("data"));
         widget<QLineEdit>(w,"edtTriggersPerFile")->setText(args.contains("--gate-raw") ? "3" : verifyImage ? "1000" : "100");
-        widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
+        if (!args.contains("--fpga-faults")) widget<QLineEdit>(w,"edtFileSuffix")->setText("oracle");
+        if (benchmark || args.contains("--fpga-faults")) {
+            w.resize(1920,1080);
+            w.show();
+            pump(80);
+            checkHiddenSettings(w);
+        }
 #ifndef PAE_RAW_REPLAY_BASELINE
         if (switchImage) {
             const auto before=w.m_acquisitionRoundPlan;
@@ -148,7 +163,8 @@
             };
         };
 #endif
-        w.startListeningWithIPs(two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
+        w.startListeningWithIPs(benchmark ? QVector<QString>{"127.0.0.2","127.0.0.3","127.0.0.4","127.0.0.5"} :
+                                two ? QVector<QString>{"127.0.0.2","127.0.0.3"} :
                                      QVector<QString>{"127.0.0.2"}, QStringLiteral("explicit_target_ips"));
         check(w.m_isListening,"raw oracle listen");
         auto& net=*w.m_netController;
@@ -241,7 +257,8 @@
             check(w.m_imagingController->m_testSvcStarts==priorSvcStarts,
                   "raw START does not reopen imaging; old terminal may still be draining");
 #endif
-            selectWriter(); // Same input window on baseline and candidate: after raw START, before triggers.
+            if (!benchmark || combined) selectWriter(); // Same input window on baseline and candidate: after raw START, before triggers.
+            if (args.contains("--fpga-faults")) checkHiddenSettings(w);
             return s.measurementSession;
         };
         struct Column { int tag; bool missing; };
@@ -274,7 +291,8 @@
                 if(off/payload<lo || off/payload>=hi || (omit && off/payload==2)) continue;
                 const int len=(std::min)(payload,samples*8-off);
                 std::vector<unsigned char> packet(len+4);
-                packet[0]=off/payload; packet[2]=number&255; packet[3]=(number>>8)&255;
+                const auto seq=paimage::maskTriggerSeq(number);
+                packet[0]=off/payload; packet[2]=seq&255; packet[3]=seq>>8;
                 for(int i=0;i<len;i+=8) {
                     const auto sample=(off+i)/8;
                     const std::int32_t a=value(tag,card,0,sample), b=value(tag,card,1,sample);
@@ -310,6 +328,7 @@
                 w.onStartMeasureClicked();
             for(int c=0;c<count;++c) cards[c]->expectCommand(paimage::stopCommand());
             check(!w.m_isMeasuring,"local STOP");
+            if (args.contains("--fpga-faults")) checkHiddenSettings(w);
             if (legacyGate) {
                 check(net.isSaving(),"baseline STOP retains raw request");
                 // Close the raw request explicitly at the same fence; do not
@@ -337,6 +356,10 @@
                 {"timeoutDelta",QString::number(after.timeoutBoundaryResets-before.timeoutBoundaryResets)}};
         };
         const auto session=startRaw(alines,controls,applyAt=="running" ? !timeoutOnly : timeoutOnly,count);
+        if (benchmark) {
+#include "mainwindow_refresh_benchmark.inc"
+            return;
+        }
         if (applyAt=="running") {
             applyPolicy(!timeoutOnly);
             applyPolicy(timeoutOnly);
@@ -344,7 +367,7 @@
                   !first.commandAvailable() && (!two || !second->commandAvailable()),
                   "Apply before first distinct takes effect without resending CONFIG/START");
         }
-        int next=65524;
+        int next=paimage::kTriggerSeqModulus-12; // Cross the actual 15-bit rollover.
         enter(session,0);
         quint64 newSession=0;
         QJsonArray stops;
@@ -636,7 +659,8 @@
             const bool full=imageEnd!="under" && imageEnd!="gap" && imageEnd!="overlap-minus";
             if (full) waitFor([&]{return finished()==2;},"exactly two matching complete PNGs");
             const QDir png(QDir(firstRoundDir).filePath("recon_png"));
-            if (imageEnd=="gap") waitFor([&]{return png.entryList({"*.png"},QDir::Files).size()==2;},
+            if (imageEnd=="gap" || imageEnd=="overlap-minus")
+                waitFor([&]{return png.entryList({"*.png"},QDir::Files).size()==2;},
                                         "true Timeout fallback PNGs finish asynchronous writes");
             pump(250);
             if (imageEnd=="video-off") check(png.entryList({"*.mp4"},QDir::Files).empty(),"video-off still permits PNG");
@@ -1061,7 +1085,8 @@
                 check(!writerRequest.isEmpty() && receipt.value("requestId").toString()==writerRequest &&
                       !receipt.value("captureId").toString().isEmpty(),"round source capture/writer request");
                 for(int lane=0;lane<2;++lane) {
-                    const QString fileName=QString("Card%1_Ch%2_oracle_%3.dat").arg(c+1).arg(lane ? "B" : "A")
+                    const QString fileName=QString(args.contains("--fpga-faults") ?
+                        "Card%1_Ch%2_test01_%3.dat" : "Card%1_Ch%2_oracle_%3.dat").arg(c+1).arg(lane ? "B" : "A")
                         .arg(round.fileSequence,3,10,QChar('0'));
                     const QString relative=name+"/"+fileName;
                     QFile bytes(root.filePath(relative));

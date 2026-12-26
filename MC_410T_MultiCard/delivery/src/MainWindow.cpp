@@ -1,6 +1,7 @@
 #include "PaimageAcquisition/SettingsPath.h"
 #include "PaimageAcquisition/BuildIdentity.h"
 #include "MainWindow.h"
+#include "CapsuleSwitchStyle.h"
 #include <utility>
 #include "FpgaControl/FpgaControlWorkspace.h"
 #include <windows.h>
@@ -258,7 +259,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_displayEnabled(true)
     , m_autoRescaleAxes(true)
     , m_autoRescalePlot{}
-    , m_displayInterval(10)
+    , m_displayInterval(1)
     , m_openglInitialized(false)
     , m_isTileView(false)
     , m_groupTabBar(nullptr)
@@ -295,6 +296,19 @@ MainWindow::MainWindow(QWidget *parent)
         }
 
     ui->setupUi(this);
+    for (QWidget *field : std::initializer_list<QWidget *>{ui->label_5, ui->spnRefreshRate,
+                                                          ui->label_11, ui->edtFileSuffix}) {
+        field->hide();
+        field->setFocusPolicy(Qt::NoFocus);
+    }
+    for (auto box : {ui->chkEnableDisplay, ui->chkTileView, ui->chkRealtimeImaging,
+                     ui->chkAutoSave, ui->chkDiagnosticMode})
+        CapsuleSwitchStyle::install(box);
+    for (auto group : {ui->grpNetwork, ui->grpAcquisition, ui->grpDisplay, ui->grpImaging,
+                       ui->grpSave, ui->grpLog})
+        group->setProperty("graphiteCard", true);
+    ui->grpNetwork->setFixedHeight(70);
+    ui->btnStartListen->setFixedHeight(30);
     setWindowTitle(formatWindowTitle(QString::fromLatin1(PAIMAGE_GIT_SHA), PAIMAGE_TRACKED_DIRTY));
     // 工作七：主窗口可自由缩小，内容超出时自动出现滚动条
     {
@@ -1130,6 +1144,8 @@ void MainWindow::setupUI()
     column->setContentsMargins(6,6,6,6);
     column->insertStretch(column->indexOf(ui->grpLog), 1);
     ui->horizontalLayout_2->setSpacing(3);
+    ui->cmbDisplayType->setMinimumWidth(110);
+    ui->cmbDisplayType->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     ui->edtPkEnd->setMinimumWidth(48);
     ui->btnToggleSave->setStyleSheet("min-width:80px;padding:7px 8px;");
     ui->verticalLayout_5->setContentsMargins(9,9,9,9);
@@ -1577,13 +1593,13 @@ void MainWindow::setupPlots()
             phasePlot->yAxis->setSubTickPen(QPen(QColor(90, 90, 90)));
             phasePlot->xAxis->setRange(0, 1024);
             phasePlot->yAxis->setRange(-M_PI, M_PI);
-            phasePlot->setBackground(QBrush(QColor(30, 30, 30)));
-            phasePlot->axisRect()->setBackground(QBrush(QColor(38, 38, 38)));
+            phasePlot->setBackground(QBrush(QColor("#1C1F26")));
+            phasePlot->axisRect()->setBackground(QBrush(QColor("#13161B")));
             // 多层次网格 —— Keysight/R&S 风格
             phasePlot->xAxis->grid()->setVisible(true);
             phasePlot->yAxis->grid()->setVisible(true);
-            phasePlot->xAxis->grid()->setPen(QPen(QColor(85, 85, 85), 0.5, Qt::SolidLine));
-            phasePlot->yAxis->grid()->setPen(QPen(QColor(85, 85, 85), 0.5, Qt::SolidLine));
+            phasePlot->xAxis->grid()->setPen(QPen(QColor(255, 255, 255, 14), 0.5, Qt::SolidLine));
+            phasePlot->yAxis->grid()->setPen(QPen(QColor(255, 255, 255, 14), 0.5, Qt::SolidLine));
             phasePlot->xAxis->grid()->setSubGridVisible(false);
             phasePlot->yAxis->grid()->setSubGridVisible(false);
             phasePlot->xAxis->grid()->setSubGridPen(QPen(QColor(68, 68, 68), 0.5, Qt::DotLine));
@@ -1687,12 +1703,12 @@ void MainWindow::setupPlots()
                 plot->yAxis->setTickPen(QPen(QColor(60, 60, 60)));
                 plot->xAxis->setSubTickPen(QPen(QColor(90, 90, 90)));
                 plot->yAxis->setSubTickPen(QPen(QColor(90, 90, 90)));
-                plot->setBackground(QBrush(QColor(30, 30, 30)));
-                plot->axisRect()->setBackground(QBrush(QColor(38, 38, 38)));
+                plot->setBackground(QBrush(QColor("#1C1F26")));
+                plot->axisRect()->setBackground(QBrush(QColor("#13161B")));
                 plot->xAxis->grid()->setVisible(true);
                 plot->yAxis->grid()->setVisible(true);
-                plot->xAxis->grid()->setPen(QPen(QColor(85, 85, 85), 0.5, Qt::SolidLine));
-                plot->yAxis->grid()->setPen(QPen(QColor(85, 85, 85), 0.5, Qt::SolidLine));
+                plot->xAxis->grid()->setPen(QPen(QColor(255, 255, 255, 14), 0.5, Qt::SolidLine));
+                plot->yAxis->grid()->setPen(QPen(QColor(255, 255, 255, 14), 0.5, Qt::SolidLine));
                 plot->xAxis->grid()->setSubGridVisible(false);
                 plot->yAxis->grid()->setSubGridVisible(false);
                 plot->xAxis->grid()->setSubGridPen(QPen(QColor(68, 68, 68), 0.5, Qt::DotLine));
@@ -4169,7 +4185,8 @@ void MainWindow::loadSettings()
     ui->edtFileSuffix->setText(settings.value("SaveParams/FileSuffix", "").toString());
     ui->chkEnableDisplay->setChecked(settings.value("DisplayParams/Enabled", true).toBool());
     // ═══ 所有 DisplayParams 必须在 onDisplayTypeChanged 前读取 ═══
-    ui->spnRefreshRate->setValue(settings.value("DisplayParams/RefreshRate", 10).toInt());
+    const int rate = qBound(1, settings.value("DisplayParams/RefreshRate", 1).toInt(), 1000);
+    ui->spnRefreshRate->setValue(rate);
     ui->edtPkStart->setText(settings.value("DisplayParams/PkStart", "0").toString());
     ui->edtPkEnd->setText(settings.value("DisplayParams/PkEnd", "10000").toString());
     m_autoRescaleAxes    = settings.value("DisplayParams/AutoRescaleAxes", true).toBool();

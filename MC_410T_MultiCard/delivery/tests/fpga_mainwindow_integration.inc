@@ -9,6 +9,15 @@
         }
     }
 
+    static void checkHiddenSettings(MainWindow &w) {
+        check(w.isVisible(),"check hidden fields on a shown window");
+        for (auto name : {"label_5","spnRefreshRate","label_11","edtFileSuffix"}) {
+            auto field=widget<QWidget>(w,name);
+            check(field->isHidden() && !field->isVisible() && !field->hasFocus() &&
+                  field->focusPolicy()==Qt::NoFocus,"INI-only field visible or focusable");
+        }
+    }
+
     static void fpgaIntegration() {
         using S = paf8::ControllerState;
         const int font=QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc");
@@ -40,6 +49,42 @@
         };
         auto fw = MainWindow::testFirmware = std::make_shared<paf8::SimulatedPaf8Firmware>();
         clear();
+        {
+            QSettings seed(temp.filePath("legacy.ini"),QSettings::IniFormat);
+            seed.setValue("DisplayParams/RefreshRate",10);
+            seed.setValue("SaveParams/FileSuffix","test01");
+            seed.sync();
+            const auto original=read(seed.fileName());
+            QFile::remove(paimageSettingsPath());
+            check(seedPaimageSettingsFrom(seed) && !seedPaimageSettingsFrom(seed) &&
+                  read(seed.fileName())==original,"one-time read-only migration");
+            MainWindow migrated;
+            check(migrated.m_displayInterval==10 && widget<QLineEdit>(migrated,"edtFileSuffix")->text()=="test01",
+                  "legacy values inherited");
+            createdPortableSettings=false;
+        }
+        struct Case { const char *rate, *suffix; int expected; };
+        for (const auto &entry : std::initializer_list<Case>{
+             {nullptr,nullptr,1},{"10",nullptr,10},{nullptr,"test01",1},{"10","test01",10},
+             {"0","test01",1},{"-1","test01",1},{"abc","test01",1},{"1001","test01",1000}}) {
+            clear();
+            QSettings prefs(paimageSettingsPath(),QSettings::IniFormat);
+            if (entry.rate) prefs.setValue("DisplayParams/RefreshRate",entry.rate);
+            if (entry.suffix) prefs.setValue("SaveParams/FileSuffix",entry.suffix);
+            prefs.sync();
+            for (int pass=0;pass<2;++pass) {
+                MainWindow restored;
+                check(restored.m_displayInterval==entry.expected &&
+                      widget<QSpinBox>(restored,"spnRefreshRate")->value()==entry.expected &&
+                      widget<QLineEdit>(restored,"edtFileSuffix")->text()==QString::fromUtf8(entry.suffix),
+                      "independent INI defaults, clamp and restart");
+                restored.saveSettings();
+                prefs.sync();
+                check(prefs.value("DisplayParams/RefreshRate").toInt()==entry.expected &&
+                      prefs.value("SaveParams/FileSuffix").toString()==QString::fromUtf8(entry.suffix),"INI writeback");
+            }
+        }
+        clear();
         write(config,"{broken");
         rawSessionReplay({"--controls","1","--fpga-faults"});
         clear();
@@ -52,11 +97,24 @@
                 p.refresh();
                 w.pollFpga();
             };
+            auto checkStop=[&](bool active,bool enabled) {
+                auto value=p.stop->property("runActive");
+                check(value.isValid() && value.toBool()==active && p.stop->isEnabled()==enabled,"STOP state");
+            };
+            auto buttonColor=[](QPushButton *button) {
+                const auto image=button->grab().toImage();
+                return image.pixelColor(image.width()/5,image.height()/2);
+            };
+            checkStop(false,true);
+            check(widget<QFrame>(p,"LaserMasterPlate")->property("active").toBool()==p.laser->isChecked() &&
+                  widget<QFrame>(p,"warmupRow")->property("level").toInt()==
+                      (!p.laser->isChecked()?0:p.warmup->isChecked()?2:1),"restored plate before first input");
             fw->busy=true;
             p.link->click();
             wait(S::Disconnected);
             fw->busy=false;
             p.link->click(); wait(S::ConnectedIdle);
+            checkStop(false,true);
             p.motorOn->setChecked(false);
             p.start->click();
             check(state()==S::ConnectedIdle && !w.m_fpgaRun.id,"v6.7 no motor rejection");
@@ -71,7 +129,14 @@
             p.motorOn->setChecked(false);
             p.start->click(); wait(S::Running);
             check(!w.m_netController && !w.m_isMeasuring,"independent control");
-            p.stop->click(); wait(S::ConnectedIdle);
+            checkStop(true,true);
+            fw->delayNext(0x23,150);
+            p.stop->click();
+            check(state()==S::Stopping,"STOP in flight");
+            checkStop(true,false);
+            check(buttonColor(p.stop)==QColor("#22262F"),"stopping uses disabled gray");
+            wait(S::ConnectedIdle);
+            checkStop(false,true);
             p.motorOn->setChecked(true);
             std::cout<<"V2 PASS v6.8 no motor, independent START/STOP"<<std::endl;
             w.resize(1920,1080);
@@ -125,13 +190,25 @@
                 const int expected=widget<QGroupBox>(p,"grpFpgaLog")->width();
                 std::cout<<"group widths control="<<expected<<" acquisition="<<widget<QGroupBox>(w,"grpAcquisition")->width()
                          <<" viewport="<<viewport.width()<<" scrollbar="<<acq->verticalScrollBar()->isVisible()<<std::endl;
-                check(acq->verticalScrollBar()->isVisible()==(w.height()==768),"acquisition scrollbar state");
+                checkHiddenSettings(w);
+                auto scroll=acq->verticalScrollBar();
+                const bool overflow=acq->widget()->height()>acq->viewport()->height();
+                check(scroll->isVisible()==overflow && (scroll->maximum()>0)==overflow,"scroll follows content");
+                scroll->setValue(scroll->maximum());
+                auto diagnostic=widget<QCheckBox>(w,"chkDiagnosticMode");
+                check(diagnostic->isEnabled() && diagnostic->visibleRegion().contains(diagnostic->rect().center()),
+                      "log controls reachable");
+                scroll->setValue(0);
+                const auto connect=rect(widget<QGroupBox>(p,"grpFpgaConnect"));
+                const auto network=rect(widget<QGroupBox>(w,"grpNetwork"));
+                check(qAbs(connect.top()-network.top())<=2 && qAbs(connect.width()-network.width())<=2 &&
+                      qAbs(connect.height()-network.height())<=2,"paired top cards");
                 for(auto name:{"grpNetwork","grpAcquisition","grpDisplay","grpImaging","grpSave","grpLog"}) {
                     auto frame=rect(widget<QGroupBox>(w,name));
                     check(frame.width()==expected && frame.left()>=viewport.left() && frame.right()<=viewport.right(),
                           "visible group width differs from control");
                 }
-                for(auto name:{"label_5","label_6","edtPkStart","edtPkEnd","edtSaveDir","btnSelectDir",
+                for(auto name:{"label_6","edtPkStart","edtPkEnd","edtSaveDir","btnSelectDir",
                                "chkAutoSave","btnToggleSave","chkRealtimeImaging","btnImagingConfig",
                                "btnExportDiagnostic","chkDiagnosticMode"}) {
                     const auto r=rect(widget<QWidget>(w,name));
@@ -142,10 +219,10 @@
                     const auto viewport=rect(params->viewport());
                     check(rect(b).left()>=viewport.left() && rect(b).right()<=viewport.right(),"switch width");
                 }
-                check(widget<QLabel>(w,"label_5")->text()=="刷新间隔:" &&
-                      widget<QLabel>(w,"label_6")->text()=="统计范围:","compact display labels");
+                check(widget<QLabel>(w,"label_6")->text()=="统计范围:","compact display labels");
                 check(p.stop->height()>=34 && p.start->height()>=34 && p.offline->height()>=34 &&
-                      rect(p.link).top()>rect(p.portCombo).bottom() &&
+                      rect(p.link).left()>rect(p.portCombo).right() && p.link->height()==30 &&
+                      p.portCombo->height()==30 && rect(p.link).top()==rect(p.portCombo).top() &&
                       rect(p.start).top()==rect(p.offline).top() && rect(p.stop).top()>rect(p.start).bottom() &&
                       qAbs(rect(p.stop).left()-rect(p.start).left())<=1 &&
                       qAbs(rect(p.stop).right()-rect(p.offline).right())<=1,"connection/run geometry");
@@ -180,6 +257,83 @@
             mouse(w.m_sideToggle);
             checkLayout();
             capture("02-channels");
+            check(buttonColor(p.stop).lightness()<65 && buttonColor(p.stop)!=QColor("#22262F"),"idle stop enabled gray");
+            for (auto name:{"btnConnect","btnStartListen","btnStartMeasure","btnToggleSave"}) {
+                auto button=widget<QPushButton>(w,name);
+                const bool enabled=button->isEnabled();
+                const auto previous=button->property("state");
+                if (button!=p.link)
+                    button->setProperty("state",button==widget<QPushButton>(w,"btnStartListen")?"stopping":
+                                        button==widget<QPushButton>(w,"btnStartMeasure")?"measuring":"saving");
+                button->setEnabled(false);
+                button->style()->unpolish(button);
+                button->style()->polish(button);
+                check(buttonColor(button)==QColor("#22262F"),"disabled state overrides active button color");
+                button->setProperty("state",previous);
+                button->setEnabled(enabled);
+                button->style()->unpolish(button);
+                button->style()->polish(button);
+            }
+            auto plate=widget<QFrame>(p,"LaserMasterPlate");
+            auto heat=widget<QFrame>(p,"warmupRow");
+            auto unit=widget<QLabel>(p,"warmupUnit");
+            check(qAbs(rect(plate).left()-rect(p.daq).left())<=2 &&
+                  qAbs(rect(plate).right()-rect(p.motorOn).right())<=2 && plate->property("active").toBool() &&
+                  heat->property("level").toInt()==2,"initial master geometry and state");
+            // Hit-test from the shown window so disabled children and gaps route normally.
+            auto pointClick=[&](QPoint pos,QPoint end=QPoint()) {
+                auto target=w.childAt(pos);
+                check(target && target->visibleRegion().contains(target->mapFrom(&w,pos)),"coordinate target visible");
+                for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                    const bool down=type==QEvent::MouseButtonPress;
+                    const QPoint pt=down || end.isNull()?pos:end;
+                    QMouseEvent e(type,target->mapFrom(&w,pt),w.mapToGlobal(pt),Qt::LeftButton,
+                                  down?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                    QApplication::sendEvent(target,&e);
+                }
+            };
+            auto hit=[&](QAbstractButton *button,QPoint pos,int expected) {
+                int count=0;
+                auto connection=QObject::connect(button,&QAbstractButton::toggled,[&]{++count;});
+                pointClick(pos);
+                QObject::disconnect(connection);
+                check(count==expected,"coordinate toggle count");
+            };
+            auto track=[&](QWidget *b){return QPoint(rect(b).right()-16,rect(b).center().y());};
+            for (auto b:{p.daq,p.motorOn,p.laser,p.laser1,p.laser2}) {
+                hit(b,rect(b).center(),1);
+                hit(b,track(b),1);
+            }
+            auto displaySwitch=widget<QCheckBox>(w,"chkEnableDisplay");
+            hit(displaySwitch,rect(displaySwitch).topLeft()+QPoint(12,12),1);
+            hit(displaySwitch,track(displaySwitch),1);
+            displaySwitch->setFocus();
+            for (int n=0;n<2;++n)
+                for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                    QKeyEvent e(type,Qt::Key_Space,Qt::NoModifier);
+                    QApplication::sendEvent(displaySwitch,&e);
+                    if(type==QEvent::KeyRelease) check(displaySwitch->isChecked()==bool(n),"capsule Space");
+                }
+            hit(p.laser,QPoint(rect(p.laser1).right()+2,rect(p.laser1).center().y()),0);
+            auto gap=QPoint(rect(p.seconds).left()-2,rect(heat).center().y());
+            hit(p.warmup,rect(p.warmup).center(),1);
+            hit(p.warmup,rect(p.seconds).center(),0);
+            hit(p.warmup,rect(p.seconds).topLeft(),0);
+            hit(p.warmup,rect(unit).center(),1);
+            hit(p.warmup,rect(p.seconds).center(),0);
+            hit(p.warmup,rect(p.seconds).topLeft(),0);
+            pointClick(rect(p.seconds).center(),gap);
+            pointClick(gap,rect(p.seconds).center());
+            check(p.warmup->isChecked(),"editor drag exclusion");
+            hit(p.warmup,gap,1);
+            hit(p.warmup,rect(p.warmup).topLeft()+QPoint(16,15),1);
+            check(p.seconds->width()>=48 && p.seconds->fontMetrics().horizontalAdvance("3600")+10<=p.seconds->width() &&
+                  p.seconds->fontMetrics().horizontalAdvance("12.5")+10<=p.seconds->width(),"seconds fit");
+            hit(p.laser2,track(p.laser2),1);
+            p.laser2->clearFocus();
+            displaySwitch->clearFocus();
+            capture("02-laser1-on-laser2-off");
+            hit(p.laser2,track(p.laser2),1);
             verifyWidth();
             check(w.size()==QSize(1920,1080) && p.side->width()==520,"wide allocation");
             auto left=widget<QGroupBox>(w,"grpFpgaLog"),right=widget<QGroupBox>(w,"grpLog");
@@ -219,6 +373,10 @@
             QObject::disconnect(listener);
             p.daq->click();
             p.warmup->click();
+            check(!p.warmup->isEnabled() && !p.seconds->isEnabled() && p.laser1->isEnabled() &&
+                  p.laser2->isEnabled(),"waitsForLaser gate");
+            hit(p.warmup,gap,0);
+            hit(p.warmup,rect(unit).center(),0);
             capture("06-disabled");
             p.motorOn->click();
             p.daq->click();
@@ -226,6 +384,10 @@
             p.laser->click();
             check(!p.laser1->isEnabled() && !p.laser2->isEnabled() && p.laser1->isChecked() &&
                   p.laser2->isChecked() && !p.seconds->isEnabled(),"master gating");
+            hit(p.warmup,gap,0);
+            hit(p.warmup,rect(unit).center(),0);
+            hit(p.laser1,track(p.laser1),0);
+            check(!plate->property("active").toBool() && heat->property("level").toInt()==0,"master off");
             capture("07-master-off");
             p.laser->click();
             check(p.seconds->isEnabled() && p.laser1->isChecked() && p.laser2->isChecked(),"restore children");
@@ -244,27 +406,37 @@
                     const auto desc=names[r]+QString(" J3-%1 ").arg(paf8::pins[g])+(enabled?"已启用":"已关闭");
                     check(p.table->item(r,0)->text().isEmpty() && p.table->item(r,0)->data(Qt::AccessibleTextRole)==desc &&
                           p.table->cellWidget(r,0)->accessibleName()==desc,"channel identity");
+                    auto lines=p.table->cellWidget(r,0)->layout();
+                    check(lines->count()==3 && lines->itemAt(0)->widget()->styleSheet().contains(enabled?"#6CAEFF":"#8E97A8") &&
+                          lines->itemAt(2)->widget()->styleSheet().contains(enabled?"#52D67B":"#8E97A8"),
+                          "channel mirror retains theme");
                     for(int j=0;j<3;++j)
                         check(field(r,j)->isEnabled()==enabled && p.table->cellWidget(r,j+1)==field(r,j) &&
                               field(r,j)->objectName()==QString("ch%1_%2").arg(g).arg(j),"editor mapping");
                 }
             }
-            auto dark=[](QWidget *pane){
+            auto dark=[](QWidget *pane,const QSet<QRgb> &traces=QSet<QRgb>{}){
+                // Dense pulses fill bands in overview. Check the dark surface
+                // separately from the exact foreground colors verified below.
                 auto image=pane->grab().toImage();
                 int n=0,dim=0;
                 for(int y=0;y<image.height();y+=8) for(int x=0;x<image.width();x+=8) {
+                    const auto pixel=image.pixelColor(x,y);
+                    if (traces.contains(pixel.rgb())) continue;
                     ++n;
-                    if(image.pixelColor(x,y).lightness()<120) ++dim;
+                    if(pixel.lightness()<120) ++dim;
                 }
-                check(n && dim*4>n*3,"dark pixels");
+                check(n*128>=image.width()*image.height() && dim*4>n*3,"dark background pixels");
             };
             dark(p.table);
             p.tabs->setCurrentIndex(1);
             capture("03-timing");
-            dark(p.chart);
             const QStringList chartNames={"DAQ","Motor1 STEP","Motor1 DIR","Laser1 CLK","Laser1 Q","Laser2 CLK","Laser2 Q"};
             const int order[]={7,0,-1,3,4,5,6};
-            const char *colors[]={"#FFA657","#58A6FF","#58A6FF","#00D4B2","#00D4B2","#56D364","#56D364"};
+            const char *colors[]={"#E5A257","#5A9CF8","#5A9CF8","#35BBA0","#35BBA0","#4CC57A","#4CC57A"};
+            QSet<QRgb> traces;
+            for(auto color:colors) traces.insert(QColor(color).rgb());
+            dark(p.chart,traces);
             for(int row=0;row<7;++row)
                 check(p.chart->channelForRow(row)==order[row] && p.chart->rowName(row)==chartNames[row] &&
                       p.chart->channelColor(order[row])==QColor(colors[row]),"timing order/color");
@@ -363,6 +535,11 @@
             }
             verifyCounts(distinct);
             verifyCounts(p.bridge.controller.snapshot());
+            checkStop(true,true);
+            check(buttonColor(p.stop).red()>180 && buttonColor(p.stop).green()<90,"running stop coral");
+            hit(p.warmup,gap,0);
+            hit(p.laser,track(p.laser),0);
+            check(plate->property("active").toBool() && !p.laser->isEnabled(),"running lock retains plate");
             capture("04-status");
             dark(p.status);
             p.stop->click(); wait(S::ConnectedIdle);
@@ -411,6 +588,12 @@
                       "status channel or pin clipped");
             }
             capture("05-tile-1280");
+            const auto priorStatus=w.m_lblImagingStatus->text();
+            w.m_lblImagingStatus->setText("缺少所选通道 / 触发顺序异常");
+            capture("15-imaging-hint");
+            verifyWidth();
+            w.m_lblImagingStatus->setText(priorStatus);
+            pump(30);
             acq->verticalScrollBar()->setValue(acq->verticalScrollBar()->maximum());
             capture("14-acquisition-scroll");
             verifyWidth();

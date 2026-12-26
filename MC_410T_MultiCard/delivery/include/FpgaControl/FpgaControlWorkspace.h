@@ -53,6 +53,7 @@ class FpgaControlWorkspace : public QWidget
     QStringList reloadActiveLowFromIni(const paf8::ControlConfig &seed);
     void applyActiveLow(paf8::ControlConfig &) const;
     ConfigStore::Migration migration;
+    void syncOutputStyle();
     QGroupBox *outputs;
     QCheckBox *buzzer;
     paf8::ControlConfig savedConfig;

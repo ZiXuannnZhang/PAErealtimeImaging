@@ -48,22 +48,20 @@ class DirectionCapsuleSwitch final : public QAbstractButton
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         if (!isEnabled()) p.setOpacity(.55);
-        p.setBrush(QColor("#121418"));
-        p.setPen(QColor(hasFocus() ? "#EEEEEE" : "#3A3E46"));
-        p.drawRoundedRect(QRectF(rect()).adjusted(1,1,-1,-1),18,18);
+        p.setBrush(QColor("#14171C"));
+        p.setPen(QColor(hasFocus() ? "#EEEEEE" : "#2A303B"));
+        p.drawRoundedRect(QRectF(rect()).adjusted(1,1,-1,-1),8,8);
         const auto pos = dragging_ && isDown() ? position_ : qreal(isChecked());
         const bool cw = pos >= .5;
         QRectF slider(3 + pos * width()/2., 3, width()/2. - 6, height()-6);
-        p.setBrush(cw ? QColor(88,166,255,38) : QColor(0,212,178,38));
-        p.setPen(QPen(QColor(cw ? "#6EB9FF" : "#2DE0C3"),2));
-        p.drawRoundedRect(slider,16,16);
-        p.setPen(QColor(255,255,255,75));
-        p.drawLine(slider.topLeft()+QPointF(16,2),slider.topRight()+QPointF(-16,2));
+        p.setBrush(QColor("#2D3340"));
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(slider,6,6);
         for (int i=0; i<2; ++i) {
             QFont face = font();
             face.setBold(i == cw);
             p.setFont(face);
-            p.setPen(QColor(i == cw ? "#FFFFFF" : "#949CA6"));
+            p.setPen(QColor(i == cw ? "#F4F7FB" : "#8992A3"));
             p.drawText(QRect(i*width()/2,0,width()/2,height()), Qt::AlignCenter, i ? "顺时针" : "逆时针");
         }
     }

@@ -59,10 +59,10 @@ QString TimingChart::rowName(int row) const
 
 QColor TimingChart::channelColor(int g) const
 {
-    if (g == 7) return QColor(dark_ ? "#FFA657" : "#2653b5");
-    if (g == 0 || g == -1) return QColor(dark_ ? "#58A6FF" : "#006dc2");
-    if (g == 3 || g == 4) return QColor(dark_ ? "#00D4B2" : "#00826b");
-    return QColor(dark_ ? "#56D364" : "#258753");
+    if (g == 7) return QColor(dark_ ? "#E5A257" : "#2653b5");
+    if (g == 0 || g == -1) return QColor(dark_ ? "#5A9CF8" : "#006dc2");
+    if (g == 3 || g == 4) return QColor(dark_ ? "#35BBA0" : "#00826b");
+    return QColor(dark_ ? "#4CC57A" : "#258753");
 }
 
 TimingChart::TimingChart(QWidget *parent, Mode mode) : QWidget(parent), mode_(mode)
@@ -320,7 +320,7 @@ void TimingChart::paintEvent(QPaintEvent *)
 {
     stats_ = {};
     QPainter p(this);
-    p.fillRect(rect(), dark_ ? QColor("#1E1E1E") : QColor(Qt::white));
+    p.fillRect(rect(), dark_ ? QColor("#13161B") : QColor(Qt::white));
     if (!plan_)
     {
         p.setPen(QColor((dark_ ? "#cccccc" : "#58697c")));
@@ -339,7 +339,7 @@ void TimingChart::paintEvent(QPaintEvent *)
     small.setPixelSize(12);
     p.setFont(small);
     for (int r = 0; r < 7; r += 2)
-        p.fillRect(10, top + r * rowH, right - 10, rowH, QColor((dark_ ? "#2A2A2A" : "#f4f8fc")));
+        p.fillRect(10, top + r * rowH, right - 10, rowH, QColor((dark_ ? "#1C1F26" : "#f4f8fc")));
     p.setPen(QColor((dark_ ? "#bbbbbb" : "#526a81")));
     p.drawText(QRect(16, bottom, left - 18, 28), Qt::AlignVCenter, "时间 μs");
     // Relative scale avoids identical labels when zooming far from t = 0.
@@ -349,7 +349,7 @@ void TimingChart::paintEvent(QPaintEvent *)
     for (int i = 0; i <= divisions; ++i)
     {
         const int x = left + w * i / divisions;
-        p.setPen(QColor((dark_ ? "#3C3C3C" : "#dce5ee")));
+        p.setPen(QColor((dark_ ? "#2D333F" : "#dce5ee")));
         p.drawLine(x, top, x, bottom);
         if ((span_ < uint64_t(divisions)) && i && i != divisions)
             continue;
@@ -479,7 +479,7 @@ void TimingChart::paintEvent(QPaintEvent *)
     if (b && b >= start_ && b <= start_ + span_)
     {
         const int x = left + int(double(b - start_) / span_ * w);
-        p.setPen(QPen(QColor((dark_ ? "#FFA657" : "#aa490c")), 2, Qt::DashLine));
+        p.setPen(QPen(QColor((dark_ ? "#E5A257" : "#aa490c")), 2, Qt::DashLine));
         p.drawLine(x, top, x, bottom);
         p.setFont(mainFont);
         const QString label = QString("预热结束 / 扫描开始 @ B = %1 s").arg(double(b) / paf8::kClockHz, 0, 'g', 12);
@@ -496,7 +496,7 @@ void TimingChart::paintEvent(QPaintEvent *)
         p.drawLine(x, top, x, bottom);
         QRect badge(origin, top + 3, width, 24);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor((dark_ ? "#58A6FF" : "#203952")));
+        p.setBrush(QColor((dark_ ? "#5A9CF8" : "#203952")));
         p.drawRoundedRect(badge, 10, 10);
         p.setPen(Qt::white);
         p.drawText(badge, Qt::AlignCenter, label);
@@ -506,6 +506,6 @@ void TimingChart::paintEvent(QPaintEvent *)
 void TimingChart::setDarkTheme(bool dark)
 {
     dark_ = dark;
-    setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#1E1E1E;color:#ddd;alternate-background-color:#252526;gridline-color:#3C3C3C;} QHeaderView::section {background:#2A2A2A;color:#ddd;}" : "");
+    setStyleSheet(dark ? "QTableWidget,QPlainTextEdit,QLineEdit {background:#13161B;color:#ddd;alternate-background-color:#252526;gridline-color:#2D333F;} QHeaderView::section {background:#1C1F26;color:#ddd;}" : "");
     update();
 }

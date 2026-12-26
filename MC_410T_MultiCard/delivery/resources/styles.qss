@@ -222,3 +222,102 @@ QMenu { background-color: #2A2A2A; color: #E0E0E0; border: 1px solid #3C3C3C;
 QMenu::item { padding: 6px 24px 6px 12px; border-radius: 3px; }
 QMenu::item:selected { background-color: #0078D4; color: #FFFFFF; }
 QMenu::separator { height: 1px; background-color: #3C3C3C; margin: 4px 8px; }
+
+/* Integrated control and acquisition cards only. */
+QMainWindow#MainWindow, QScrollArea#leftScrollArea, QScrollArea#paramScroll,
+QWidget#fpgaLeftPanel, QWidget#acqDisplayPane, QWidget#fpgaSidePanel {
+    background: #131519; color: #EDF0F5;
+}
+QMainWindow#MainWindow > QStatusBar { background: #181B21; color: #9AA3B2; }
+QGroupBox[graphiteCard="true"] {
+    background: #1C1F26; border: 1px solid rgba(255,255,255,18);
+    border-radius: 11px; margin-top: 0px; padding: 21px 0px 0px 0px;
+    font: bold 12px "Microsoft YaHei UI";
+}
+QGroupBox[graphiteCard="true"]::title {
+    subcontrol-origin: border; subcontrol-position: top left;
+    color: #9AA3B2; padding: 6px 9px 0px 9px;
+}
+QGroupBox[graphiteCard="true"] QLabel { color: #A6B0BF; }
+QGroupBox[graphiteCard="true"] QLineEdit, QGroupBox[graphiteCard="true"] QComboBox,
+QGroupBox[graphiteCard="true"] QSpinBox, QTextEdit#txtLog, QPlainTextEdit#fpgaLogView {
+    background: #14171C; border: 1px solid #2D333F; border-radius: 7px; color: #EDF0F5;
+}
+QGroupBox[graphiteCard="true"] QLineEdit { padding: 4px 6px; font: 13px Consolas; }
+QGroupBox[graphiteCard="true"] QLineEdit:focus, QGroupBox[graphiteCard="true"] QComboBox:focus {
+    border-color: #6CAEFF;
+}
+QGroupBox[graphiteCard="true"] QLineEdit:disabled, QGroupBox[graphiteCard="true"] QComboBox:disabled {
+    color: #6E7787;
+}
+QLineEdit#portEdit { padding: 0px; background: transparent; border: none; }
+QGroupBox#grpFpgaConnect QComboBox#portCombo:disabled QLineEdit#portEdit { color: #A6B0BF; }
+QToolButton#btnToggleFpgaSidePanel {
+    background: #2D3340; border: 1px solid #3E4554; border-radius: 7px; padding: 3px;
+}
+QToolButton#btnToggleFpgaSidePanel:hover { border-color: #8594A9; }
+QGroupBox#grpDisplay QLineEdit { padding: 4px 3px; }
+QGroupBox[graphiteCard="true"] QPushButton {
+    padding: 4px 7px; color: #EDF0F5; border: 1px solid #3E4554; border-radius: 8px;
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2E333E,stop:1 #272B35);
+}
+QPushButton#btnStart, QPushButton#btnStop, QPushButton#btnOfflineCheck { min-height: 24px; }
+QPushButton#btnStop[runActive="false"]:enabled {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2D323D,stop:1 #262A34);
+}
+QPushButton#btnStart:enabled, QPushButton#btnStartMeasure:enabled {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #3B86F7,stop:1 #2C74E5);
+    border-color: #5596FA; color: white;
+}
+QPushButton#btnConnect[connState="connected"]:enabled, QPushButton#btnStartListen:enabled {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #279B6E,stop:1 #1F855D);
+    border-color: #38AC80; color: white;
+}
+QPushButton#btnStop[runActive="true"]:enabled, QPushButton#btnStartListen[state="stopping"]:enabled,
+QPushButton#btnStartMeasure[state="measuring"]:enabled, QPushButton#btnToggleSave[state="saving"]:enabled {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #D2494E,stop:1 #BD3B40);
+    border-color: #DD6166; color: white;
+}
+QGroupBox[graphiteCard="true"] QPushButton:enabled:hover { border-color: #8594A9; }
+QGroupBox[graphiteCard="true"] QPushButton:enabled:pressed { border-color: #CAD4E5; }
+QPushButton#btnImagingConfig, QPushButton#btnSelectDir, QPushButton#btnToggleSave,
+QPushButton#btnConfig, QPushButton#btnExportDiagnostic {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #2E333E,stop:1 #272B35);
+}
+QGroupBox[graphiteCard="true"] QPushButton:disabled, QPushButton#btnStartListen:disabled,
+QPushButton#btnStartMeasure:disabled, QPushButton#btnToggleSave:disabled,
+QPushButton#btnSelectDir:disabled, QPushButton#btnImagingConfig:disabled, QPushButton#btnConfig:disabled,
+QPushButton#btnConnect:disabled, QPushButton#btnStop:disabled, QPushButton#btnExportDiagnostic:disabled {
+    background: #22262F; border: 1px solid #2D323D; color: #5C6473;
+}
+QFrame#LaserMasterPlate {
+    background: #232731; border: 1px solid rgba(255,255,255,18); border-radius: 10px;
+}
+QFrame#LaserMasterPlate[active="true"] { background: #9DB1AC; border-color: rgba(255,255,255,72); }
+QFrame#warmupRow { background: #1B1F27; border: 1px solid transparent; border-radius: 8px; }
+QFrame#warmupRow[level="1"] { background: #2A313B; }
+QFrame#warmupRow[level="2"] { background: #D6E0DD; border-color: rgba(255,255,255,110); }
+QFrame#warmupRow QLineEdit#editWarmupSeconds { padding: 0px 2px; border-radius: 5px; }
+QFrame#warmupRow[level="2"] QLineEdit#editWarmupSeconds { background: #191E26; color: #F2F5FA; }
+QFrame#warmupRow[level="2"] QLabel#warmupUnit { color: #2A3432; }
+QFrame#warmupRow[level="0"] QLabel#warmupUnit { color: #6E7787; }
+
+QTabWidget#tabWidget::pane, QTabWidget#displayTabs::pane {
+    background: #1C1F26; border: 1px solid #2C323E;
+    border-top-right-radius: 10px; border-bottom-left-radius: 10px; border-bottom-right-radius: 10px;
+}
+QTabWidget#tabWidget > QTabBar, QTabWidget#displayTabs > QTabBar {
+    background: #131519; border: none; padding: 0px;
+}
+QTabWidget#tabWidget > QTabBar::tab, QTabWidget#displayTabs > QTabBar::tab {
+    background: #232731; color: #939DB0; border: 1px solid #2E3440; border-bottom: none;
+    border-top-left-radius: 8px; border-top-right-radius: 8px;
+    border-bottom-left-radius: 0px; border-bottom-right-radius: 0px;
+    min-width: 64px; margin-right: 3px; padding: 6px 9px;
+}
+QTabWidget#tabWidget > QTabBar::tab:selected, QTabWidget#displayTabs > QTabBar::tab:selected {
+    background: #2E78EB; border-color: #3E85F2; color: white; font-weight: bold;
+}
+QWidget#acqDisplayPane QLabel[pkpkLabel="true"] {
+    background: #1E293B; border: 1px solid #263C5B; color: #6CAEFF; border-radius: 7px;
+}

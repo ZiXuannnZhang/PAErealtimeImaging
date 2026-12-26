@@ -24,7 +24,7 @@ inline QString value(bool valid, quint64 count)
 
 inline QString text(int cardNumber, const CardStats::Snapshot& stats, const RoundDisplay& round)
 {
-    return QStringLiteral("卡%1 | 累计部分: %2 | 本轮完整: %3")
+    return QStringLiteral("卡%1 | 丢失: %2 | 本轮完整: %3")
         .arg(cardNumber).arg(stats.triggersPartial).arg(value(round.valid, round.complete));
 }
 

@@ -7,6 +7,7 @@
 #include "FpgaControl/FpgaControlWorkspace.h"
 #include <QFormLayout>
 #include <QToolButton>
+#include <QStyle>
 #include <QFontDatabase>
 #include <QMouseEvent>
 #include <QTableWidget>
@@ -36,6 +37,7 @@ public:
 #include "DiagnosticRecorder.h"
 #include "RingConfigDialog.h"
 #include "RingBlockAssembler.h"
+#include "TriggerSeqMath.h"
 #include "RingTimevarLowpassSettings.h"
 #include "RingFbpSettings.h"
 #include "RoundPolicySettings.h"

@@ -1,3 +1,4 @@
+#include "CapsuleSwitchStyle.h"
 #include "FpgaControl/FpgaControlWorkspace.h"
 #include <QDir>
 #include <QPainter>
@@ -38,20 +39,18 @@ class OutputSwitch final : public QAbstractButton
 {
 public:
     enum Kind { Main, Master, Child, Warmup };
-    OutputSwitch(QString title, Kind kind, QColor color, QString pin = {}, QAbstractButton *master = nullptr)
-        : kind_(kind), color_(color), pin_(pin), master_(master)
+    OutputSwitch(QString title, Kind kind, QString pin = {}, QAbstractButton *master = nullptr)
+        : kind_(kind), pin_(pin), master_(master)
     {
         setText(title);
         setAccessibleName(title + " " + pin);
         setCheckable(true);
         setFocusPolicy(Qt::StrongFocus);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setFixedHeight(kind == Main ? 38 : kind == Child ? 24 : 30);
-        setAttribute(Qt::WA_Hover);
+        setFixedHeight(kind == Main ? 43 : 30);
     }
 private:
     Kind kind_;
-    QColor color_;
     QString pin_;
     QAbstractButton *master_;
     void paintEvent(QPaintEvent *) override
@@ -60,49 +59,67 @@ private:
         p.setRenderHint(QPainter::Antialiasing);
         const bool available = !master_ || master_->isChecked();
         const bool on = available && isChecked();
-        const bool hover = isEnabled() && underMouse();
-        if (!isEnabled()) p.setOpacity(available ? .82 : .55);
-        if (kind_ == Main || kind_ == Child || hasFocus() || hover) {
-            QColor bg(on ? (kind_ == Child ? "#103031" : "#142434") : "#18191C");
-            p.setBrush(hover ? bg.lighter(135) : bg);
-            p.setPen(hasFocus() ? QColor("#FFFFFF") : !on ? QColor("#383A40") :
-                     kind_ == Child ? color_ : QColor("#307ED0"));
-            const int radius = kind_ == Child ? 12 : 5;
-            p.drawRoundedRect(rect().adjusted(1,1,-1,-1),radius,radius);
+        const bool child = kind_ == Child;
+        const bool main = kind_ == Main;
+        const bool heat = kind_ == Warmup;
+        if (main || child) {
+            p.setBrush(QColor(!available ? "#1B1F27" : child ? (on ? "#D6E0DD" : "#2A313B")
+                                                           : (on ? "#BDC6D4" : "#232731")));
         }
+        p.setPen(hasFocus() ? QPen(QColor("#FFFFFF"), 1.5) :
+                 QPen(QColor(255,255,255, main || child ? (on ? 90 : 16) : 0)));
+        p.drawRoundedRect(QRectF(rect()).adjusted(.8,.8,-.8,-.8), 8, 8);
+        if (!isEnabled()) p.setOpacity(available ? .72 : .45);
         const int mid = height()/2;
-        p.setPen(Qt::NoPen);
-        if (kind_ != Warmup) {
-            if (on) {
-                QColor glow = color_;
-                glow.setAlpha(55);
-                p.setBrush(glow);
-                p.drawEllipse(QPoint(13,mid),7,7);
-            }
-            p.setBrush(on ? color_ : QColor("#565C66"));
-            p.drawEllipse(QPoint(13,mid),4,4);
-        }
-        if (kind_ == Master || kind_ == Warmup) {
-            const int x = kind_ == Master ? width()-36 : 4;
-            p.setBrush(on ? color_ : QColor("#3A3E44"));
-            p.drawRoundedRect(x,mid-8,32,16,8,8);
-            p.setBrush(QColor(on ? "#FFFFFF" : "#AAAAAA"));
-            p.drawEllipse(QPoint(x+(on ? 24 : 8),mid),6,6);
-        }
+        const bool master = kind_ == Master;
+        const int trackWidth = master ? 34 : 28;
+        const int x = heat ? 5 : width()-trackWidth-(master ? 2 : 9);
+        CapsuleSwitchStyle::drawTrack(p, QRectF(x,mid-(master ? 9.5 : 8),trackWidth,master ? 19 : 16),
+                                      isChecked(), !heat);
         QFont face = font();
-        face.setPixelSize(12);
-        face.setBold(kind_ != Warmup);
+        face.setPixelSize(main ? 13 : 12);
+        face.setBold(true);
         p.setFont(face);
-        p.setPen(QColor(on ? "#F3F8FF" : "#A0A6AF"));
-        const int x = kind_ == Warmup ? 42 : 23;
-        p.drawText(QRect(x,0,width()-x,kind_ == Main ? 22 : height()),Qt::AlignVCenter,text());
-        if (kind_ == Main) {
+        p.setPen(QColor(!on ? "#A6B0BF" : main ? "#151921" : master ? "#131D1B" : "#141C1A"));
+        const int left = heat ? 39 : master ? 2 : 9;
+        p.drawText(QRect(left,0,width()-left,main ? 26 : height()), Qt::AlignVCenter,text());
+        if (main) {
+            p.setFont(QFont("Consolas"));
+            face = p.font();
             face.setPixelSize(10);
-            face.setBold(false);
             p.setFont(face);
-            p.setPen(QColor(on ? "#A6C8E8" : "#858A91"));
-            p.drawText(QRect(x,19,width()-x,16),Qt::AlignVCenter,pin_);
+            p.setPen(QColor(on ? "#4A5466" : "#8992A3"));
+            p.drawText(QRect(left,22,width()-left,16),Qt::AlignVCenter,pin_);
         }
+    }
+};
+
+class WarmupRow final : public QFrame
+{
+public:
+    WarmupRow(QAbstractButton *button, QLineEdit *editor) : warmup(button), seconds(editor) {}
+private:
+    QAbstractButton *warmup;
+    QLineEdit *seconds;
+    bool armed = false;
+
+    bool allowed(QMouseEvent *event) const
+    {
+        const QPoint pos = event->position().toPoint();
+        return event->button()==Qt::LeftButton && warmup->isEnabled() && rect().contains(pos)
+            && !warmup->geometry().contains(pos) && !seconds->geometry().contains(pos);
+    }
+    void mousePressEvent(QMouseEvent *event) override { armed = allowed(event); }
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        const bool activate = armed && allowed(event);
+        armed = false;
+        if (activate && warmup->isEnabled()) warmup->click();
+    }
+    void changeEvent(QEvent *event) override
+    {
+        if (event->type()==QEvent::EnabledChange) armed = false;
+        QFrame::changeEvent(event);
     }
 };
 
@@ -123,11 +140,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
 {
     setObjectName("fpgaLeftPanel");
     setFixedWidth(256);
-    setStyleSheet("QGroupBox{padding:5px;margin-top:12px;} QPushButton{padding:4px;} "
-                  "QPushButton#btnStart:enabled,QPushButton[connState=connected]{background:#009999;color:white;}"
-                  "QPushButton#btnStart,QPushButton#btnStop,QPushButton#btnOfflineCheck{min-height:24px;} "
-                  "QPushButton#btnStop:enabled{background:#D13438;color:white;}"
-                  "QGroupBox#grpFpgaLog{margin-top:10px;padding:12px 0px 0px 0px;}  QLabel#lblRunAlert,QLabel#lblFormError{color:#FF7B72;}");
+    setStyleSheet("QLabel#lblRunAlert,QLabel#lblFormError{color:#FF7B72;}");
     ControlConfig c = ControlConfig::makeDefault();
     QString loadError;
     try
@@ -161,6 +174,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     stack->setSpacing(5);
     auto group = [&](QString title) {
         auto g = new QGroupBox(title);
+        g->setProperty("graphiteCard", true);
         stack->addWidget(g);
         auto layout = new QVBoxLayout(g);
         layout->setSpacing(4);
@@ -169,18 +183,23 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     auto conn = group("连接");
     auto row = new QHBoxLayout;
     conn->addLayout(row);
-    row->addWidget(new QLabel("串口"));
+    conn->parentWidget()->setObjectName("grpFpgaConnect");
+    conn->parentWidget()->setFixedHeight(70);
+    row->setSpacing(6);
     portCombo = new PortComboBox(std::move(enumerate));
     port = portCombo->lineEdit();
     port->setText(QString::fromStdString(c.port));
     row->addWidget(portCombo, 1);
     link = button("btnConnect", "未连接");
     link->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
-    conn->addWidget(link);
+    portCombo->setFixedHeight(30);
+    link->setFixedSize(92,30);
+    row->addWidget(link);
     savedConfig = c;
     savedConfig.port = normalizeComPort(c.port);
     canSaveBuzzer = !savedConfig.port.empty() && loadError.isEmpty() && !migration.requiresConfirm && !migration.backupFailed;
     buzzer = named(new QCheckBox("蜂鸣器仅故障/急停报警"), "checkBuzzerAlertOnly");
+    CapsuleSwitchStyle::install(buzzer);
     buzzer->setChecked(c.buzzerAlertOnly);
     buzzer->setToolTip("运行中停止、断开、关窗、保护停机及板端故障或拒帧仍会鸣响");
     bridge.controller.setBuzzerAlertOnly(c.buzzerAlertOnly);
@@ -210,6 +229,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     run->addLayout(actions);
     start = button("btnStart", "开始运行", "run");
     stop = button("btnStop", "停止运行", "stop");
+    stop->setProperty("runActive", false);
     offline = button("btnOfflineCheck", "离线检查");
     actions->setSpacing(6);
     actions->addWidget(start,1);
@@ -262,7 +282,9 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     auto settings = new QWidget;
     auto form = new QVBoxLayout(settings);
     form->setContentsMargins(0, 0, 0, 0);
+    motor->setProperty("graphiteCard", true);
     outputs = new QGroupBox("输出开关与预热");
+    outputs->setProperty("graphiteCard", true);
     auto grid = new QGridLayout(outputs);
     grid->setContentsMargins(6,6,6,6);
     grid->setSpacing(6);
@@ -276,42 +298,40 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         return control;
     };
     const auto sw = c.switches;
-    daq = add("checkDaq",new Switch("DAQ",Switch::Main,QColor("#FFA657"),"J3-21"),sw.daq);
-    motorOn = add("checkMotor",new Switch("Motor1",Switch::Main,QColor("#58A6FF"),"J3-17"),sw.motor);
+    daq = add("checkDaq",new Switch("DAQ",Switch::Main,"J3-21"),sw.daq);
+    motorOn = add("checkMotor",new Switch("Motor1",Switch::Main,"J3-17"),sw.motor);
     grid->addWidget(daq,0,0);
     grid->addWidget(motorOn,0,1);
-    auto lasers = new QFrame;
-    lasers->setStyleSheet("QFrame{background:#101E24;border:1px solid #23525A;border-radius:6px;}");
-    auto pair = new QGridLayout(lasers);
-    pair->setContentsMargins(6,1,6,5);
-    pair->setHorizontalSpacing(6);
-    pair->setVerticalSpacing(3);
-    laser = add("checkLaser",new Switch("激光器总控",Switch::Master,QColor("#009E92")),sw.laser);
-    laser1 = add("checkLaser1",new Switch("Laser 1",Switch::Child,QColor("#00D4B2"),{},laser),sw.laser1);
-    laser2 = add("checkLaser2",new Switch("Laser 2",Switch::Child,QColor("#56D364"),{},laser),sw.laser2);
-    pair->addWidget(laser,0,0,1,2);
-    auto divider = new QFrame;
-    divider->setFixedHeight(1);
-    divider->setStyleSheet("background:#315055;border:none;");
-    pair->addWidget(divider,1,0,1,2);
-    pair->addWidget(laser1,2,0);
-    pair->addWidget(laser2,2,1);
+    auto lasers = named(new QFrame, "LaserMasterPlate");
     grid->addWidget(lasers,1,0,1,2);
-    auto heat = named(new QFrame,"warmupRow");
-    heat->setStyleSheet("QFrame#warmupRow{background:#18191C;border:1px solid #383A40;border-radius:5px;}");
-    auto heatRow = new QHBoxLayout(heat);
-    heatRow->setContentsMargins(2,0,6,0);
-    heatRow->setSpacing(4);
-    grid->addWidget(heat,2,0,1,2);
-    warmup = add("checkWarmup",new Switch("激光预热",Switch::Warmup,QColor("#0078D4")),c.warmup.enabled);
-    heatRow->addWidget(warmup,1);
+    auto pair = new QGridLayout(lasers);
+    pair->setContentsMargins(7,2,7,7);
+    pair->setSpacing(5);
+    pair->setColumnStretch(0,1);
+    pair->setColumnStretch(1,1);
+    laser = add("checkLaser",new Switch("激光器总控",Switch::Master),sw.laser);
+    laser1 = add("checkLaser1",new Switch("Laser 1",Switch::Child,{},laser),sw.laser1);
+    laser2 = add("checkLaser2",new Switch("Laser 2",Switch::Child,{},laser),sw.laser2);
+    pair->addWidget(laser,0,0,1,2);
+    pair->addWidget(laser1,1,0);
+    pair->addWidget(laser2,1,1);
+    warmup = add("checkWarmup",new Switch("激光预热",Switch::Warmup,{},laser),c.warmup.enabled);
     lastSeconds = c.warmup.seconds;
     seconds = named(new QLineEdit(QString::number(lastSeconds, 'g', QLocale::FloatingPointShortest)), "editWarmupSeconds");
-    seconds->setFixedWidth(60);
+    seconds->setFixedSize(56,24);
     seconds->setAlignment(Qt::AlignCenter);
     seconds->setAccessibleName("预热时间 (s)");
+    auto heat = named(new WarmupRow(warmup,seconds),"warmupRow");
+    auto heatRow = new QHBoxLayout(heat);
+    heatRow->setContentsMargins(2,1,6,1);
+    heatRow->setSpacing(4);
+    pair->addWidget(heat,2,0,1,2);
+    heatRow->addWidget(warmup,1);
     heatRow->addWidget(seconds);
-    heatRow->addWidget(new QLabel("s"));
+    auto unit = named(new QLabel("s"),"warmupUnit");
+    unit->setAttribute(Qt::WA_TransparentForMouseEvents);
+    heatRow->addWidget(unit);
+    syncOutputStyle();
     connect(seconds, &QLineEdit::textChanged, this, edited);
     form->addWidget(outputs);
     form->addWidget(motor);
@@ -340,7 +360,7 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
     right->setContentsMargins(4,4,4,4);
     right->setSizeConstraint(QLayout::SetNoConstraint);
     tabs = named(new QTabWidget, "displayTabs");
-    tabs->setStyleSheet("QTabBar::tab {min-width:76px;padding:7px 10px;}");
+    tabs->tabBar()->setDrawBase(false);
     right->addWidget(tabs, 1);
     auto page = new QWidget;
     auto v = new QVBoxLayout(page);
@@ -557,6 +577,7 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
     warmup->setEnabled(c.waitsForLaser());
     bool waiting = c.waitsForLaser() && warmup->isChecked();
     seconds->setEnabled(waiting);
+    syncOutputStyle();
     c.motor.stepsPerCycle = motor->steps->text().toUInt();
     table->mirror(c);
     try
@@ -635,6 +656,25 @@ void FpgaControlWorkspace::evaluate(bool save, bool run)
     }
     parameters();
 }
+void FpgaControlWorkspace::syncOutputStyle()
+{
+    auto plate = laser->parentWidget();
+    auto row = warmup->parentWidget();
+    const bool master = laser->isChecked();
+    const int level = !master ? 0 : warmup->isChecked() ? 2 : 1;
+    if (row->property("level").isValid() && row->property("level").toInt() == level) return;
+    plate->setProperty("active",master);
+    row->setProperty("level",level);
+    for (auto widget : {plate,row,static_cast<QWidget *>(seconds),row->findChild<QWidget *>("warmupUnit")}) {
+        widget->style()->unpolish(widget);
+        widget->style()->polish(widget);
+        widget->update();
+    }
+    laser1->update();
+    laser2->update();
+    warmup->update();
+}
+
 void FpgaControlWorkspace::refresh()
 {
     if (revision == bridge.controller.currentRevision())
@@ -662,6 +702,7 @@ void FpgaControlWorkspace::refresh()
         : QString("需同一连接下已确认停止的电机步数"));
     table->setEnabled(!locked);
     outputs->setEnabled(!locked);
+    syncOutputStyle();
     buzzer->setEnabled(d || idle || st == S::Running);
     if (buzzerRevision != s.buzzerRevision)
     {
@@ -676,6 +717,13 @@ void FpgaControlWorkspace::refresh()
     link->style()->polish(link);
     start->setEnabled(idle && !migration.requiresConfirm && !migration.backupFailed);
     offline->setEnabled(!locked);
+    const bool runActive = st == S::Starting || st == S::Running || st == S::Stopping || uncertain;
+    if (!stop->property("runActive").isValid() || stop->property("runActive").toBool() != runActive) {
+        stop->setProperty("runActive",runActive);
+        stop->style()->unpolish(stop);
+        stop->style()->polish(stop);
+        stop->update();
+    }
     stop->setEnabled(st != S::Stopping);
     reset->setVisible(uncertain);
     alert->setVisible(uncertain || s.takeover);

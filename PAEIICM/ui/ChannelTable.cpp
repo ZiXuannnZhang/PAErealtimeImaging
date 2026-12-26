@@ -111,9 +111,11 @@ void ChannelTable::mirror(const ControlConfig &c)
         bool active = c.channelActive(channelForRow(r));
         if (mode_ == Mode::Integrated) {
             auto &lines = labels_[r];
-            lines[0]->setStyleSheet(active ? "color:#58A6FF;font-weight:bold;" : "color:#AAAAAA;");
+            lines[0]->setStyleSheet(dark_ ? (active ? "color:#6CAEFF;font-weight:bold;" : "color:#8E97A8;") :
+                                    active ? "color:#58A6FF;font-weight:bold;" : "color:#AAAAAA;");
             lines[2]->setText(active ? "已启用" : "已关闭");
-            lines[2]->setStyleSheet(active ? "color:#56D364;" : "color:#AAAAAA;");
+            lines[2]->setStyleSheet(dark_ ? (active ? "color:#52D67B;" : "color:#8E97A8;") :
+                                    active ? "color:#56D364;" : "color:#AAAAAA;");
             const auto description = lines[0]->text()+" "+lines[1]->text()+" "+lines[2]->text();
             item(r,0)->setData(Qt::AccessibleTextRole, description);
             cellWidget(r,0)->setAccessibleName(description);
@@ -194,7 +196,13 @@ void ChannelTable::setDarkTheme(bool dark)
 {
     dark_ = dark;
     if (mode_ == Mode::Integrated) {
-        setStyleSheet("QTableWidget{background:#1E1E1E;alternate-background-color:#252526;gridline-color:#3C3C3C;}"
+        setStyleSheet(dark_ ?
+                      "QTableWidget{background:#14171C;alternate-background-color:#16191F;gridline-color:#252A33;border:1px solid #2D333F;border-radius:8px;}"
+                      "QHeaderView::section{background:#181B21;color:#9AA3B2;padding:5px 1px;font:12px 'Microsoft YaHei UI';border:none;}"
+                      "QLabel,QLineEdit{background:transparent;color:#EDF0F5;font-size:12px;}"
+                      "QLineEdit{font-family:Consolas;padding:0;border:1px solid transparent;border-radius:0;}"
+                      "QLineEdit:focus{border-color:#6CAEFF;} QLineEdit:disabled{color:#6E7787;}" :
+                      "QTableWidget{background:#1E1E1E;alternate-background-color:#252526;gridline-color:#3C3C3C;}"
                       "QHeaderView::section{background:#2A2A2A;color:#ddd;padding:5px 1px;font:12px 'Microsoft YaHei';}"
                       "QLabel,QLineEdit{background:transparent;color:#ddd;font-size:12px;}"
                       "QLineEdit{padding:0;border:1px solid transparent;border-radius:0;}"
