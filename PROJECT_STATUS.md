@@ -1,5 +1,22 @@
 # PAERealtimeImaging 当前项目状态
 
+## 2026-12-26：前端精修 R2（本地提交，暂不更新正式构建）
+
+- **分支与基线**：开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，基于 `v1.1.0`（`135c2f4347b92249a7eb6481e80f2e975a06974e`），R2 源码与测试提交为 `37288c5596930e6901346ba50e008f0d2375d222`；仅本地提交、未推送，`release/v1.1.0` / `v1.1.0` / `origin/main` 保持不变，正式构建目录 `build/mingw_debug/bin` 暂不更新。
+- **改动范围（5 个产品文件 + 1 个集成测试，不涉及版本/INI/构建/核心状态机）**：
+  - **预热行四阶态（`FpgaControlWorkspace.cpp`、`styles.qss`）**：按逻辑门控 `waits = master && (daq || motorOn)` 扩展至 `level 0–3`（含 `isValid()` 缓存校验），新增 `level="3"` 无目标禁用态（`#5B6866` 底色、滑轨 `0.55` 局部透明度、标题满不透明 `#D5DEDC`、秒数槽 `#232A31`/`#39434D`/`#8E98A4`、单位 `#B4C0BE`）；运行锁定（`outputs` 禁用）保持 `level="2"` 且 `buzzer` 独立可用。
+  - **时序预览三行紧凑通道列（`PAEIICM/ui/TimingChart.cpp`）**：仅 `Mode::Integrated` 收窄标签列至 `left=98`（绘图区精确 `+51px`），通道名（`#6CAEFF` 柔和蓝）/ 针脚（`Consolas`）/ 极性或电机方向三行居中绘制，使用独立局部字体不污染 `B` 标尺与悬停徽标，横轴刻度 `std::clamp` 防止左侵 `"时间 μs"`；`Mode::Standalone` 保持 `left=149` 原两行布局零回归。
+  - **单电机反色滑块（`PAEIICM/ui/MotorParamPanel.cpp`）**：`DirectionCapsuleSwitch` 选中滑块改为低饱和反色银灰 `#BDC6D4` + 深炭粗字 `#151921`，禁用态不透明度 `0.48`，交互不变。
+  - **开始监听蓝色常态（`styles.qss`）**：`QPushButton#btnStartListen:enabled` 迁入主动作蓝，保留 `[state="stopping"]:enabled` 珊瑚红、`:disabled` `#22262F` 及 `btnConnect[connState="connected"]:enabled` 绿色。
+  - **左右两栏响应式布局与日志不压缩（`FpgaControlWorkspace.cpp`、`MainWindow.cpp`）**：左栏顶区固定「连接」+「运行」（含急停），`控制日志` 迁入 `paramScroll` 底部并设 `stretch(1)`；两张日志卡均垂直 `QSizePolicy::Fixed` + `112px` 文本框（全高度稳定 `189px` 绝不压缩）；`ParameterScrollArea` 与 `AcquisitionScrollArea` 视口变宽/变窄改边距后立即 `activate()` 严守 `244px` 卡宽；采集栏 `918px`、控制栏 `853px` 各自独立溢出，大/中屏双日志顶底差 `0px`，`1280×768` 默认顶视完整可见输出开关与单电机整卡且滚底可点击蜂鸣器、无效输入自动滚回错误行。
+- **离线验证与独立复核（隔离构建 `build/r2-mingw_debug`，证据目录 `build/r2-review/`）**：
+  - `build/tests` 串行 **74/74 PASS**（191.23 s）；
+  - `build/r2-mingw_debug` 100%（`DPR=1`）串行 **57/57 PASS**（339.68 s，含 `fpga_mainwindow_integration_test` `V1–V12` 与 27 张截图）；
+  - `build/r2-mingw_debug` 125%（`DPR=1.25`）`fpga_mainwindow_integration_test` **V1–V12 PASS**（26.90 s，27 张截图）；
+  - `PAEIICM` 独立端新源码重建 `PAEIICM_v_1_1_0.exe`，`paf8_core_tests` 与浅色 `--test-ui`（T01–T10）均返回 `0`；
+  - 独立复核全量代码、日志与 100%/125% 双轮截图通过（PASS）。
+- **实机验证与边界**：用户已运行 `build/r2-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 完成实机界面与交互目视检查并通过；物理电机与物理激光器带载测试仍待后续实机执行；正式构建目录 `build/mingw_debug/bin` 本轮暂不更新。
+
 ## 2026-12-26：v1.1.0 发布（前端视觉优化、目录精简与单源版本升级）
 
 - **分支与版本**：`release/v1.1.0`（同步 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号由 `MC_410T_MultiCard/delivery/CMakeLists.txt` 升至 `1.1.0`，派生 `PAimageReceiverDiagnostics_v_1_1_0.exe` 与标题 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。

@@ -1,5 +1,17 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
+## 当前本地开发接力：前端精修 R2（2026-12-26，UTC+8）
+
+当前工作分支：`codex/fpga-ui-layout-polish-20261221-212645`（在已发布 `v1.1.0` `135c2f4` 之上本地推进，R2 源码与测试提交 `37288c5`，未推送、未推进 `release/v1.1.0` 或 `origin/main`）。
+
+1. **已完成范围与本地运行入口**：
+   - 本轮仅修改 5 个前端产品文件（`FpgaControlWorkspace.cpp`、`MainWindow.cpp`、`styles.qss`、`TimingChart.cpp`、`MotorParamPanel.cpp`）与 1 个集成测试（`fpga_mainwindow_integration.inc`），未改版本号、默认 INI、构建脚本或采集/成像/保存核心状态机。
+   - 已在隔离目录 `MC_410T_MultiCard/delivery/build/r2-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 完成独立构建、双轮 100%/125% 自动化验收与本机实机运行目视确认（通过）。
+   - **正式构建目录 `build/mingw_debug/bin` 本轮有意保持未更新**（仍为 `135c2f4` `v1.1.0` 产物及现用实机配置/日志），待后续开发节点统一重建与打包。
+2. **当前剩余边界与下一步**：
+   - 待实机带载验证：物理电机带载转向/复位与物理 Laser 1 / Laser 2 带载联调仍待后续实机执行；
+   - 后续开发直接基于当前分支最新提交继续推进，详见 [PROJECT_STATUS.md](PROJECT_STATUS.md)。
+
 ## 当前发布接力：release/v1.1.0（2026-12-26，UTC+8）
 
 发布分支：`release/v1.1.0`（开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，标签 `v1.1.0`）。在 `MC_410T_MultiCard/delivery` 执行 `cmd /c build_mingw_debug.cmd` 生成主程序 `build/mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe`（`POST_BUILD` 自动清理遗留无版本号可执行文件），窗口标题为 `光声内窥实时成像系统 v1.1.0-<7位SHA>`。

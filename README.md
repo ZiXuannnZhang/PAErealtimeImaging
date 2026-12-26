@@ -1,5 +1,17 @@
 # PAERealtimeImaging
 
+## 本地开发进展：前端精修 R2（2026-12-26，UTC+8）
+
+当前工作分支 `codex/fpga-ui-layout-polish-20261221-212645` 在 `v1.1.0`（`135c2f4`）之上本地提交了前端精修 R2（源码与测试提交 `37288c5`，未推送、暂未更新正式构建目录 `build/mingw_debug/bin`，版本号保持 `v1.1.0`，`release/v1.1.0` 与 `origin/main` 均未推进）：
+
+- **五项前端精修**：
+  1. `06-disabled` 预热行四阶态区分（`level="3"` 无目标禁用态 `#5B6866` 底色、滑轨局部 `0.55` 透明度、标题满不透明 `#D5DEDC`、运行锁定保留 `level="2"` 且蜂鸣器独立可用）；
+  2. 「时序预览」集成态左侧通道栏三行居中紧凑排布（仅 `Mode::Integrated` 收窄至 `98px`，绘图区增宽 `51px`，通道名统一柔和蓝 `#6CAEFF`，横轴刻度防左侵 `"时间 μs"`，`Mode::Standalone` 零回归）；
+  3. 「单电机」顺/逆时针滑块改为低饱和反色银灰（`#BDC6D4` / `#151921`，禁用 `0.48` 透明度）；
+  4. 「开始监听」常态按钮由绿改为主动作蓝（停止中保持珊瑚红、禁用态 `#22262F`、「已连接」保持绿色）；
+  5. 左右控制与采集交互区跨高度响应式布局重构（左栏顶部固定「连接」+「运行」含急停，`控制日志` 移入 `paramScroll` 底部并设 `stretch(1)`，两张日志卡垂直固定尺寸绝不压缩，两栏各自按内容独立溢出并在大/中屏底对齐）。
+- **验证与状态**：独立构建目录 `build/r2-mingw_debug` 已完成全套离线回归（`build/tests` 74/74、`r2-mingw_debug` 100% 57/57、125% `V1–V12`、`PAEIICM` 独立端核心及浅色 `--test-ui` 全通过）与本机运行目视检查（通过）。详见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [HANDOFF.md](HANDOFF.md)。
+
 ## 发布分支：release/v1.1.0（2026-12-26，UTC+8）
 
 分支：`release/v1.1.0`（同步推进开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，打标签 `v1.1.0`，暂不推进 `origin/main`）。单源版本号升级至 **`v1.1.0`**（主程序 `PAimageReceiverDiagnostics_v_1_1_0.exe`、标题栏 `光声内窥实时成像系统 v1.1.0-<7位SHA>`，配置文件 `PAimageReceiverDiagnostics.ini` 与 `%LOCALAPPDATA%\PAEIICM\config.json` 保持无版本号继承）。
