@@ -501,6 +501,34 @@ static void scanAutomaticReturn() {
     wait(State::ConnectedIdle);
     check(count(0x23)==1 && !count(0x22),"A4 operator cancelled STOP continuation");
 
+    begin(0);
+    bind();
+    fw->advance(plan.edge(0,2)+plan.pulses[0].width);
+    fw->delayNext(0x23,200);
+    event(Kind::CountBoundary);
+    flush();
+    check(ctl.snapshot().state==State::Stopping && panel.cancelPendingStop && panel.stop->isEnabled(),
+          "A4 pending automatic STOP armed before Uncertain");
+    fw->offline=true;
+    {
+        QElapsedTimer waitUncertain;
+        waitUncertain.start();
+        while (ctl.snapshot().state!=State::Uncertain && waitUncertain.elapsed()<5000)
+            QThread::msleep(5);
+    }
+    check(ctl.snapshot().state==State::Uncertain && panel.cancelPendingStop && panel.stop->isEnabled(),
+          "A4 Uncertain reached before pollFpga cleared cancelPendingStop");
+    fw->offline=false;
+    const auto stopBefore=count(0x23);
+    panel.stop->click();
+    wait(State::Disconnected);
+    check(count(0x23)==stopBefore+1 && !count(0x22) && !panel.cancelPendingStop &&
+          ctl.snapshot().message.find("STOP 已确认 IDLE")!=std::string::npos,
+          "A4 single stop click recovers Uncertain without automatic reverse");
+    check(ctl.connectAsync("COM7"),"A4 reconnect after Uncertain recovery");
+    wait(State::ConnectedIdle);
+    std::cout<<"A4 PASS Uncertain recovery on single stop click while cancelPendingStop armed\n";
+
     for(bool pending:{false,true}) {
         begin(8);
         bind();

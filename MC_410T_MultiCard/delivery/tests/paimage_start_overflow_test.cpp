@@ -95,7 +95,7 @@ int main(){
             require(result==4,"overflow datagram send failed");++sent;
         }
         waitFor(state,"START Fence overflow and drain",[&state,&receiver,sent]{
-            return state.overflow>0&&state.failedDiscard>0&&receiver->ingress()>=std::uint64_t(sent);
+            return state.overflow>0&&state.failedDiscard>=sent&&receiver->ingress()>=std::uint64_t(sent);
         });
         const bool complete=receiver->completeStart(true);
         int overflow=0,failedDiscard=0,released=0,cardFrames=0,syncFrames=0;

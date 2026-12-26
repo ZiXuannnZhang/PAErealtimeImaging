@@ -454,12 +454,13 @@ FpgaControlWorkspace::FpgaControlWorkspace(QString configPath, std::shared_ptr<S
         const bool alreadyStopping = cancelPendingStop;
         if (cancelReturn) cancelReturn("人工 STOP");
         if (beforeCommand) beforeCommand();
-        // STOP was already accepted. The worker may even have confirmed IDLE during this click.
-        if (alreadyStopping) {
+        const auto st = bridge.controller.snapshot().state;
+        // Skip redundant STOP only if the automatic STOP is still in flight or already confirmed IDLE.
+        if (alreadyStopping && (st == S::Stopping || st == S::ConnectedIdle)) {
             refresh();
             return;
         }
-        bool direct = bridge.controller.snapshot().state == S::Disconnected;
+        bool direct = st == S::Disconnected;
         const auto name = resolvedPort();
         if ((direct && name.empty()) || !bridge.controller.stopRun(direct ? I::DirectUnconnected : I::KeepConnected, name))
             record("请输入串口，未发送 STOP");

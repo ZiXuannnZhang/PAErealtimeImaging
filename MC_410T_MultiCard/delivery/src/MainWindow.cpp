@@ -6942,10 +6942,10 @@ void MainWindow::queueAutoReturnEvent(NetworkController *source, const paimage::
         if (s.returning || s.takeover || !s.startSentAt.time_since_epoch().count() || s.runOrigin > at ||
             (s.state != paf8::ControllerState::Running && s.state != paf8::ControllerState::Starting)) return;
     }
-    QMetaObject::invokeMethod(this,[this,source,kind,epoch,toggle,round,at] {
+    QMetaObject::invokeMethod(this,[this,source = QPointer<NetworkController>(source),kind,epoch,toggle,round,at] {
         auto &a = m_autoReturn;
         if (epoch != m_returnEpoch || !a.run || a.reverseRun) return;
-        if (!source || source != m_netController || !round.valid() ||
+        if (!source || source.data() != m_netController || !round.valid() ||
             acquisitionSample().first != round.measurementSession) {
             logAutoReturn("跳过：来源或测量会话不匹配");
             return;
