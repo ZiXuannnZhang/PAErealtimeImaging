@@ -1,6 +1,15 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
-## 当前本地开发接力：前端精修 R2（2026-12-26，UTC+8）
+## 当前交接（2026-12-26）自动复位与仅 CLK 预热
+
+源码与回归提交 `964eb6e` 基于 `70ef1ac`。运行候选使用 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 和同目录配套运行库。正式 `build/mingw_debug/bin` 未更新。离线证据见 `MC_410T_MultiCard/delivery/build/auto-return-evidence`。
+
+- 仅超时分圈的有限运行等待本圈边界和可信 DONE，不发 STOP。计数边界只用边界后发起的同次 STATUS 判别剩余 DAQ 周期。连续运行按有效边界停机。仅本次自动 STOP 经 IDLE 确认后允许反向。人工停止、断开、新启动、停测、停听或关窗先取消。关闭再开启不追溯。
+- 日志中的「已提交」表示已交控制器预检，「已启动」表示收到反向 START ACK。只退实发 STEP 余额。自动开关不持久化，纯电机保留手动入口。
+- 双端旧参数校验失败时先修正并离线检查，期间蜂鸣器也不覆盖配置。双激光按编译周期对齐，0.1 / 25.1 ms 样例预热 5 s 后 B 为 5.050 s。
+- 待实机用示波器同步检查 J3-9、J3-13 的 CLK，J3-11、J3-15 的 Q 及 J3-21 的 DAQ。用光电探测确认预热无出光、正式首脉冲稳定和 1、2 交替。联合采集卡带载核验两种分圈模式的回位行程、速度与中途人工停止响应。
+
+## 历史交接：前端精修 R2（2026-12-26，UTC+8）
 
 当前工作分支：`codex/fpga-ui-layout-polish-20261221-212645`（在已发布 `v1.1.0` `135c2f4` 之上本地推进，R2 源码与测试提交 `37288c5`，未推送、未推进 `release/v1.1.0` 或 `origin/main`）。
 
