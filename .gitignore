@@ -7,11 +7,9 @@ MC_410T_MultiCard/delivery/build/
 # ogprog 线性实例参考源码整体不入库（含构建产物与编译版前端）
 ogprog/
 
-# 交付包与模拟发送器的可执行产物（源码与文档入库，bin 不入库）
+# 交付包的可执行产物（源码与文档入库，bin 不入库）
 PALiveImaging/delivery/bin/
 PALiveImaging/delivery/build/
-PALiveImagingSimSender/bin/
-PALiveImagingSimSender/build/
 PALiveImaging/delivery/libs/imaging/*.dll
 PALiveImaging/delivery/.vscode/
 
@@ -26,7 +24,6 @@ _tools/
 # 本地迁移归档与从迁移包复制的部署库
 _migration_pack/*.bundle
 MC_410T_MultiCard/delivery/third_party/ring_recon_cuda_prebuilt/
-PALiveImagingSimSender/build_oldpath_*/
 .harness_probe.txt
 
 # 下载缓存与日志
