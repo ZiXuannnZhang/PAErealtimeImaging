@@ -356,17 +356,12 @@ void CommonRoundTracker::resolve(Lane &lane, Time now, Time period, bool force, 
         const auto old=slots_.find(p);
         const auto source=timing ? timing(f) : Timing{};
         const auto prior=old==slots_.end()?Timing{}:old->second.source;
-        const bool conflict=source.run && prior.run && !(*source.run==*prior.run);
-        if (conflict && lane.held.size()>1 && timing(lane.held[1]).run==prior.run &&
-            diffTriggerSeq(lane.held[1]->trigger,f->trigger)==1) {
-            // Isolated START identity surrounded by the original operation.
-            // Do not let an unassignable frame block the healthy suffix.
-            lane.deadlines.erase(f.get());
-            lane.rawDeadlines.erase(f.get());
-            lane.held.pop_front();
-            out({f,-1,false,0,"run_conflict"});
-            continue;
-        }
+        // Coincident first packets on a proven unit step identify the
+        // same physical pulse even if START changes while callbacks run.
+        // This exception is raw-only. validateRun still denies imaging.
+        const bool coincident=anchored && delta==1 && old!=slots_.end() &&
+            old->second.first==f->first && prior.period && f->first-lane.first==prior.period;
+        const bool conflict=!coincident && source.run && prior.run && !(*source.run==*prior.run);
         const auto late=old==slots_.end()?0:f->first-old->second.first;
         // Cap at 90% of a 200 Hz step. Slow source clocks must not hide
         // even the shortest supported transition behind a large tolerance.
