@@ -99,9 +99,24 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
             require(active.configuredLogicalTriggersPerRound == stagedRoundLength &&
                     active.disableCountBoundary, "next START activates the staged round configuration");
         }
+        // MinGW sleep_until alone may round a 25 ms deadline to the next
+        // 15.6 ms system tick. Pace the actual UDP sender at the requested
+        // rate without changing the receiver clock or any admission bound.
+        struct Timer {
+            HANDLE h=CreateWaitableTimerExW(nullptr,nullptr,0x2,TIMER_ALL_ACCESS);
+            ~Timer(){if(h)CloseHandle(h);}
+        } timer;
         auto schedule=std::chrono::steady_clock::now();
         for(int trigger=0;trigger<triggers;++trigger){
-            auto deadline=schedule+std::chrono::microseconds(trigger*(1000000ll/hz));std::this_thread::sleep_until(deadline);
+            auto deadline=schedule+std::chrono::microseconds(trigger*(1000000ll/hz));
+            const auto remaining=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline-std::chrono::steady_clock::now()).count();
+            if (remaining>0) {
+                LARGE_INTEGER due;due.QuadPart=-std::max<long long>(1,remaining/100);
+                if (timer.h && SetWaitableTimer(timer.h,&due,0,nullptr,nullptr,FALSE))
+                    WaitForSingleObject(timer.h,INFINITE);
+                else std::this_thread::sleep_until(deadline);
+            }
             maxLateMs=std::max(maxLateMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-deadline).count());
             for(int c=0;c<4;++c)for(int offset=0;offset<ns*2;offset+=1440){
                 if(missing&&trigger==30&&c==0&&offset==10*1440)continue;
@@ -110,7 +125,14 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
             }
             QCoreApplication::processEvents();
         }
-        require(until([&]{return rings.load()==(phase+1)*logicalTriggersPerPhase*4-(missing?4:0);}),"source confirmation releases host outputs");
+        if (!until([&]{return rings.load()==(phase+1)*logicalTriggersPerPhase*4-(missing?4:0);})) {
+            if (auto s=controller.sequenceSkewSnapshot())
+                std::cerr<<"phase="<<phase<<" rings="<<rings.load()<<" lateMs="<<maxLateMs
+                         <<" T="<<s->trustedPeriodNs<<" candidates="<<s->sourceCandidates
+                         <<" passed="<<s->directPassedGroups+s->replayedGroups<<" unresolved="<<s->unresolvedFrames
+                         <<" expired="<<s->droppedUnconfirmedTimeoutGroups<<" filtered="<<s->filteredOtherGroups<<"\n";
+            require(false,"source confirmation releases host outputs");
+        }
         if(!missing){
             std::lock_guard<std::mutex> lock(ringIdentityMutex);
             for(int c=0;c<4;++c){

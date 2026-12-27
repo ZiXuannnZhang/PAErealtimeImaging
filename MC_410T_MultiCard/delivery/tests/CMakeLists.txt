@@ -465,6 +465,32 @@ if(WIN32)
     target_compile_definitions(paimage_host_output_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(paimage_host_output_test PRIVATE paimage_socket Qt6::Core)
     add_test(NAME paimage_host_output_test COMMAND paimage_host_output_test)
+    add_executable(sync_admission_replay_test sync_admission_replay_test.cpp
+        ../src/PaimageAcquisition/AutoSaveRoundCoordinator.cpp
+        ../src/RingBlockAssembler.cpp
+        ../src/PaimageAcquisition/HostOutput.cpp
+        ../src/PaimageAcquisition/ScanReport.cpp
+        ../src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
+        ../src/PaimageAcquisition/Backend.cpp
+        ../src/DataProcessor.cpp ../include/DataProcessor.h
+        ../src/FrontendPreprocessor.cpp ../include/FrontendPreprocessor.h ../src/FrontendFilter.cpp ../include/FrontendFilter.h
+        ../src/FileSaver.cpp ../include/FileSaver.h
+        ../src/FramePublisher.cpp ../include/FramePublisher.h)
+    target_include_directories(sync_admission_replay_test PRIVATE ../include)
+    target_compile_definitions(sync_admission_replay_test PRIVATE SYNC_REPLAY_TEST FILESAVER_TEST_SEAM WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(sync_admission_replay_test PRIVATE paimage_socket Qt6::Core psapi)
+    add_test(NAME sync_admission_replay_test COMMAND sync_admission_replay_test)
+    set_tests_properties(sync_admission_replay_test PROPERTIES RUN_SERIAL TRUE)
+    add_test(NAME v4_2_boundary COMMAND sync_admission_replay_test r10)
+    set_tests_properties(v4_2_boundary PROPERTIES RUN_SERIAL TRUE)
+    foreach(case_id r01 r02 r03 r04 r05 r06 r07 r08 r09)
+        add_test(NAME v4_1_${case_id} COMMAND sync_admission_replay_test ${case_id})
+        set_tests_properties(v4_1_${case_id} PROPERTIES RUN_SERIAL TRUE)
+    endforeach()
+    foreach(group limits positions segment edgecases switch sensitivity tail jitter gaps reset scope ledger callback field auto probe)
+        add_test(NAME v4_${group} COMMAND sync_admission_replay_test ${group})
+        set_tests_properties(v4_${group} PROPERTIES RUN_SERIAL TRUE)
+    endforeach()
     add_executable(filesaver_round_boundary_test filesaver_round_boundary_test.cpp
         ../src/PaimageAcquisition/HostOutput.cpp
         ../src/PaimageAcquisition/ScanReport.cpp
@@ -515,7 +541,7 @@ if(WIN32)
         ../src/FramePublisher.cpp ../include/FramePublisher.h)
     target_include_directories(count_boundary_save_binding_test PRIVATE ../include)
     target_compile_definitions(count_boundary_save_binding_test PRIVATE
-        WIN32_LEAN_AND_MEAN NOMINMAX FILESAVER_TEST_SEAM)
+        WIN32_LEAN_AND_MEAN NOMINMAX FILESAVER_TEST_SEAM PAIMAGE_TEMP_SCAN_JOURNAL)
     target_link_libraries(count_boundary_save_binding_test PRIVATE paimage_socket Qt6::Core Qt6::Gui)
     add_test(NAME count_boundary_save_binding_test COMMAND count_boundary_save_binding_test)
     add_executable(paimage_trace_bundle_test paimage_trace_bundle_test.cpp

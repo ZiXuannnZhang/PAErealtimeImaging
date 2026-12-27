@@ -527,6 +527,14 @@ void FileSaver::sealRound(paimage::RoundIdentity identity){
         handleWriteFault(QStringLiteral("轮次封存"));
 }
 
+IsolationPaths isolationPaths(const QString& root, quint64 session, quint64 request, bool segment)
+{
+    const QDir dir(QDir(root).filePath(QStringLiteral("%1/session-%2/request-%3")
+        .arg(segment ? "_segments" : "_unresolved").arg(session).arg(request)));
+    return {dir.absolutePath(),dir.absoluteFilePath(segment ? "segment_manifest.jsonl" : "unresolved_manifest.jsonl"),
+            dir.absoluteFilePath("request.md")};
+}
+
 bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
     if (!group) return false;
     ++m_requestReceived;
@@ -539,6 +547,54 @@ bool FileSaver::consumeTriggerGroup(const TriggerGroupPtr& group) {
     }
 
     const paimage::RoundIdentity identity{group->measurementSession,group->roundGeneration};
+    if (!m_isLateWriter && group->saveForceUnresolved) {
+        const auto root=QString::fromStdString(group->saveUnresolvedRoot);
+        const bool segment=group->saveUnresolvedReason=="sequence_discontinuity";
+        const auto paths=isolationPaths(root,identity.measurementSession,group->saveRequestId,segment);
+        const auto& dir=paths.directory;
+        auto failed=[&] {
+            closeFiles();
+            handleWriteFault(QStringLiteral("未归属帧或清单写入"));
+            return false;
+        };
+        if (root.isEmpty() || !QDir().mkpath(dir)) return failed();
+        QFile manifest(paths.manifest);
+        if (!manifest.open(QIODevice::WriteOnly|QIODevice::Append)) return failed();
+        FileSaver isolated(m_cardId);
+        isolated.m_isLateWriter=true;
+        isolated.setRawAcquisitionEvidence(m_sourceBits,m_sampleIntervalNs,m_writeRawSidecar);
+        isolated.startSaving(dir,1,m_fileSuffix);
+        const bool accepted=isolated.consumeTriggerGroup(group);
+        const bool closed=isolated.closeFiles();
+        const auto a=isolated.generateFileName("A"), b=isolated.generateFileName("B");
+        const auto capture=group->captureId?QString::fromStdString(*group->captureId):QString{};
+        const auto id=QString("%1-%2-%3-%4-%5").arg(capture).arg(group->saveRequestId)
+            .arg(m_cardId+1).arg(group->saveIngressId).arg(group->saveFirstNs);
+        auto valid=[&](const QString &path){
+            return QFileInfo(path).isFile() && QFileInfo(path).size()==2LL*group->sampleCount;
+        };
+        const bool paired=accepted && closed && valid(a) && valid(b);
+        QJsonObject record{{"card",m_cardId+1},{"triggerSeq",group->triggerSeq},
+            {"receiptId",id},{"capture",capture},{"request",qint64(group->saveRequestId)},
+            {"session",qint64(identity.measurementSession)},{"offsetBytes",0},
+            {"complete",group->isComplete},{"paired",paired},
+            {"AConfirmed",valid(a)},{"BConfirmed",valid(b)},
+            {"firstNs",group->saveFirstNs},{"closedNs",group->saveClosedNs},
+            {"firstIngressId",qint64(group->saveIngressId)},{"candidateRound",qint64(group->roundGeneration)},
+            {"reason",QString::fromStdString(group->saveUnresolvedReason)},
+            {"A",valid(a)?QFileInfo(a).fileName():QString{}},{"B",valid(b)?QFileInfo(b).fileName():QString{}}};
+        const auto bytes=QJsonDocument(record).toJson(QJsonDocument::Compact)+'\n';
+        if (manifest.write(bytes)!=bytes.size() || !manifest.flush() || !paired) return failed();
+        if (m_writeAudit) m_writeAudit->firstFragment=id.toStdString();
+        ++m_acceptedCount;
+        ++m_savedCount;
+        if (m_writeAudit) {
+            ++m_writeAudit->totals.confirmed;
+            ++m_writeAudit->totals.unresolved;
+            m_writeAudit->paths={a.toStdString(),b.toStdString()};
+        }
+        return true;
+    }
     if(!m_isLateWriter && group->normalizationApplied && identity.valid() &&
        (group->saveForceLate || (group->saveTailCandidate && (m_currentIdentity!=identity || m_currentGen!=group->sessionGen || !m_fileChannelA || !m_fileChannelB || m_currentSamples!=group->sampleCount || m_currentSourceIPv4!=group->sourceIPv4)) || (m_sealedThrough.valid() && identity<=m_sealedThrough) ||
         (m_currentIdentity.valid() && identity<m_currentIdentity))){

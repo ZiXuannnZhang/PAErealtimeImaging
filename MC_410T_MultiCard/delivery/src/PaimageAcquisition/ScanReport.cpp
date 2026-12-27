@@ -6,6 +6,7 @@
 #define PAIMAGE_GIT_SHA "unknown"
 #endif
 #include <QTextStream>
+#include <QTemporaryDir>
 #include <QJsonArray>
 #include <condition_variable>
 #include <deque>
@@ -19,8 +20,8 @@ static QString safe(QString s) {
     return s.toHtmlEscaped().replace("|","&#124;").replace('\n',' ').replace('\r',' ');
 }
 struct Card {
-    bool sealed=false;
-    quint64 complete=0,official=0,late=0,rejected=0,failed=0;
+    bool sealed=false,saveGap=false,sourceIncomplete=false;
+    quint64 complete=0,official=0,unresolved=0,late=0,rejected=0,failed=0;
     QString files,detail;
 };
 struct Record {
@@ -28,13 +29,17 @@ struct Record {
     QString id=uuid(), header, reason;
     int revision=0;
     bool settled=false,final=false,conflict=false;
-    quint64 visible=0,filtered=0;
+    bool syncReady=true,rawGap=false,imagingGap=false;
+    std::shared_ptr<OutputLedger> output;
+    quint64 visible=0,filtered=0,planned=0,span=0;
     std::vector<Card> cards;
     std::set<quint64> seen;
+    std::set<QString> requestIndexes;
     std::vector<Run> runs;
     std::vector<quint64> starts;
     std::set<Run> plans,ends;
-    QString lastHash;
+    QString lastHash,syncSummary;
+    int syncState=0;
     QJsonObject proof;
     bool durable=false;
     bool published=false;
@@ -51,11 +56,31 @@ struct Record {
         QString text;
         QTextStream o(&text);
         o<<"边界 "<<reason<<"，可见 "<<visible<<"，过滤 "<<filtered<<"，逻辑 "<<visible-filtered<<"\n\n";
+        // A late worker receipt may arrive after the source facts freeze.
+        if (output) {
+            const bool incomplete=imagingGap || output->evicted.load() || output->discarded.load();
+            o<<"同步状态 "<<syncState<<"，本圈未完整 "<<incomplete<<syncSummary;
+        }
+        for (const auto& link:requestIndexes) o<<link<<"\n\n";
+        if (output) {
+            const auto queued=output->queued.load(), consumed=output->consumed.load();
+            const auto evicted=output->evicted.load(), discarded=output->discarded.load();
+            const auto failed=std::any_of(cards.begin(),cards.end(),[](auto &c){
+                return c.failed || c.rejected || c.late || c.unresolved || c.saveGap;
+            });
+            const auto partial=std::any_of(cards.begin(),cards.end(),[](auto &c){return c.sourceIncomplete;});
+            if (planned && span<planned)
+                o<<"部分圈，尚未观察到的计划位置 "<<planned-span<<"（不计为丢包）\n";
+            o<<"同步入队/消费/淘汰/未交付 "<<queued<<"/"<<consumed<<"/"<<evicted<<"/"<<discarded
+             <<"，逐卡接收 "<<(rawGap?"有缺口":partial?"有不完整帧":"已核对")<<"，正式保存 "<<(failed?"未完整":"按启用区间核对")
+             <<"，成像输入 "<<(imagingGap||partial||evicted||discarded||consumed!=queued?"未完整":"已核对")
+             <<"，成像块完成 未确认\n\n";
+        }
         int i=0;
         for (auto& c:cards)
             o<<"卡 "<<++i<<" 完整帧（含起始，截至封卡） "<<c.complete<<"，正式 A/B "<<c.official
              <<"，隔离 "<<c.late<<"，分片拒收 "<<c.rejected<<"，写入未确认 "<<c.failed<<" "
-             <<c.detail<<" "<<c.files<<"\n\n";
+             <<" 未归属 "<<c.unresolved<<" "<<c.detail<<" "<<c.files<<"\n\n";
         return text;
     }
     template<class Sink> void update(Sink& j);
@@ -117,6 +142,8 @@ template<class Sink> void Record::update(Sink& j) {
             write(j,"control",s);
         }
     }
+    if (!syncReady || (output && output->queued.load() >
+        output->consumed.load()+output->evicted.load()+output->discarded.load())) return;
     if (!settled && !reason.isEmpty() && std::all_of(cards.begin(),cards.end(),[](auto& c){return c.sealed;})) {
         settled=true;
         write(j,"capture","## 本圈采集已结算\n\n"+results()+(pending?"等待运行终值":""));
@@ -191,7 +218,10 @@ class Service {
     quint64 submitted=0,consumed=0,rejected=0;
     std::thread thread;
     void work() {
-#ifdef SCAN_CONTROL_TEST
+#if defined(SYNC_REPLAY_TEST) || defined(PAIMAGE_TEMP_SCAN_JOURNAL)
+        QTemporaryDir journalRoot;
+        Journal j(journalRoot.path());
+#elif defined(SCAN_CONTROL_TEST)
         Journal j(QDir::tempPath()+"/diagnostics");
 #else
         Journal j;
@@ -419,6 +449,8 @@ void Source::open(quint64 session,quint64 gen,QString capture,int cards) {
     records[gen]=r;
     r->target=request.resolve?request.resolve(session,gen):manual;
     r->cards.resize(cards);
+    if (!policy.disableCount && policy.logicalTriggers && policy.logicalTriggers<=UINT64_MAX-policy.startupControls)
+        r->planned=policy.logicalTriggers+policy.startupControls;
     r->runs=runs;
     r->starts=starts;
     QTextStream o(&r->header);
@@ -468,6 +500,58 @@ void Source::submitRuns(quint64 gen) {
         ++delivered;
     }
 }
+void Source::updateSyncSummary(quint64 gen,const RoundSyncReport& report) {
+    auto it=records.find(gen);
+    if (it==records.end()) return;
+    QString text;
+    QTextStream o(&text);
+    const auto& s=report.status;
+    o<<"，首次疑点/锁定 ns "<<s.firstSuspicionNs<<"/"<<s.detectedAtNs
+     <<"，周期来源/周期 ns "<<int(s.periodSource)<<"/"<<s.trustedPeriodNs
+     <<"，候选/直通/补发/失步拦截/已证错配/未确认/其他过滤 "
+     <<s.sourceCandidates<<"/"<<s.directPassedGroups<<"/"<<s.replayedGroups<<"/"
+     <<s.blockedConfirmedSkewGroups<<"/"<<s.provenMismatchedGroups<<"/"
+     <<s.droppedUnconfirmedTimeoutGroups<<"/"<<s.filteredOtherGroups
+     <<"，峰值/最长等待 ns "<<s.peakHeldGroups<<"/"<<s.maxReplayDelayNs
+     <<"，最后可靠位置 "<<report.lastReliable<<"，首包至发布最大 ns "<<s.maxFirstToPublishDelayNs
+     <<"，跨度 "<<report.span<<"，起止 ns "<<report.begin<<"/"<<report.end
+     <<"，容量淘汰（含在未确认内） "<<report.capacity;
+    if (s.referenceCard>=0) o<<"，参考卡 "<<s.referenceCard+1;
+    o<<"\n";
+    if (report.tailBlockedByLaterSkew) o<<"尾组因后续失步锁未交付\n";
+    if (report.roundOriginUnknown) o<<"本圈触发序号断裂，起点未知\n";
+    for (auto id:report.crossRoundCandidateIds) {
+        const auto& owned=report.ownedCrossRoundIds;
+        const bool owner=std::find(owned.begin(),owned.end(),id)!=owned.end();
+        o<<"跨圈候选 candidateId="<<id<<(owner?" 归属":" 受影响")<<"\n";
+    }
+    for (const auto& [reason,n]:report.unconfirmedReasons)
+        o<<"未确认原因 "<<QString::fromStdString(reason)<<" "<<n<<"\n";
+    for(auto p:report.evictions) o<<"同步输出淘汰位置 "<<p<<"，帧数 "<<s.cardCount<<"\n";
+    for (int i=0;i<s.cardCount;++i) {
+        o<<"卡 "<<i+1;
+        if(s.referenceCard>=0) o<<" 偏移 "<<(s.cardObserved[i]?QString::number(s.offsetFromReference[i]):QStringLiteral("未观测"));
+        auto seq=report.sequences.find(i);
+        if (seq!=report.sequences.end()) o<<" 首末号 "<<seq->second.first<<"/"<<seq->second.second;
+        o<<"\n";
+    }
+    for (const auto& gap:report.gaps)
+        o<<"卡 "<<gap.card+1<<" 共同位置缺口 "<<gap.positionBegin<<".."<<gap.positionEnd
+         <<" "<<QString::fromStdString(gap.evidence)
+         <<(gap.positionBegin>=report.controls?" 正式":gap.positionEnd<report.controls?" 控制":" 控制及正式")<<"\n";
+    o.flush();
+    service().post(it->second,"source",text,[r=it->second,text,state=int(s.state),terminal=report.terminal,
+                     output=report.output,raw=!report.gaps.empty(),span=report.span,gap=report.incomplete](Journal& j){
+        r->syncReady=terminal;
+        r->syncState=state;
+        r->output=output;
+        r->span=span;
+        r->rawGap=raw;
+        r->imagingGap=gap;
+        r->syncSummary=text;
+        if (r->settled) r->write(j,"fragment","## 同步结算增补\n"+r->results());
+    });
+}
 void Source::close(quint64 gen,quint64 n,quint64 k,QString why) {
     auto it=records.find(gen);
     if (it==records.end() || k>n) return;
@@ -482,6 +566,19 @@ void Source::close(quint64 gen,quint64 n,quint64 k,QString why) {
     });
 }
 void Source::fence() { records.clear(); }
+bool deliverIndex(const std::shared_ptr<Record>& r,const QString& path) {
+    return service().post(r,"index",path,[r,path](Journal& j){
+        const auto relative=QDir(r->target.dir).relativeFilePath(path);
+        if (QDir::isAbsolutePath(relative)) {
+            qWarning()<<"隔离索引无法生成相对链接"<<path<<r->target.dir;
+            return;
+        }
+        const auto link=QStringLiteral("[隔离请求索引](%1)").arg(relative);
+        if (!r->requestIndexes.insert(link).second) return;
+        // A segment may seal the original round before its writer barrier.
+        if (r->settled) r->write(j,"fragment","## 隔离请求索引增补\n\n"+link+"\n");
+    })==Service::Admission::Accepted;
+}
 void deliver(const std::shared_ptr<Record>& r,const RawSaveReceipt& e) {
 #ifdef SCAN_CONTROL_TEST
     if (intercept && intercept(r,e)) return;
@@ -498,18 +595,25 @@ void deliver(const std::shared_ptr<Record>& r,const RawSaveReceipt& e) {
         if (e.kind==RowKind::Official) {
             if (c.sealed) { qCritical()<<"重复正式封卡"<<r->id; return; }
             c.sealed=true;
+            c.saveGap=t.gap();
+            c.sourceIncomplete=t.incomplete!=0;
             c.complete=e.complete;
             c.official=t.confirmed-t.fragments;
             c.detail=QString("缺口=%1 队列满=%2 不完整=%3 源缺口=%4 IO故障=%5")
                 .arg(t.gap()).arg(t.queueFull).arg(t.incomplete).arg(t.sourceGap).arg(t.ioFault);
         } else if (e.kind==RowKind::RejectedFragment) ++c.rejected;
-        c.late+=t.fragments;
+        if (e.kind==RowKind::Unresolved) c.unresolved+=t.unresolved;
+        else c.late+=t.fragments;
         c.failed+=t.admitted-std::min(t.confirmed,t.admitted);
         for (auto& p:e.paths) {
             auto file=QString::fromStdString(p);
             auto rel=QDir(r->target.dir).relativeFilePath(file);
             const auto late=QString("_late/session-%1-round-%2/").arg(e.round.measurementSession).arg(e.round.roundGeneration);
-            if (QDir::isAbsolutePath(rel) || (rel.contains('/') && !rel.startsWith(late))) {
+            const auto prefix=QString("_unresolved/session-%1/request-").arg(e.round.measurementSession);
+            bool valid=rel.startsWith(prefix) && rel.count('/')==3;
+            if (valid) rel.mid(prefix.size()).section('/',0,0).toULongLong(&valid);
+            if (QDir::isAbsolutePath(rel) || (e.kind==RowKind::Unresolved ? !valid :
+                (rel.contains('/') && !rel.startsWith(late)))) {
                 r->conflict=true;
                 qCritical()<<"分卷目标与扫描记录不符"<<file<<r->target.dir;
             }

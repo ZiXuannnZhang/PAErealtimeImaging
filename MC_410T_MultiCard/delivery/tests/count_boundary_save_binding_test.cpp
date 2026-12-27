@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
+#include <deque>
 
 #include <algorithm>
 #include <array>
@@ -125,13 +126,15 @@ void drain(FileSaver& saver)
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
+    // Journals may still reference earlier fixtures after their writers stop.
+    std::deque<QTemporaryDir> roots;
 
     // C1/C2/C4/C6: CountBoundary commits the next data binding before the
     // old final reconstruction callback is supplied.  Two cards deliver the
     // final identity at different times; both old groups resolve to S while
     // the next control + logical identity resolves to S+1.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         check(root.isValid(), "C1 temporary root");
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
@@ -256,7 +259,7 @@ int main(int argc, char** argv)
     // C3: N=1 must bind round zero before the only LogicalScan is stamped;
     // the observer can allocate round one before classify() returns.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -312,7 +315,7 @@ int main(int argc, char** argv)
     // directory mapping for every card.  The third boundary prepares the
     // next directory, but does not create data in it until that round starts.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(651);
@@ -416,7 +419,7 @@ int main(int argc, char** argv)
     // committed.  Actual bytes, not only counters, prove no cross-directory
     // mixing.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -446,7 +449,7 @@ int main(int argc, char** argv)
     // C7: delayed presentation callbacks are monotonic and cannot overwrite a
     // newer applied target.  Count commits remain the only allocation points.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto first = coordinator.beginSession(0);
@@ -470,7 +473,7 @@ int main(int argc, char** argv)
 
     // The boundary callback runs before the final old group is enqueued.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto first = coordinator.beginSession(0);
@@ -511,7 +514,7 @@ int main(int argc, char** argv)
     // C8: timeout uses the same round-aware binding resolver; the next round
     // is routable immediately after the source boundary.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -571,7 +574,7 @@ int main(int argc, char** argv)
 
     // C9: auto-save off preserves manual generation=0 semantics.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         coordinator.beginSession(0);
@@ -614,8 +617,8 @@ int main(int argc, char** argv)
     // bindings are not usable by a new measurement, while the prepared
     // current generation remains available for the new round zero.
     {
-        QTemporaryDir root;
-        QTemporaryDir nextRoot;
+        auto& root = roots.emplace_back();
+        auto& nextRoot = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -651,8 +654,8 @@ int main(int argc, char** argv)
 
     // The GUI can request stop before the other card publishes the old frame.
     for (const bool count : {true, false}) {
-        QTemporaryDir root;
-        QTemporaryDir newRoot;
+        auto& root = roots.emplace_back();
+        auto& newRoot = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -720,7 +723,7 @@ int main(int argc, char** argv)
         const bool adjacentTimeout = mode == TailCase::AdjacentTimeout || mode == TailCase::TimeoutSplit;
         const bool split = mode == TailCase::TimeoutSplit;
         using Outcome = HostOutput::SaveTailOutcome;
-        QTemporaryDir root, newRoot;
+        auto& root = roots.emplace_back(); auto& newRoot = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -921,7 +924,7 @@ int main(int argc, char** argv)
 
     {
         using Outcome = HostOutput::SaveTailOutcome;
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         AutoSaveRoundCoordinator coordinator;
         coordinator.configure(root.path(), 0);
         const auto initial = coordinator.beginSession(0);
@@ -974,7 +977,7 @@ int main(int argc, char** argv)
 
     // T1: only the exact pre-cutoff in-flight object may join the open tail.
     {
-        QTemporaryDir root;FileSaver s0(0),s1(1);AcqConfig config;config.acqTimeNs=64;
+        auto& root = roots.emplace_back();FileSaver s0(0),s1(1);AcqConfig config;config.acqTimeNs=64;
         DataProcessor p0(0,nullptr,nullptr,config),p1(1,nullptr,nullptr,config);
         HostOutput output(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8000,{},1.0,0,true);
         output.beginSession(6001);output.start();const auto gen=output.startSaving(root.path(),100,"tail");
@@ -1024,7 +1027,7 @@ int main(int argc, char** argv)
     // Before the idle watermark runs, post-cutoff x can itself be
     // the first card to finish an assembly already known on an old card.
     {
-        QTemporaryDir root;FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
+        auto& root = roots.emplace_back();FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
         DataProcessor p0(0,nullptr,nullptr,c),p1(1,nullptr,nullptr,c);
         HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,0,true);
         out.beginSession(6010);out.start();
@@ -1063,7 +1066,7 @@ int main(int argc, char** argv)
     // Include the current frame's assembly notification so self-matching at
     // the cutoff cannot silently consume its own new start.
     for(int delta : {-1,0,1}) {
-        QTemporaryDir root;FileSaver s(0);AcqConfig c;c.acqTimeNs=64;
+        auto& root = roots.emplace_back();FileSaver s(0);AcqConfig c;c.acqTimeNs=64;
         DataProcessor p(0,nullptr,nullptr,c);
         HostOutput out(32,50,{&p},{&s},nullptr,nullptr,8,{},1.0,0,true);
         out.beginSession(6011);out.start();
@@ -1091,7 +1094,7 @@ int main(int argc, char** argv)
     // packet then completes while the old round is still open. Check K
     // and old logical variants, with observable official vs late files.
     for (bool oldK : {false,true}) {
-        QTemporaryDir root;FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
+        auto& root = roots.emplace_back();FileSaver s0(0),s1(1);AcqConfig c;c.acqTimeNs=64;
         DataProcessor p0(0,nullptr,nullptr,c),p1(1,nullptr,nullptr,c);
         HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,oldK?3:0,true);
         out.beginSession(6012);out.start();
@@ -1124,7 +1127,7 @@ int main(int argc, char** argv)
     // T1-K: an ingress token also owns an old identity when that card never
     // delivered an old logical column; writer eligibility stays separate.
     {
-        QTemporaryDir root;
+        auto& root = roots.emplace_back();
         FileSaver s0(0),s1(1);AcqConfig config;config.acqTimeNs=64;
         DataProcessor p0(0,nullptr,nullptr,config),p1(1,nullptr,nullptr,config);
         HostOutput out(32,50,{&p0,&p1},{&s0,&s1},nullptr,nullptr,8,{},1.0,3,true);
@@ -1151,7 +1154,7 @@ int main(int argc, char** argv)
     // T2: boundary triggered by a new frame still preserves an earlier
     // assembly for one card while the triggering frame reaches the new dir.
     {
-        QTemporaryDir root;AutoSaveRoundCoordinator coordinator;coordinator.configure(root.path(),0);const auto initial=coordinator.beginSession(0);
+        auto& root = roots.emplace_back();AutoSaveRoundCoordinator coordinator;coordinator.configure(root.path(),0);const auto initial=coordinator.beginSession(0);
         FileSaver s0(0),s1(1);s0.setSessionDirResolver([&](auto g){return coordinator.directoryFor(g);});s1.setSessionDirResolver([&](auto g){return coordinator.directoryFor(g);});
         AcqConfig config;config.acqTimeNs=64;DataProcessor p0(0,nullptr,nullptr,config),p1(1,nullptr,nullptr,config);
         AutoSaveRoundCoordinator::CommitResult next;
@@ -1177,7 +1180,7 @@ int main(int argc, char** argv)
     // T3: deadline closes the old file even if the exact assembly never
     // finishes in time; its eventual completed frame remains quarantined.
     {
-        QTemporaryDir root;FileSaver saver(0);AcqConfig config;config.acqTimeNs=64;DataProcessor processor(0,nullptr,nullptr,config);
+        auto& root = roots.emplace_back();FileSaver saver(0);AcqConfig config;config.acqTimeNs=64;DataProcessor processor(0,nullptr,nullptr,config);
         HostOutput output(32,50,{&processor},{&saver},nullptr,nullptr,8000,{},1.0,0,true);
         output.beginSession(6003);output.start();const auto gen=output.startSaving(root.path(),100,"expired");
         check(until([&]{return output.savingApplied(gen);}),"T3 configured");
@@ -1197,7 +1200,7 @@ int main(int argc, char** argv)
     // T4: a cached trigger after the idle deadline but before polling does
     // not reopen or append to the official old-round file.
     {
-        QTemporaryDir root;FileSaver saver(0);AcqConfig config;config.acqTimeNs=64;DataProcessor processor(0,nullptr,nullptr,config);
+        auto& root = roots.emplace_back();FileSaver saver(0);AcqConfig config;config.acqTimeNs=64;DataProcessor processor(0,nullptr,nullptr,config);
         HostOutput output(32,50,{&processor},{&saver},nullptr,nullptr,8000,{},1.0,0,true);
         output.beginSession(6004);output.start();const auto gen=output.startSaving(root.path(),100,"cache");
         check(until([&]{return output.savingApplied(gen);}),"T4 configured");
@@ -1211,7 +1214,7 @@ int main(int argc, char** argv)
     // A/B evidence: call the same source-side endSession fence as successful
     // STOP, without toggling saving. Check physical bytes BEFORE stopSaving.
     for (const int n : {0,3,15,16,17}) {
-        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        auto& root = roots.emplace_back(); FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
         DataProcessor processor(0,nullptr,nullptr,cfg);
         std::atomic<int> ends{0};
         RawSaveReceipt receipts[2];
@@ -1256,7 +1259,7 @@ int main(int argc, char** argv)
         out.stop();
     }
     for (int after : {0,1}) {
-        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        auto& root = roots.emplace_back(); FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
         DataProcessor processor(0,nullptr,nullptr,cfg);
         AutoSaveRoundCoordinator coord;
         bool active=false;
@@ -1298,7 +1301,7 @@ int main(int argc, char** argv)
     // Card 2 can lag across a real 50 ms writer-idle cycle, or past the
     // source watermark. No GUI, stopSaving or next-round trigger is needed.
     for (bool expired : {false,true}) {
-        QTemporaryDir root; FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
+        auto& root = roots.emplace_back(); FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
         DataProcessor pa(0,nullptr,nullptr,cfg),pb(1,nullptr,nullptr,cfg);
         RawSaveTotals summary[2];
         std::string fragment;
@@ -1348,7 +1351,7 @@ int main(int argc, char** argv)
     }
     // A healthy writer must remain writable after a single full queue.
     {
-        QTemporaryDir root; FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
+        auto& root = roots.emplace_back(); FileSaver a(0),b(1); AcqConfig cfg; cfg.acqTimeNs=64;
         DataProcessor pa(0,nullptr,nullptr,cfg),pb(1,nullptr,nullptr,cfg);
         std::atomic<bool> held{false},release{false},alert{false};
         RawSaveTotals summary;
@@ -1375,7 +1378,7 @@ int main(int argc, char** argv)
     // neither waits for this slow writer nor lets stale idle synthesize a
     // boundary. Replayed new-session bytes must not leak into the old pair.
     {
-        QTemporaryDir root; FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
+        auto& root = roots.emplace_back(); FileSaver saver(0); AcqConfig cfg; cfg.acqTimeNs=64;
         DataProcessor p(0,nullptr,nullptr,cfg);
         std::atomic<bool> held{false}, release{false};
         std::atomic<int> ends{0};
@@ -1429,6 +1432,10 @@ int main(int argc, char** argv)
         }
         out.stop();
     }
+    // Finish asynchronous journals while Qt logging is still alive. Waiting
+    // from a static destructor can deadlock against Qt process teardown.
+    check(scan::drain(15000), "all scan reports drained before Qt teardown");
+    check(until([] { return scan::finishReports(); }), "scan report worker exited");
     if (g_failures == 0) {
         std::cout << "count_boundary_save_binding_test: C1-C10 ALL PASS\n";
         return 0;

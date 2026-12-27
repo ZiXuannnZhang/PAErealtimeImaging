@@ -118,6 +118,57 @@ void finalFrame()
     REQUIRE(r.ctl.snapshot().raw == v.raw);
 }
 
+void drainConfirmation()
+{
+    for (int count : {0, 1, 2, 6}) {
+        Rig r(1000);
+        r.board->minorVersion = 8;
+        r.connect();
+        auto config = golden();
+        config.switches.motor = false;
+        config.channels[7] = {true, 40, 10000, 160};
+        auto plan = compile(config, 42);
+        REQUIRE(plan.pulses[7].width == 500000);
+        r.start(plan);
+        auto run = std::atomic_load(&currentScan);
+        const int polls = r.sent(0x24);
+        r.board->setStopDrainBusyReplies(count);
+        REQUIRE(r.ctl.stopRun());
+        if (count == 6) {
+            WAIT(r.sent(0x24) >= polls + 2);
+            REQUIRE(r.state() == State::Stopping && run && !run->end);
+        }
+        WAIT(r.state() == State::ConnectedIdle);
+        REQUIRE(r.sent(0x23) == 1 && r.sent(0x24) == polls + count + 1);
+        REQUIRE(run && run->end && r.ctl.snapshot().report && r.ctl.snapshot().report->quiescent);
+        std::cout << "busy=" << count << " STOP=" << r.sent(0x23)
+                  << " STATUS=" << r.sent(0x24)-polls << " ConnectedIdle ";
+    }
+    for (int mode : {0, 1, 2, 3}) {
+        Rig r(1000);
+        r.connect();
+        if (mode != 3) r.start();
+        r.board->setStopDrainBusyReplies(10000);
+        auto start = Clock::now();
+        REQUIRE(r.ctl.stopRun());
+        WAIT(r.sent(0x23) == 1);
+        if (mode == 1) {
+            r.board->rejectNext(0x23, 4);
+            auto s = r.board->status();
+            s.fault = 1;
+            r.board->setStatus(s);
+        }
+        if (mode == 2) r.board->offline = true;
+        WAIT(r.state() == State::Uncertain);
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start);
+        if (mode == 0 || mode == 3) {
+            REQUIRE(elapsed >= (mode == 3 ? 1000ms : 101ms) && elapsed < 1600ms);
+            REQUIRE(r.sent(0x23) == 1);
+        }
+        std::cout << "Uncertain(mode=" << mode << ",ms=" << elapsed.count() << ") ";
+    }
+}
+
 void stopBoundaries()
 {
     for (int cmd : {0x21, 0x25, 0x22})
@@ -1084,7 +1135,7 @@ int main()
     {
         for (auto test : std::initializer_list<std::pair<const char *, void (*)()>>{{"E03 E04 A02", versions},
         {"E02 E05 A01 A03", noMotor}, {"W1 CLK", warmup}, {"W2 516 cases", dualLaser}, {"W3 protection", warmupStop},
-        {"F01", finalFrame}, {"F02", stopBoundaries}, {"F03", buzzer},
+        {"F01", finalFrame}, {"F02", stopBoundaries}, {"B03", drainConfirmation}, {"F03", buzzer},
         {"C1 P2-6", portsAndTimeouts}, {"P1-1 P1-4", revisions}, {"W3 limits", clkMatrix},
         {"T01", handshake},
                                                                                     {"T03", frequencies},

@@ -9,12 +9,37 @@ namespace CardStatusFormatting {
 struct RoundDisplay {
     bool valid = false;
     quint64 complete = 0, visible = 0, filtered = 0;
+    QString suffix, detail;
+};
+
+inline QString offset(bool observed,int delta)
+{
+    if (!observed) return QStringLiteral("未观测");
+    return (delta>0 ? QStringLiteral("+") : QString())+QString::number(delta);
 };
 
 inline RoundDisplay row(const paimage::CardRoundDisplaySnapshot& snapshot, int card)
 {
     if (!snapshot.round.valid() || card < 0 || card >= MAX_CARDS) return {};
-    return {true, snapshot.complete[card], snapshot.visible, snapshot.filtered};
+    RoundDisplay result{true, snapshot.complete[card], snapshot.visible, snapshot.filtered};
+    using State=paimage::SyncAdmissionState;
+    if (snapshot.sequenceSkewDetected || snapshot.syncState==State::ConfirmedSkew) {
+        if(snapshot.referenceCard<0 || snapshot.referenceCard>=MAX_CARDS) {
+            result.suffix=QStringLiteral(" | 失步");
+            result.detail=QStringLiteral("\n跨卡同步已暂停");
+            return result;
+        }
+        const auto delta=offset(snapshot.cardObserved[card],snapshot.sequenceSkewOffset[card]);
+        result.suffix=QStringLiteral(" | 失步(%1)").arg(delta);
+        result.detail=QStringLiteral("\n相对卡%1偏移 %2，拦截 %3 组，已证错配 %4 组。请将全部采集卡一起断电重启。")
+            .arg(snapshot.referenceCard+1).arg(delta).arg(snapshot.suppressedSyncGroups)
+            .arg(snapshot.provenMismatchedGroups);
+    } else if (snapshot.syncState==State::Probing) result.suffix=QStringLiteral(" | 核对同步");
+    else if (snapshot.syncState==State::Unconfirmed) {
+        result.suffix=QStringLiteral(" | 同步未确认");
+        result.detail=QStringLiteral("\n未确认丢弃 %1 组").arg(snapshot.unconfirmedDroppedGroups);
+    }
+    return result;
 }
 
 inline QString value(bool valid, quint64 count)
@@ -25,7 +50,7 @@ inline QString value(bool valid, quint64 count)
 inline QString text(int cardNumber, const CardStats::Snapshot& stats, const RoundDisplay& round)
 {
     return QStringLiteral("卡%1 | 丢失: %2 | 本轮完整: %3")
-        .arg(cardNumber).arg(stats.triggersPartial).arg(value(round.valid, round.complete));
+        .arg(cardNumber).arg(stats.triggersPartial).arg(value(round.valid, round.complete))+round.suffix;
 }
 
 inline QString tooltip(const CardStats::Snapshot& stats, const RoundDisplay& round)
@@ -66,7 +91,7 @@ inline QString tooltip(const CardStats::Snapshot& stats, const RoundDisplay& rou
         .arg(stats.triggerHz, 0, 'f', 2)
         .arg(QString::number(static_cast<qulonglong>(stats.triggersDiscarded)))
         .arg(QString::number(static_cast<qulonglong>(stats.saveQueueDiscards)))
-        .arg(value(round.valid, round.visible)).arg(value(round.valid, round.filtered));
+        .arg(value(round.valid, round.visible)).arg(value(round.valid, round.filtered))+round.detail;
 }
 
 } // namespace CardStatusFormatting

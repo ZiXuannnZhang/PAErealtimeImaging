@@ -75,7 +75,7 @@ struct Capture {
     QByteArray prefix, body;
 };
 
-Capture overlapCapture(bool automatic, bool disableCount, int variant, bool missing)
+Capture overlapCapture(bool automatic, bool disableCount, int variant, bool missing, CrossCardGuardMode mode=CrossCardGuardMode::Disabled)
 {
     const int length = limit + (disableCount ? 3 : 0);
     QTemporaryDir root;
@@ -128,6 +128,15 @@ Capture overlapCapture(bool automatic, bool disableCount, int variant, bool miss
         processors.push_back(std::make_unique<DataProcessor>(c, nullptr, nullptr, config,
             [stage=stages.back().get()](const TriggerGroupPtr& g) { return stage->submit(g); }));
     }
+    Time simulatedNow=0;
+    auto plan=std::make_shared<paf8::ScanRun>();
+    if (mode==CrossCardGuardMode::Enabled) {
+        plan->plan.config.resize(2);
+        plan->plan.hasDaq=true;
+        plan->plan.pulses[7].period=50000;
+        plan->ack=1;
+        std::atomic_store(&paf8::currentScan,plan);
+    }
     int gates = 0, boundaries = 0;
     HostOutput output(32, 50, {processors[0].get(), processors[1].get()}, {&first,&second},
         nullptr, nullptr, limit, [&](const PhysicalRoundEvent& event) {
@@ -142,7 +151,7 @@ Capture overlapCapture(bool automatic, bool disableCount, int variant, bool miss
         }, 0.1, 1, disableCount, [&](RoundIdentity id, std::uint64_t cap) {
             require(id == RoundIdentity{77, std::uint64_t(gates)} && cap == limit, "gate identity");
             ++gates;
-        });
+        },mode,[&]{return simulatedNow;});
     wireFrontends(output, stages);
     output.setRingImagingTriggerLimit(limit);
     if (automatic) {
@@ -180,6 +189,11 @@ Capture overlapCapture(bool automatic, bool disableCount, int variant, bool miss
                                                sample(r, c*2, n, i, variant)};
                     std::memcpy(f->bytes.data() + i*8, ba, 8);
                 }
+                if (mode==CrossCardGuardMode::Enabled) {
+                    simulatedNow=f->first;
+                    f->firstIngressId=seq*2+c;
+                    output.assemblyStarted(c,77,f->firstIngressId,f->first,f->trigger);
+                }
                 pair[c] = f;
                 output.card(f);
             }
@@ -187,7 +201,14 @@ Capture overlapCapture(bool automatic, bool disableCount, int variant, bool miss
             output.sync(seq, pair, false);
             if (n < 0) continue;
             if (n < limit) expectedArrivals += 2;
-            require(until([&] { return arrivals == expectedArrivals; }), "frontend imaging count");
+            if (!until([&] { return arrivals == expectedArrivals; })) {
+                const auto s=output.sequenceSkewSnapshot();
+                std::cerr<<"round="<<r<<" n="<<n<<" arrivals="<<arrivals<<"/"<<expectedArrivals
+                         <<" guard="<<int(mode)<<" period="<<s.trustedPeriodNs<<" held="<<s.peakHeldGroups
+                         <<" passed="<<s.directPassedGroups+s.replayedGroups<<" unresolved="<<s.unresolvedFrames
+                         <<" expired="<<s.droppedUnconfirmedTimeoutGroups<<" filtered="<<s.filteredOtherGroups<<"\n";
+                require(false,"frontend imaging count");
+            }
             require(gates == (disableCount ? r + (n >= limit) : 0), "gate only after P");
             for (int c = 0; c < 2; ++c) {
                 DisplayBuffer::Snapshot snap;
@@ -205,6 +226,10 @@ Capture overlapCapture(bool automatic, bool disableCount, int variant, bool miss
     }
     require(until([&] { return first.acceptedCount() == 2u * length &&
                                second.acceptedCount() == 2u * length - missing; }), "save drain");
+    if (mode==CrossCardGuardMode::Enabled) {
+        plan->end=simulatedNow;
+        std::atomic_store(&paf8::currentScan,std::shared_ptr<paf8::ScanRun>{});
+    }
     const auto stop = output.stopSaving();
     require(until([&] { return output.savingApplied(stop); }), "save sealed");
     output.stop();
@@ -257,6 +282,8 @@ void overlapReadback()
                 a.angles == b.angles && a.channels == b.channels, "prefix A/B isolation");
     }
     overlapCapture(false,false,0,true);
+    for (bool tail:{false,true})
+        overlapCapture(true,tail,0,false,CrossCardGuardMode::Enabled);
     std::cout << "PASS overlap readback: manual/auto x count/timeout x A/B, 2 rounds, 4 channels, "
                  "6+8(+3), registration markers, display, gate, missing prefix card\n";
 }

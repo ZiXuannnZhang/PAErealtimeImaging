@@ -6,6 +6,7 @@
 #include "RingVideoRecorder.h"
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QTimer>
 #include <QVector>
 #include <QSettings>
@@ -248,6 +249,11 @@ private:
 
     // 动态创建的状态栏标签（数量 = 每组卡数，固定4个槽位）
     QLabel *m_lblStats[CARDS_PER_BOX];
+    QPointer<QDialog> m_skewWarning;
+    quint64 m_skewSession=0;
+    std::array<QString,CARDS_PER_BOX> m_statsStyle;
+    quint64 m_syncDisplaySession=0;
+    void clearSequenceSkew();
 
     // 分组导航（分组数随 nCards 动态变化）
     QTabBar   *m_groupTabBar;

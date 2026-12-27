@@ -369,6 +369,38 @@
         }
         int next=paimage::kTriggerSeqModulus-12; // Cross the actual 15-bit rollover.
         enter(session,0);
+        if(args.contains("--v4-skew")) {
+            paimage::CardSequenceSkewSnapshot s;
+            s.measurementSession=session;
+            s.detected=true;
+            s.cardCount=2;
+            s.referenceCard=0;
+            s.cardObserved[0]=s.cardObserved[1]=true;
+            s.offsetFromReference[1]=1;
+            auto post=[&]{QMetaObject::invokeMethod(&net,[&net,s]{emit net.sequenceSkewDetected(s);},
+                                                     Qt::QueuedConnection);};
+            post();post();pump(50);
+            check(w.m_skewSession==session && w.m_skewWarning &&
+                  w.m_skewWarning->windowModality()==Qt::NonModal &&
+                  w.m_lblStats[0]->styleSheet().contains("#752a24"),"V13 real warning and color");
+            auto first=w.m_skewWarning.data();
+            post();pump(20);
+            check(w.m_skewWarning.data()==first,"V13 single warning");
+            stopRaw(false);
+            const auto nextSession=startRaw(alines,controls,timeoutOnly,count);
+            check(nextSession!=session,"V13 session advanced");
+            post();pump(50);
+            check(!w.m_skewSession && !w.m_lblStats[0]->styleSheet().contains("#752a24"),
+                  "V13 old queued alert ignored");
+            w.m_lblStats[0]->setStyleSheet("color:#752a24;");
+            w.clearSequenceSkew();
+            check(w.m_lblStats[0]->styleSheet()==w.m_statsStyle[0],"V13 clear without popup");
+            stopRaw(false);
+            w.onStartListenClicked();
+            waitFor([&]{return !w.m_netController;},"V13 listener stopped");
+            std::cout<<"V13 PASS queued stale session, one nonmodal QMessageBox, actual label reset\n";
+            return;
+        }
         quint64 newSession=0;
         QJsonArray stops;
 #ifndef PAE_RAW_REPLAY_BASELINE
@@ -474,6 +506,7 @@
                 const auto f=e.value("fields").toObject();int c=f.value("card").toInt(-1);
                 if(c<0 || c>=count)continue;
                 const int total=firstN+6;
+                std::cout<<"expected="<<total<<" writer="<<QJsonDocument(f).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
                 check(f.value("admitted").toString().toInt()==total && f.value("confirmed").toString().toInt()==total &&
                       f.value("discarded").toString()=="0" && f.value("failed").toString()=="0" &&
                       f.value("rejected").toString()=="0" && !f.value("ioFault").toBool(true),"exact writer FIFO receipts");
@@ -1066,6 +1099,8 @@
                         receipt=f;
                     }
                 }
+                std::cout<<"expected="<<cols.size()<<" incomplete="<<incomplete<<" audit="
+                         <<QJsonDocument(receipt).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
                 check(!receipt.isEmpty() && receipt.value("admitted").toString().toInt()==int(cols.size()) &&
                       receipt.value("pairedConfirmed").toString().toInt()==int(cols.size()) &&
                       !receipt.value("ioFault").toBool(true) &&

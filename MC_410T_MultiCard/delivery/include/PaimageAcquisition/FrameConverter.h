@@ -26,6 +26,7 @@ public:
     SaveRoute saveRoute(Frame);
     void tagAudit(Frame, const RawAuditPtr&);
     RawAuditPtr audit(Frame);
+    void tagSaveUnresolved(Frame,uint64_t round,uint64_t request,std::string root,std::string reason);
     void tagSaveOverride(Frame,std::uint64_t session,std::uint64_t round,std::uint64_t generation,bool late);
     void tagSaveSession(Frame, std::uint64_t, const std::shared_ptr<const std::string>& captureId = {});
     void tagNormalization(Frame,const PhysicalRoundClassification&);
@@ -51,7 +52,7 @@ private:
         std::optional<PhysicalRoundClassification> normalization;
         int ringSequenceOrigin = -1;
         TriggerGroup::ControlFault ringControlFault;
-        struct SaveOverride {std::uint64_t session,round,generation;bool late;};
+        struct SaveOverride {std::uint64_t session,round,generation;bool late; uint64_t request=0; std::string root,reason;};
         std::optional<SaveOverride> saveOverride;
         // Written by call_once, read only after call_once has returned.
         std::optional<SaveOverride> frozenSaveOverride;

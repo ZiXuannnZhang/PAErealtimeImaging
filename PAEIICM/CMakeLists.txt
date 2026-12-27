@@ -54,7 +54,7 @@ add_library(paf8_core STATIC
     core/SerialTransport.cpp
     core/FpgaController.cpp)
 target_include_directories(paf8_core PUBLIC core)
-target_link_libraries(paf8_core PRIVATE kernel32 setupapi advapi32)
+target_link_libraries(paf8_core PRIVATE kernel32 setupapi advapi32 winmm)
 
 add_executable(paf8_core_tests tests/CoreTests.cpp)
 target_link_libraries(paf8_core_tests PRIVATE paf8_core)

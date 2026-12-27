@@ -242,7 +242,14 @@ void Win32SerialTransport::applyReadTimeout(uint32_t ms)
 
 Bytes Win32SerialTransport::exchange(const Bytes &frame, const std::atomic<bool> &cancel)
 {
-    const auto deadline = Clock::now() + 900ms;
+    return exchangeWithTimeout(frame, cancel, 900ms);
+}
+
+Bytes Win32SerialTransport::exchangeWithTimeout(const Bytes &frame, const std::atomic<bool> &cancel,
+                                      std::chrono::milliseconds timeout)
+{
+    timeout = std::clamp(timeout, 20ms, 900ms);
+    const auto deadline = Clock::now() + timeout;
     if (!handle_)
         throw std::runtime_error("串口未打开");
     applyReadTimeout(20);
@@ -299,6 +306,13 @@ void SimulatedPaf8Firmware::close()
 
 Bytes SimulatedPaf8Firmware::exchange(const Bytes &frame, const std::atomic<bool> &cancel)
 {
+    return exchangeWithTimeout(frame, cancel, 900ms);
+}
+
+Bytes SimulatedPaf8Firmware::exchangeWithTimeout(const Bytes &frame, const std::atomic<bool> &cancel,
+                                      std::chrono::milliseconds timeout)
+{
+    timeout = std::clamp(timeout, 20ms, 900ms);
     if (frame.size() < 4 || frame[0] != 0x55 || frame.size() != 4u + frame[2])
         throw std::runtime_error("模拟串口帧格式错误");
     const uint8_t cmd = frame[1];
@@ -325,8 +339,8 @@ Bytes SimulatedPaf8Firmware::exchange(const Bytes &frame, const std::atomic<bool
     // Execute before simulating a lost ACK. Never hold the model lock while
     // waiting: the test can unplug the board or request a concurrent stop.
     auto duration = std::chrono::milliseconds(injection.delayMs);
-    if (injection.drop || duration > 900ms)
-        duration = 900ms;
+    if (injection.drop || duration > timeout)
+        duration = timeout;
     const auto deadline = Clock::now() + duration;
     while (Clock::now() < deadline)
     {
@@ -336,7 +350,7 @@ Bytes SimulatedPaf8Firmware::exchange(const Bytes &frame, const std::atomic<bool
         std::this_thread::sleep_for(1ms);
     }
     checkCancel(cancel);
-    if (duration == 900ms)
+    if (duration == timeout)
         throw std::runtime_error("模拟应答超时");
     if (injection.shorten)
     {
@@ -371,6 +385,13 @@ Bytes SimulatedPaf8Firmware::respond(uint8_t cmd, const Bytes &p)
     case 0x24: {
         if (!p.empty())
             return reject(2);
+        if (drain_ > 0) {
+            status_.quiescent = false;
+            --drain_;
+        } else if (drain_ == 0 && !status_.state && !status_.fault && draining_) {
+            status_.quiescent = true;
+            draining_ = false;
+        }
         Bytes data{status_.state, status_.fault, static_cast<uint8_t>(status_.quiescent)};
         appendWord(data, status_.runId);
         for (auto count : status_.counts)
@@ -381,7 +402,10 @@ Bytes SimulatedPaf8Firmware::respond(uint8_t cmd, const Bytes &p)
         if (!p.empty())
             return reject(2);
         status_.state = status_.fault = 0;
-        status_.quiescent = true;
+        drain_ = nextDrain_;
+        nextDrain_ = 0;
+        draining_ = drain_ > 0;
+        status_.quiescent = !draining_;
         for (auto &lane : lanes_)
             lane.active = lane.high = false;
         break;

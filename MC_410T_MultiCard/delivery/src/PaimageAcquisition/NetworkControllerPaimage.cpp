@@ -14,6 +14,25 @@
 #include <QSysInfo>
 
 namespace {
+QJsonObject syncFields(const paimage::CardSequenceSkewSnapshot& s) {
+    QJsonArray offsets,samples;
+    for (int c=0;c<s.cardCount;++c) {
+        offsets.append(s.cardObserved[c] ? QJsonValue(s.offsetFromReference[c]) : QJsonValue(QJsonValue::Null));
+        samples.append(s.cardObserved[c] ? QJsonValue(s.sampleTriggerSeq[c]) : QJsonValue(QJsonValue::Null));
+    }
+    return {{"syncAdmissionState",int(s.state)},{"crossCardSeqSkewDetected",s.detected},
+        {"crossCardSeqSkewOffsets",offsets},{"sampleTriggerSeq",samples},{"referenceCard",s.referenceCard},
+        {"periodSource",int(s.periodSource)},{"trustedPeriodNs",s.trustedPeriodNs},
+        {"measurementSession",QString::number(s.measurementSession)},{"detectedRoundGeneration",qint64(s.detectedRoundGeneration)},
+        {"firstSuspicionNs",s.firstSuspicionNs},{"detectedAtNs",s.detectedAtNs},{"cohortsEvaluated",qint64(s.cohortsEvaluated)},
+        {"sourceCandidates",qint64(s.sourceCandidates)},{"directPassedGroups",qint64(s.directPassedGroups)},
+        {"replayedGroups",qint64(s.replayedGroups)},{"blockedConfirmedSkewGroups",qint64(s.blockedConfirmedSkewGroups)},
+        {"provenMismatchedGroups",qint64(s.provenMismatchedGroups)},{"filteredOtherGroups",qint64(s.filteredOtherGroups)},
+        {"droppedUnconfirmedTimeoutGroups",qint64(s.droppedUnconfirmedTimeoutGroups)},
+        {"peakHeldGroups",qint64(s.peakHeldGroups)},{"maxReplayDelayNs",s.maxReplayDelayNs},
+        {"maxFirstToPublishDelayNs",s.maxFirstToPublishDelayNs},{"syncEvictedFrames",qint64(s.syncEvictedFrames)},
+        {"unresolvedFrames",qint64(s.unresolvedFrames)}};
+}
 QJsonObject processorTopology(){
     DWORD bytes=0;GetLogicalProcessorInformationEx(RelationProcessorCore,nullptr,&bytes);
     std::vector<unsigned char> storage(bytes);
@@ -291,6 +310,23 @@ bool NetworkController::createPaimageBackend(QString& error){
             }
         };
         const auto generation=++m_paimageGeneration;
+        m_paimage->output().setSegmentBinder([this](uint64_t session,uint64_t generation){
+            if(autoSaveEnabled()) commitAutoSaveBoundary(session,generation,
+                paimage::AutoSaveBoundaryKind::SegmentStart,QStringLiteral("verified_run_start"));
+        });
+        m_paimage->output().setSequenceSkewSink([this,generation](const auto& status) {
+            auto fields=syncFields(status);
+            fields.insert("action","fail_closed_sync_disabled");
+            fields.insert("savingActive",status.savingActive);
+            fields.insert("writerFault",status.writerFault);
+            recordDiagnosticEvent("paimage.sync","cross_card_trigger_seq_skew_detected",
+                                  DiagnosticRecorder::Severity::Error,fields);
+            QMetaObject::invokeMethod(this,[this,generation,status] {
+                if (m_running && m_paimage && m_paimageGeneration==generation &&
+                    m_measurementRunning && m_measurementSessionToken==status.measurementSession)
+                    emit sequenceSkewDetected(status);
+            },Qt::QueuedConnection);
+        });
         m_paimage->feedbackSink=[this,generation](int card,int type,qint64 receivedNs){
             QMetaObject::invokeMethod(this,[this,generation,card,type,receivedNs]{
                 if(!m_running||!m_paimage||m_paimageGeneration!=generation)return;
@@ -407,6 +443,10 @@ bool NetworkController::startPaimage(const AcqConfig& config,std::function<void(
     emit statusMessage(QStringLiteral("PAimage-derived：单接收线程及两个源输出线程已启动"), /*diagnosticOnly=*/true);if(onStarted)onStarted();return true;
 }
 
+std::optional<paimage::CardSequenceSkewSnapshot> NetworkController::sequenceSkewSnapshot() const {
+    if (!m_paimage) return {};
+    return m_paimage->output().sequenceSkewSnapshot();
+}
 void NetworkController::recordPaimageSnapshot(){
     if(!m_paimage)return;
     const auto counters=m_paimage->receiver().counters();QJsonArray buffers,bytes;
@@ -467,6 +507,8 @@ void NetworkController::recordPaimageSnapshot(){
         {"saveQueueFull",QString::number(outputStats.saveQueueFull)},
         {"saveWorkerMaxNs",QString::number(outputStats.maxSaveWorkerNs)},
         {"traceIncomplete",m_paimageTrace&&m_paimageTrace->incomplete()}};
+    const auto sync=syncFields(m_paimage->output().sequenceSkewSnapshot());
+    for (auto it=sync.begin();it!=sync.end();++it) fields.insert(it.key(),it.value());
     recordDiagnosticEvent("paimage.snapshot","source_snapshot",DiagnosticRecorder::Severity::Info,fields);
 }
 
@@ -696,6 +738,7 @@ void NetworkController::applyPaimageSaveRequest(bool resume)
              {"queueFull",QString::number(t.queueFull)},{"missingBinding",QString::number(t.binding)},
              {"writerRejected",QString::number(t.writerRejected)},{"otherRejected",QString::number(t.otherRejected)},
              {"consumerFailed",QString::number(t.consumerFailed)},{"admittedDiscard",QString::number(t.discarded)},
+             {"unresolved",QString::number(t.unresolved)},{"positionGaps",QString::number(t.positionGaps)},
              {"fragments",QString::number(t.fragments)},{"fragmentA",QString::fromStdString(r.firstFragment)},
              {"partial",t.partial},{"variable",t.variable},{"orderUnknown",t.orderUnknown},
              {"ioFault",t.ioFault},{"softwareCovered",t.covered()}});
@@ -797,6 +840,13 @@ void NetworkController::pollPaimage(){
         stopPaimage();return;
     }
     m_paimage->poll();
+    if (m_paimageTimer) {
+        const auto& output=m_paimage->output();
+        const bool pending=output.hasPendingSyncAdmission();
+        const auto status=output.sequenceSkewSnapshot();
+        const int interval=pending && (status.rechecking || status.trustedPeriodNs<10000000) ? 5 : 20;
+        if (m_paimageTimer->interval()!=interval) m_paimageTimer->setInterval(interval);
+    }
     if(!m_paimageConfigReported&&!m_paimage->configuring()&&m_configPhase==ConfigPhase::WaitingAck){
         m_paimageConfigReported=true;
         if(m_paimage->configured()){m_configPhase=ConfigPhase::Confirmed;emit configConfirmed();}

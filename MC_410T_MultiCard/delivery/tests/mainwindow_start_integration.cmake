@@ -62,6 +62,9 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(NAME v4_ui_skew COMMAND mainwindow_start_integration_test --raw-session-replay --two-cards --v4-skew)
+add_test(NAME v4_ui_scan_change COMMAND mainwindow_start_integration_test --raw-session-replay --two-cards --gate-raw --scan-board --scan-change)
+set_tests_properties(v4_ui_skew v4_ui_scan_change PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 ENVIRONMENT "${_startup_environment}")
 add_test(NAME mainwindow_measurement_gate_test COMMAND mainwindow_start_integration_test --measurement-gate)
 set_tests_properties(mainwindow_measurement_gate_test PROPERTIES
     RUN_SERIAL TRUE TIMEOUT 90 ENVIRONMENT "${_startup_environment}")

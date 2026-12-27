@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -114,6 +115,7 @@ public:
         std::uint64_t startupFilterTriggerCount = 1;
         bool disableCountBoundary = false;
         std::uint64_t currentPhysicalDistinctCount = 0;
+        std::uint64_t span = 0, lastCompletedSpan = 0;
         std::uint64_t currentStartupFilteredCount = 0;
         std::uint64_t lastCompletedPhysicalDistinctCount = 0;
         std::uint64_t lastCompletedStartupFilteredCount = 0;
@@ -147,6 +149,8 @@ public:
                                                                      std::uint16_t triggerSeq) const;
     void beginSession(std::uint64_t measurementSession);
     void endSession();
+    // End a broken physical origin without synthesizing a motor/video edge.
+    void breakCommonSegment();
     // Whole policy transaction. An empty round can use it immediately; a
     // started round (including a first K control) keeps its own snapshot.
     // Returns true when installed as the policy of an empty round.
@@ -155,6 +159,10 @@ public:
     // Classify one distinct physical identity. Repeated cards for the same
     // session/trigger return the cached decision and never advance logical
     // counters; the cached generation is retained for diagnostics.
+    PhysicalRoundClassification commitCommonPosition(
+        std::uint64_t session, std::uint64_t generation, std::uint64_t position,
+        std::uint16_t cardTriggerSeq, std::int64_t observedNs, std::uint64_t imagingLimit,
+        bool firstCardAtPosition, bool vacant=false);
     PhysicalRoundClassification classify(std::uint64_t measurementSession,
                                          std::uint16_t triggerSeq,
                                          std::int64_t observedMonotonicNs = 0,
@@ -217,6 +225,7 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t measurementSession_ = 0;
     std::uint64_t roundGeneration_ = 0;
+    std::map<std::uint64_t, PhysicalRoundPolicy> roundPolicies_;
     PhysicalRoundPolicy policy_;
     struct PendingPolicy { PhysicalRoundPolicy value; std::int64_t timeoutNs = 0; };
     std::optional<PendingPolicy> pendingPolicy_;
@@ -227,6 +236,7 @@ private:
     std::uint64_t timeoutBoundaryResets_ = 0;
     std::uint64_t currentLogicalDistinctCount_ = 0;
     std::uint64_t currentPhysicalDistinctCount_ = 0;
+    std::uint64_t span_=0, lastSpan_=0;
     std::uint64_t currentStartupFilteredCount_ = 0;
     std::uint64_t lastCompletedPhysicalDistinctCount_ = 0;
     std::uint64_t lastCompletedStartupFilteredCount_ = 0;
