@@ -1,5 +1,13 @@
 #include "FpgaController.h"
 #include <stdexcept>
+#include <algorithm>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
 namespace paf8
 {
 using S = ControllerState;
@@ -16,6 +24,7 @@ FpgaController::FpgaController(std::shared_ptr<SerialTransport> t, int p, int i)
 }
 FpgaController::~FpgaController()
 {
+    shuttingDown_ = true;
     {
         Lock l(mutex);
         quit = true;
@@ -191,6 +200,9 @@ void FpgaController::stopping(I why, std::string msg, bool requested)
         motionConnection == view.connectionGen && motionOp == view.opGen;
     allowFinalPublish_ = requested && view.state == S::Running;
     stoppingStart_ = view.state == S::Starting;
+    stopDaqWidthKnown_ = view.state == S::Running && !view.takeover && plan.hasDaq &&
+                         plan.runId == view.activeRunId && plan.pulses[7].width > 0;
+    stopDaqWidthTicks_ = stopDaqWidthKnown_ ? plan.pulses[7].width : 0;
     stopRunId_ = view.activeRunId;
     stopConnGen_ = view.connectionGen;
     temporary = view.state == S::Disconnected;
@@ -252,6 +264,20 @@ void FpgaController::confirm(Lock &l)
     Clock::time_point finalAt;
     std::chrono::steady_clock::time_point finalRequestedAt;
     auto port = view.port;
+    using namespace std::chrono_literals;
+    using Steady = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    const Ms budget(stopDaqWidthKnown_ ? (uint64_t(stopDaqWidthTicks_) + 49999) / 50000 + 100 : 1000);
+    std::optional<Steady::time_point> drainDeadline;
+#ifdef _WIN32
+    // With the default Windows tick, six 5 ms sleeps can exhaust the
+    // entire drain budget. Request fine resolution only while polling.
+    struct PollResolution {
+        bool active = timeBeginPeriod(1) == TIMERR_NOERROR;
+        ~PollResolution() { if (active) timeEndPeriod(1); }
+    };
+    std::optional<PollResolution> resolution;
+#endif
     if (!cancelConnect)
     {
         l.unlock();
@@ -278,11 +304,37 @@ void FpgaController::confirm(Lock &l)
                 finalRaw = io->exchange(frame(0x24), never);
                 finalAt = Clock::now();
                 finalStatus = check(0x24, finalRaw);
+                // The board can be IDLE while DAQ_SYNC finishes an asserted
+                // pulse. Only a clean busy reply permits STATUS-only polling.
+                while (!finalStatus.state && !finalStatus.fault && !finalStatus.quiescent && !shuttingDown_)
+                {
+                    if (!drainDeadline) {
+                        drainDeadline = Steady::now() + budget;
+#ifdef _WIN32
+                        resolution.emplace();
+#endif
+                    }
+                    auto left = std::chrono::ceil<Ms>(*drainDeadline - Steady::now());
+                    if (left <= 0ms) break;
+                    std::this_thread::sleep_for(std::min(5ms, left));
+                    finalRequestedAt = Steady::now();
+                    if (finalRequestedAt >= *drainDeadline || shuttingDown_) break;
+                    left = std::chrono::ceil<Ms>(*drainDeadline - finalRequestedAt);
+                    finalRaw = io->exchangeWithTimeout(frame(0x24), shuttingDown_, std::clamp(left, 20ms, 900ms));
+                    finalAt = Clock::now();
+                    finalStatus = check(0x24, finalRaw);
+                }
+                if (shuttingDown_ || (drainDeadline && !finalStatus.state && !finalStatus.fault &&
+                                      !finalStatus.quiescent && Steady::now() >= *drainDeadline)) {
+                    reason += " / DAQ 收尾等待超时仍未静止";
+                    break;
+                }
                 ok = finalStatus.state == 0 && idle(finalStatus);
             }
             catch (const std::exception &e)
             {
                 reason += " / " + std::string(e.what());
+                if (shuttingDown_ || (drainDeadline && Steady::now() >= *drainDeadline)) break;
                 if (!opened && temporary)
                     break;
                 if (opened)

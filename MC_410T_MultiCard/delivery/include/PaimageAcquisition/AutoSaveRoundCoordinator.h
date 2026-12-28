@@ -20,7 +20,8 @@ namespace paimage {
 enum class AutoSaveBoundaryKind : std::uint8_t {
     SessionStart = 0,
     Count = 1,
-    Timeout = 2
+    Timeout = 2,
+    SegmentStart = 3
 };
 
 const char* autoSaveBoundaryKindName(AutoSaveBoundaryKind kind);

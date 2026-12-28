@@ -15,6 +15,7 @@ const char* autoSaveBoundaryKindName(AutoSaveBoundaryKind kind)
     case AutoSaveBoundaryKind::SessionStart: return "session_start";
     case AutoSaveBoundaryKind::Count: return "count";
     case AutoSaveBoundaryKind::Timeout: return "timeout";
+    case AutoSaveBoundaryKind::SegmentStart: return "segment_start";
     }
     return "unknown";
 }

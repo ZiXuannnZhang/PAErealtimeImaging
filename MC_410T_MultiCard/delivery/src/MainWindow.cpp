@@ -365,6 +365,7 @@ MainWindow::MainWindow(QWidget *parent)
     // 右侧时域/频域图框也被连带撑宽超出可视区域。
     for (int i = 0; i < CARDS_PER_BOX; ++i) {
         if (!m_lblStats[i]) continue;
+        m_statsStyle[i]=m_lblStats[i]->styleSheet();
         m_lblStats[i]->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         m_lblStats[i]->setMinimumSize(0, 0);
         // 状态文本显式两行（卡号/触发/丢失/速率 + 处队/存队），标签自动按两行取高，
@@ -2331,6 +2332,7 @@ void MainWindow::onStartListenClicked()
                 }
 
                 // 先更新 UI，再异步删除 controller（避免在 slot 里同步 delete QObject）
+                clearSequenceSkew();
                 m_isListening = false;
                 m_listenerStopping = false;
                 if (m_isMeasuring) {
@@ -2729,13 +2731,38 @@ void MainWindow::startListeningWithIPs(const QVector<QString>& onlineIPs,
     connect(m_netController, &NetworkController::configAckFailed, this, [this](int cardIdx) {
         logMessage(QString("⚠️ 卡%1 配置确认失败，请检查链路后重新下发配置").arg(cardIdx + 1));
     });
+    connect(m_netController,&NetworkController::sequenceSkewDetected,this,
+            [this,source=m_netController](const paimage::CardSequenceSkewSnapshot& s) {
+        if (m_closing || source!=m_netController || m_skewSession==s.measurementSession) return;
+        if(!s.detected || !s.measurementSession || s.measurementSession!=m_syncDisplaySession) return;
+        m_skewSession=s.measurementSession;
+        QStringList offsets;
+        for (int i=0;i<s.cardCount;++i)
+            offsets<<QStringLiteral("卡%1 %2").arg(i+1).arg(CardStatusFormatting::offset(
+                s.cardObserved[i],s.offsetFromReference[i]));
+        const auto saving=s.writerFault ? QStringLiteral("原始数据写入故障，请检查保存目录和日志。") :
+            s.savingActive ? QStringLiteral("正在逐卡保存原始数据，以落盘确认为准。") :
+                             QStringLiteral("原始保存未开启。");
+        const auto message=QStringLiteral("跨卡同步与成像已暂停，本圈图像不完整。\n"
+            "相对卡%1的触发序号偏移为 %2。\n%3\n请将全部 %4 张采集卡一起断电重启，再开始新测量。")
+            .arg(s.referenceCard+1).arg(offsets.join("，")).arg(saving).arg(s.cardCount);
+        logMessage(message);
+        auto* box=new QMessageBox(QMessageBox::Critical,QStringLiteral("采集卡持续失步"),
+                                  message,QMessageBox::Ok,this);
+        box->setWindowModality(Qt::NonModal);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        m_skewWarning=box;
+        box->show();
+        onUpdateStatistics();
+    });
     connect(m_netController, &NetworkController::measurementPreparing,
             this, [this,source=m_netController](quint64 session) {
-                if (m_netController==source) { m_lastMeasurementFence=0; prepareRingMeasurement(session); }
+                if (m_netController==source) { m_syncDisplaySession=session; clearSequenceSkew(); m_lastMeasurementFence=0; prepareRingMeasurement(session); }
             });
     connect(m_netController, &NetworkController::measurementStarted,
             this, [this,source=m_netController](const QString& sessionId) {
         if (source!=m_netController) return;
+        clearSequenceSkew();
         m_isMeasuring = true;
         refreshMeasurementControls();
         pollFpga();
@@ -3832,6 +3859,15 @@ QString MainWindow::ringInputWarning() const
     return {};
 }
 
+void MainWindow::clearSequenceSkew()
+{
+    if (m_skewWarning) m_skewWarning->close();
+    m_skewSession=0;
+    for (int i=0;i<CARDS_PER_BOX;++i)
+        if (m_lblStats[i]) m_lblStats[i]->setStyleSheet(m_statsStyle[i]);
+    if (m_imagingEnabled) setRingImagingStatusText(QStringLiteral("等待新测量"));
+}
+
 void MainWindow::onUpdateStatistics()
 {
     // 告警冷却递减（每 2s timer tick 减 1）
@@ -3925,7 +3961,11 @@ void MainWindow::onUpdateStatistics()
     bool anyExceeds = false;
 
     // One round-consistent view for all card rows; don't block the GUI on the source.
-    const auto roundSnapshot = m_netController->tryCardRoundDisplaySnapshot();
+    auto roundSnapshot = m_netController->tryCardRoundDisplaySnapshot();
+    if (roundSnapshot && m_syncDisplaySession &&
+        roundSnapshot->round.measurementSession!=m_syncDisplaySession) roundSnapshot.reset();
+    if (m_skewSession && m_imagingEnabled)
+        setRingImagingStatusText(QStringLiteral("跨卡失步，成像暂停，本圈未完整"));
 
     for (int i = 0; i < CARDS_PER_DISPLAY_GROUP; ++i) {
         int globalCard = firstGlobal + i;
@@ -3944,6 +3984,10 @@ void MainWindow::onUpdateStatistics()
 
             const auto roundDisplay = roundSnapshot ? CardStatusFormatting::row(*roundSnapshot, globalCard)
                                                     : CardStatusFormatting::RoundDisplay{};
+            if (m_skewSession || (roundSnapshot && roundSnapshot->sequenceSkewDetected))
+                m_lblStats[i]->setStyleSheet("color:#ffd4ce;background-color:#752a24;font-weight:bold;");
+            else if (roundSnapshot && m_lblStats[i]->styleSheet().contains("#752a24"))
+                m_lblStats[i]->setStyleSheet(m_statsStyle[i]);
             m_lblStats[i]->setText(formatCardStatusText(virtualCardNum, s, roundDisplay));
             m_lblStats[i]->setToolTip(formatCardStatusTooltip(s, roundDisplay) + m_observationTooltip);
 
@@ -4874,6 +4918,7 @@ void MainWindow::finishWindowClose()
             return;
         }
         paimage::scan::noteTimeout();
+        paimage::scan::requestShutdownReports();
     }
     m_closeReady = true;
     QApplication::quit();
@@ -5854,6 +5899,10 @@ void MainWindow::feedImagingPulse()
         return;
     }
 
+    if (m_skewSession) {
+        setRingImagingStatusText(QStringLiteral("跨卡失步，成像暂停，本圈未完整"));
+        return;
+    }
     // ── 实时数据模式：从 DisplayBuffer 读取采集卡数据 ──
     if (!m_netController) return;
 
@@ -6221,8 +6270,10 @@ void MainWindow::bindRingRoundDirection(const paimage::RoundIdentity &round)
     }, Qt::QueuedConnection);
 }
 
-void MainWindow::setRingImagingStatusText(const QString& status)
+void MainWindow::setRingImagingStatusText(const QString& requested)
 {
+    const auto status=m_skewSession && m_imagingEnabled ?
+        QStringLiteral("跨卡失步，成像暂停，本圈未完整") : requested;
     m_lblImagingStatus->setText(status);
     m_lblImagingStatus->setToolTip(status);
     if (m_imagingDisplayWindow && m_imagingController && m_imagingController->isRingMode())

@@ -183,6 +183,7 @@ public:
                                  std::uint64_t imagingRevision = 0);
     frontend_filter::Config frontendFilterConfig() const { return m_frontendFilterConfig; }
     paimage::PhysicalRoundNormalizer::Snapshot physicalRoundSnapshot() const;
+    std::optional<paimage::CardSequenceSkewSnapshot> sequenceSkewSnapshot() const;
     std::optional<paimage::CardRoundDisplaySnapshot> tryCardRoundDisplaySnapshot() const;
     // 重新配置（采集时间改变时传入，无需重建线程）
     void reconfigure(const AcqConfig& config);
@@ -250,6 +251,7 @@ public:
     void updateAllStats();
 
 signals:
+    void sequenceSkewDetected(const paimage::CardSequenceSkewSnapshot& status);
     void statusMessage(const QString& msg, bool diagnosticOnly = false);
     void errorOccurred(const QString& msg);
     void cardStatusChanged(int cardIdx, bool active);

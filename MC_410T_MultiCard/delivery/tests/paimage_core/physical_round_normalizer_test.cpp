@@ -715,5 +715,21 @@ int main() {
         require(!last.newDistinct && last.roundGeneration==0 && last.policy.revision==1 &&
                 n.snapshot().lastDistinctTriggerTimeNs==2100000000LL,"post-boundary late cache keeps old phase");
     }
+    {
+        PhysicalRoundNormalizer n(2);
+        n.stageRoundPolicy({2,2,false,1.0,5});
+        n.beginSession(17);
+        for (int p=0;p<4;++p) {
+            auto a=n.commitCommonPosition(17,0,p,100+p,100+p,7,true);
+            if (!p) require(!n.stageRoundPolicy({1,0,false,1.0,6}),"stage after common head");
+            auto b=n.commitCommonPosition(17,0,p,101+p,100+p,7,false);
+            require(a.newDistinct && !b.newDistinct && b.triggerSeq==101+p &&
+                    b.controlsRemaining==unsigned(std::max(0,2-p)) && b.startupControls==2 &&
+                    a.roundComplete==(p==3) && !b.roundComplete && b.isFinalLogicalTrigger==(p==3) &&
+                    b.policy.revision==5,"per-card sequence and immutable common policy");
+        }
+        require(n.snapshot().physicalDistinctObserved==4 && n.snapshot().countBoundaryResets==1 &&
+                n.commitCommonPosition(17,1,0,104,200,9,true).policy.revision==6,"common count");
+    }
     std::cout << "PASS physical round normalizer contract (T1-T18, A1-A12, C4-C7, transactional round adoption)\n";
 }

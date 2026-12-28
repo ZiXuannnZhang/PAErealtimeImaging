@@ -13,7 +13,11 @@ module tb_paf8_core;
         .motor_dir(dirs),.state(state),.quiescent(quiet),.buzzer_alert_only(buzzer_alert_only));
     reg [7:0] p[0:254], reply[0:255];
     integer rlen=0, checks=0, start_cycle=0, k;
-    integer notices[0:5]='{default:0};
+    integer notices[0:5];
+    initial for(integer i=0;i<6;i=i+1) notices[i]=0;
+    integer daq_end=0, done_before;
+    wire offsets_done;
+    tb_stop_offsets offsets(offsets_done);
     integer ready_before,start_before,stop_before;
     always @(posedge clk)begin
         #2;if(rst_n && dut.notice_event!=0)notices[dut.notice_event]=notices[dut.notice_event]+1;
@@ -27,7 +31,7 @@ module tb_paf8_core;
     always @(posedge clk) begin
         cycle=cycle+1;
         if(tx_valid && tx_ready) begin reply[rlen]=tx_data; rlen=rlen+1; end
-        if(!rst_n) begin model_running=0; model_low=0; end
+        if(!rst_n) begin model_running=0; model_low=0; daq_end=0; end
         else begin
             if(dut.config_fire) model_low=dut.payload[2];
             if(dut.start_fire) begin
@@ -46,6 +50,10 @@ module tb_paf8_core;
                 relative=elapsed-model_delay[z];
                 expected=(relative%model_period[z]<model_width[z]) &&
                          (model_count[z]==0 || relative/model_period[z]<model_count[z]);
+            end
+            if(z==7) begin
+                if(expected && relative%model_period[z]==0) daq_end=cycle+model_width[z];
+                if(!model_running && cycle<daq_end) expected=1;
             end
             if(outputs[z] !== (expected ^ model_low[z]))
                 $fatal(1,"Wave mismatch channel %0d cycle %0d elapsed %0d",z,cycle,elapsed);
@@ -283,7 +291,87 @@ module tb_paf8_core;
             end
             stop_run();
         end
+        // Make CONFIG visible exactly on the last asserted or first idle edge.
+        for(integer after_end=0;after_end<2;after_end=after_end+1) begin
+            configure(1); p[2]=after_end ? 0 : 8'haa;
+            put32(123,2500);put32(127,1600);put32(131,0);
+            send_packet(8'h21,139);await_reply(8'hA0,5);start_run();
+            done_before=notices[3];
+            send_packet(8'h23,0);await_reply(8'hA0,5);
+            check(state==0 && !quiet && !dut.laser_active && !dut.mux_busy &&
+                  outputs[6:0]==model_low[6:0] && outputs[7]!=model_low[7],"only DAQ drains");
+            send_packet(8'h23,0);await_reply(8'hA0,5);
+            send_packet(8'h24,0);await_reply(8'hB9,43);
+            check(reply[3]==0 && reply[5]==0 && get_reply32(38)==1,"busy IDLE status");
+            configure();
+            while(cycle<daq_end-511+after_end) @(negedge clk);
+            send_packet(8'h21,139);
+            check(cycle==daq_end-1+after_end && quiet==after_end,"CONFIG sampling edge");
+            if(!after_end) begin
+                await_reply(8'hAF,6);
+                check(reply[4]==4 && state==0 && quiet && outputs==model_low,"last tick rejects CONFIG");
+            end else begin
+                await_reply(8'hA0,5);
+                check(state==1 && quiet,"first idle accepts CONFIG");
+            end
+            check(notices[3]==done_before && dut.emitted[7]==1,"no DONE or extra DAQ edge");
+            stop_run();
+        end
+        $display("B02 PASS polarity, immediate non-DAQ stop, busy STATUS, CONFIG last/next, no DONE");
+        wait(offsets_done);
         $display("PAF8_CORE_PASS checks=%0d cycles=%0d",checks,cycle); $finish;
     end
     initial begin #100000000; $fatal(1,"Core simulation timeout"); end
+endmodule
+
+// B01. At every offset fork the real uninterrupted HIGH state into a STOP
+// probe. Compare its successor to the real draining lane. This checks every
+// possible entry into the same countdown in linear rather than quadratic time.
+module tb_stop_offsets(output reg done);
+    reg clk=0, rst_n=0, start=0, stop=0, hard_stop=0;
+    reg [31:0] width;
+    wire wave, busy, rising, probe_wave, probe_busy, probe_rise, motor;
+    wire [31:0] emitted, probe_count;
+    `define PORTS .clk(clk),.rst_n(rst_n),.start(start),.hard_stop(hard_stop),.enable(1'b1), \
+        .period_ticks(width+32'd3),.width_ticks(width),.pulse_count(32'd0),.delay_ticks(64'd0), \
+        .inner_gap(64'd0),.outer_gap(64'd0),.inner_count(32'd1),.outer_count(32'd1), \
+        .group_size(32'd0),.group_gap(32'd0)
+    paf8_channel #(.FINISH_PULSE_ON_STOP(1)) draining(`PORTS,.stop(stop),
+        .asserted(wave),.busy(busy),.rising(rising),.emitted(emitted));
+    paf8_channel #(.FINISH_PULSE_ON_STOP(1)) probe(`PORTS,.stop(1'b1),
+        .asserted(probe_wave),.busy(probe_busy),.rising(probe_rise),.emitted(probe_count));
+    paf8_channel legacy(`PORTS,.stop(stop),.asserted(motor));
+    `undef PORTS
+    task automatic tick;
+        #1;clk=1;#1;clk=0;
+    endtask
+    task automatic sweep(input integer w);
+        width=w;rst_n=0;start=0;stop=0;tick();
+        rst_n=1;start=1;stop=1;tick();
+        if(wave || busy || emitted || rising || probe_rise || motor) $fatal(1,"STOP on edge");
+        stop=0;tick();start=0;
+        if(!wave || !motor || emitted!=1) $fatal(1,"missing first edge");
+        for(integer t=1;t<=w+4;t=t+1) begin
+            stop=(t==1 || t==3 || t==w/2);
+            if(t<=w) begin
+                probe.phase=3'd2;probe.ticks=w-t;probe.asserted=1;probe.emitted=1;
+            end
+            tick();
+            if(wave!==(t<w) || busy!==(t<w) || emitted!=1 || motor || rising ||
+               probe_wave!==wave || probe_busy!==busy || probe_count!=1 || probe_rise ||
+               (wave && (probe.ticks!=w-1-t || draining.ticks!=probe.ticks || probe.phase!=4)))
+                $fatal(1,"STOP width=%0d offset=%0d",w,t);
+        end
+        $display("B01 width=%0d STOP offsets 0..%0d PASS",w,w+1);
+    endtask
+    initial begin
+        done=0;
+        sweep(1);sweep(2);sweep(500);sweep(1000);sweep(500000);
+        start=1;stop=0;tick();start=0;stop=1;tick();hard_stop=1;tick();
+        if(busy || wave) $fatal(1,"hard stop");
+        hard_stop=0;stop=0;start=1;tick();start=0;stop=1;tick();rst_n=0;#1;
+        if(busy || wave || emitted) $fatal(1,"async reset");
+        $display("B01 repeated STOP, hard stop, async reset PASS");
+        done=1;
+    end
 endmodule

@@ -105,7 +105,7 @@ module paf8_core #(parameter integer FRAME_TIMEOUT=2500000)(
                                          ^ (scan_reversed && scan_axis==d);
     end endgenerate
     wire [31:0] return_period=period[return_axis[1:0]],return_width=width[return_axis[1:0]];
-    paf8_channel return_engine(.clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire || state==FAULT),
+    paf8_channel #(.FINISH_PULSE_ON_STOP(1'b0)) return_engine(.hard_stop(1'b0),.clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire || state==FAULT),
       .enable(return_enabled),.period_ticks(return_period),.width_ticks(return_width),
       .delay_ticks(return_delay),.pulse_count(return_count),.inner_gap(64'd0),.outer_gap(return_gap),
       .group_size(motor_group_size[return_axis[1:0]]),.group_gap(motor_group_gap[return_axis[1:0]]),.inner_count(32'd1),.outer_count(return_repeats),.asserted(return_asserted),.busy(return_busy),.emitted(return_emitted));
@@ -159,8 +159,8 @@ module paf8_core #(parameter integer FRAME_TIMEOUT=2500000)(
         if(g<3)begin
             assign lane_group_size=motor_group_size[g];assign lane_group_gap=motor_group_gap[g];
         end else begin assign lane_group_size=0;assign lane_group_gap=0;end
-        paf8_channel engine(
-            .clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire || state==FAULT),
+        paf8_channel #(.FINISH_PULSE_ON_STOP(g==7)) engine(
+            .clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire),.hard_stop(state==FAULT),
             .group_size(lane_group_size),.group_gap(lane_group_gap),
             .enable(enable_mask[g]),.period_ticks(period[g]),.width_ticks(width[g]),
             .delay_ticks(delay[g]),.pulse_count(count[g]),
@@ -234,7 +234,7 @@ module paf8_core #(parameter integer FRAME_TIMEOUT=2500000)(
     // Mirror the finite DAQ schedule at the shared cycle origin. The phase
     // only shifts the internal reference, preserving all real DAQ edges.
     wire mux_reference_rise;
-    paf8_channel mux_reference(.clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire || state==FAULT || state==DONE),
+    paf8_channel #(.FINISH_PULSE_ON_STOP(1'b0)) mux_reference(.hard_stop(1'b0),.clk(clk),.rst_n(rst_n),.start(start_fire),.stop(stop_fire || state==FAULT || state==DONE),
         .enable(mux_enable && mux_laser_clock),.period_ticks(period[7]),.width_ticks(width[7]),.pulse_count(count[7]),
         .delay_ticks(mux_reference_delay),.inner_gap(inner_gap[7]),.outer_gap(outer_gap[7]),
         .inner_count(inner_count[7]),.outer_count(outer_count[7]),.group_size(32'd0),.group_gap(32'd0),

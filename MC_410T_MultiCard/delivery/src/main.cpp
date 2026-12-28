@@ -4,6 +4,7 @@
 #include "PaimageAcquisition/TraceBundle.h"
 #include "PaimageAcquisition/BuildIdentity.h"
 #include "PaimageAcquisition/SettingsPath.h"
+#include "PaimageAcquisition/ScanReport.h"
 #include <QJsonDocument>
 #include <QDebug>
 #include <QStringList>
@@ -614,10 +615,17 @@ int main(int argc, char* argv[]) {
     identityJob.waitForFinished();
     // Export/background inspection jobs must finish before destroying the recorder.
     QThreadPool::globalInstance()->waitForDone();
+    const bool reportsStopped = paimage::scan::shutdownReports(3000);
+    if (!reportsStopped && recorder)
+        recorder->recordEvent("application", "扫描报告线程未在退出时限内停止",
+                              DiagnosticRecorder::Severity::Warning, {{"timeoutMs", 3000}});
     if (recorder) recorder->recordEvent("application", "程序正常退出", DiagnosticRecorder::Severity::Info,
-                                      {{"exitCode", ret}});
+                                      {{"exitCode", ret}, {"reportsStopped", reportsStopped}});
     diagnosticReady.store(false, std::memory_order_release);
     DiagnosticRecorder::shutdown();
+#ifdef _WIN32
+    qInstallMessageHandler(nullptr);
+#endif
 
     return ret;
 }

@@ -15,10 +15,10 @@ struct RawSaveTotals {
     std::uint64_t expected=0, admitted=0, confirmed=0, controls=0, excluded=0;
     std::uint64_t incomplete=0, sourceGap=0, truncated=0, interrupted=0;
     std::uint64_t queueFull=0, binding=0, writerRejected=0, otherRejected=0;
-    std::uint64_t consumerFailed=0, discarded=0, fragments=0;
+    std::uint64_t consumerFailed=0, discarded=0, fragments=0, unresolved=0, positionGaps=0;
     bool partial=false, variable=false, ioFault=false, orderUnknown=false;
     bool gap() const {
-        return incomplete || sourceGap || truncated || interrupted || queueFull ||
+        return unresolved || positionGaps || incomplete || sourceGap || truncated || interrupted || queueFull ||
             binding || writerRejected || otherRejected || consumerFailed || discarded ||
             ioFault || orderUnknown || confirmed != admitted ||
             (!partial && !variable && expected && expected != admitted);
@@ -33,11 +33,11 @@ struct RawSaveTotals {
         sourceGap+=o.sourceGap; truncated+=o.truncated; interrupted+=o.interrupted;
         queueFull+=o.queueFull; binding+=o.binding; writerRejected+=o.writerRejected;
         otherRejected+=o.otherRejected; consumerFailed+=o.consumerFailed;
-        discarded+=o.discarded; fragments+=o.fragments;
+        unresolved+=o.unresolved; positionGaps+=o.positionGaps; discarded+=o.discarded; fragments+=o.fragments;
         partial|=o.partial; variable|=o.variable; ioFault|=o.ioFault; orderUnknown|=o.orderUnknown;
     }
 };
-enum class RowKind { Other, Official, Fragment, RejectedFragment };
+enum class RowKind { Other, Official, Fragment, RejectedFragment, Unresolved };
 struct RawSaveReceipt {
     RoundIdentity round;
     int card=0;
@@ -72,12 +72,12 @@ struct RawSaveAudit {
     RawSaveTotals totals;
     std::string firstFragment;
     RawSaveSink report;
-    bool fragment=false;
+    bool fragment=false, unresolved=false;
     uint64_t eventId=0, complete=0;
     std::vector<std::string> paths;
     RawSaveReceipt receipt(const char* label) const {
         return {round,scope->card,scope->capture,totals,label,firstFragment,
-            !fragment ? RowKind::Official : totals.admitted ? RowKind::Fragment : RowKind::RejectedFragment,
+            unresolved ? RowKind::Unresolved : !fragment ? RowKind::Official : totals.admitted ? RowKind::Fragment : RowKind::RejectedFragment,
             eventId,complete,paths};
     }
     std::int64_t nextIndex=0; // source only; sequence anomaly, never reorders data
@@ -88,7 +88,7 @@ struct RawSaveAudit {
         // Missing in one round and an extra column elsewhere never cancel.
         scope->completed.orderUnknown |= totals.gap() &&
             (totals.admitted != totals.expected || totals.admitted != totals.confirmed);
-        auto r=receipt(fragment ? "fragment" : "round");
+        auto r=receipt(unresolved ? "unresolved" : fragment ? "fragment" : "round");
         if (report) report(r);
         scope->publish(r);
     }

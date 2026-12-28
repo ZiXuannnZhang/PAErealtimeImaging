@@ -93,6 +93,9 @@ class FpgaController
     bool quit = false, opened = false, startAttempted_ = false, temporary = false, cancelConnect = false;
     bool recheckIdle_ = false;
     bool allowFinalPublish_ = false, stoppingStart_ = false;
+    bool stopDaqWidthKnown_ = false;
+    uint32_t stopDaqWidthTicks_ = 0;
+    std::atomic<bool> shuttingDown_{false};
     uint32_t stopRunId_ = 0;
     uint64_t stopConnGen_ = 0;
     bool buzzerAlertOnly_ = false, buzzerSyncPending_ = false, buzzerUnsupported_ = false;

@@ -7,14 +7,21 @@ module tb_paf8_nested;
         .tx_valid(tx_valid),.tx_data(tx_data),.tx_ready(1'b1),.pulse_out(outputs),.motor_dir(dirs),.state(state),.quiescent(quiet));
     reg [7:0] config_frame[0:254],oracle[0:32767],dir_oracle[0:32767],motion_frame[0:49],start_frame[0:7],stop_frame[0:3];
     integer elapsed=-1,scenario,checks=0;bit monitor=0,stopping=0;
+    integer drain_until=-1;
     always @(posedge clk) begin
         if(dut.start_fire)begin elapsed=0;monitor=1;end
         else if(monitor)elapsed=elapsed+1;
-        if(dut.stop_fire)begin monitor=0;stopping=1;end
+        if(dut.stop_fire)begin
+            monitor=0;stopping=1;drain_until=elapsed;
+            // Preserve only the active-low run already present before STOP.
+            if(elapsed>0 && !oracle[elapsed-1][7])
+                while(drain_until<32768 && !oracle[drain_until][7])drain_until=drain_until+1;
+        end else if(stopping) elapsed=elapsed+1;
         #1;
         if(monitor && elapsed<32768 && outputs!==oracle[elapsed])$fatal(1,"Nested oracle case=%0d tick=%0d actual=%02x expected=%02x",scenario,elapsed,outputs,oracle[elapsed]);
         if(monitor && elapsed<32768 && dirs!==dir_oracle[elapsed][2:0])$fatal(1,"DIR case=%0d tick=%0d actual=%x expected=%x",scenario,elapsed,dirs,dir_oracle[elapsed]);
-        if(stopping && outputs!==8'haa)$fatal(1,"Nested STOP did not idle outputs");
+        if(stopping && outputs!==(elapsed<drain_until ? 8'h2a : 8'haa))
+            $fatal(1,"Nested STOP waveform mismatch at %0d",elapsed);
     end
     task automatic byte_in(input reg[7:0] b);
         @(negedge clk);rx_data=b;rx_valid=1;@(negedge clk);rx_valid=0;

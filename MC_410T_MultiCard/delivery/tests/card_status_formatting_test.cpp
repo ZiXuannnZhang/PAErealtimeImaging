@@ -130,6 +130,25 @@ int main(int argc, char** argv)
         }
     }
 
+    using State=paimage::SyncAdmissionState;
+    auto status=[&]{return CardStatusFormatting::text(1,stats,CardStatusFormatting::row(snapshot,0));};
+    snapshot.syncState=State::Probing;
+    ok=check(status().endsWith(" | 核对同步"),"probing") && ok;
+    snapshot.syncState=State::Unconfirmed;
+    ok=check(status().endsWith(" | 同步未确认"),"expired") && ok;
+    snapshot.syncState=State::ConfirmedSkew;
+    snapshot.referenceCard=-1;
+    ok=check(!CardStatusFormatting::row(snapshot,0).detail.contains("卡0"),"no invalid reference") && ok;
+    snapshot.referenceCard=1;
+    ok=check(status().endsWith(" | 失步(未观测)") &&
+             CardStatusFormatting::tooltip(stats,CardStatusFormatting::row(snapshot,0)).contains("偏移 未观测"),
+             "unknown is never zero") && ok;
+    snapshot.cardObserved[0]=true;
+    ok=check(status().endsWith(" | 失步(0)"),"zero") && ok;
+    snapshot.sequenceSkewOffset[0]=1;
+    ok=check(status().endsWith(" | 失步(+1)"),"signed") && ok;
+    snapshot.sequenceSkewOffset[0]=-1;
+    ok=check(status().endsWith(" | 失步(-1)"),"negative") && ok;
     if (ok)
         QTextStream(stdout) << "PASS card status formatting" << Qt::endl;
     return ok ? 0 : 1;

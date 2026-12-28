@@ -41,6 +41,8 @@ class SerialTransport
     virtual void beforeStart() {}
     virtual void open(const std::string &port) = 0;
     virtual void close() = 0;
+    virtual Bytes exchangeWithTimeout(const Bytes &frame, const std::atomic<bool> &cancel,
+                                      std::chrono::milliseconds) { return exchange(frame, cancel); }
     virtual Bytes exchange(const Bytes &frame, const std::atomic<bool> &cancel) = 0;
 };
 
@@ -57,6 +59,7 @@ class Win32SerialTransport final : public SerialTransport
     void open(const std::string &port) override;
     void close() override;
     Bytes exchange(const Bytes &, const std::atomic<bool> &) override;
+    Bytes exchangeWithTimeout(const Bytes &, const std::atomic<bool> &, std::chrono::milliseconds) override;
 
   private:
     ReadTimeoutCache timeout_;
@@ -72,6 +75,11 @@ class SimulatedPaf8Firmware final : public SerialTransport
     void open(const std::string &port) override;
     void close() override;
     Bytes exchange(const Bytes &, const std::atomic<bool> &) override;
+    Bytes exchangeWithTimeout(const Bytes &, const std::atomic<bool> &, std::chrono::milliseconds) override;
+    void setStopDrainBusyReplies(int count) {
+        std::lock_guard guard(mutex_);
+        nextDrain_ = count;
+    }
     std::atomic<bool> buzzerAlertOnly{false};
     std::atomic<uint8_t> minorVersion{7};
     std::atomic<bool> offline{false}, busy{false}, wrongVersion{false};
@@ -114,6 +122,8 @@ class SimulatedPaf8Firmware final : public SerialTransport
     std::chrono::steady_clock::time_point lastStop_{};
     Status status_{};
     std::string port_;
+    bool draining_ = false;
+    int nextDrain_ = 0, drain_ = 0;
     int opens_ = 0;
     bool open_ = false, motionReady_ = false;
     uint64_t now_ = 0, end_ = 0;

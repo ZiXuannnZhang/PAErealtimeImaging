@@ -38,6 +38,7 @@ std::int64_t PhysicalRoundNormalizer::timeoutToNs(double seconds) {
 }
 
 void PhysicalRoundNormalizer::resetSessionLocked(std::uint64_t measurementSession) {
+    roundPolicies_.clear();
     measurementSession_ = measurementSession;
     roundGeneration_ = 0;
     physicalDistinctObserved_ = 0;
@@ -45,6 +46,7 @@ void PhysicalRoundNormalizer::resetSessionLocked(std::uint64_t measurementSessio
     logicalDistinctAccepted_ = 0;
     countBoundaryResets_ = 0;
     timeoutBoundaryResets_ = 0;
+    lastSpan_=0;
     lastCompletedPhysicalDistinctCount_ = 0;
     lastCompletedStartupFilteredCount_ = 0;
     resetCurrentRoundLocked();
@@ -54,6 +56,7 @@ void PhysicalRoundNormalizer::resetSessionLocked(std::uint64_t measurementSessio
 
 void PhysicalRoundNormalizer::resetCurrentRoundLocked() {
     currentLogicalDistinctCount_ = 0;
+    span_=0;
     currentPhysicalDistinctCount_ = 0;
     currentStartupFilteredCount_ = 0;
     lastDistinctTriggerTimeNs_ = 0;
@@ -65,6 +68,7 @@ void PhysicalRoundNormalizer::resetCurrentRoundLocked() {
 }
 
 void PhysicalRoundNormalizer::latchCompletedRoundLocked() {
+    lastSpan_=span_;
     lastCompletedPhysicalDistinctCount_ = currentPhysicalDistinctCount_;
     lastCompletedStartupFilteredCount_ = currentStartupFilteredCount_;
 }
@@ -74,6 +78,13 @@ void PhysicalRoundNormalizer::beginSession(std::uint64_t measurementSession) {
     resetSessionLocked(measurementSession);
 }
 
+void PhysicalRoundNormalizer::breakCommonSegment() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    latchCompletedRoundLocked();
+    resetCurrentRoundLocked();
+    ++roundGeneration_;
+    adoptPendingPolicyLocked();
+}
 void PhysicalRoundNormalizer::endSession() {
     std::lock_guard<std::mutex> lock(mutex_);
     resetCurrentRoundLocked();
@@ -86,7 +97,7 @@ bool PhysicalRoundNormalizer::stageRoundPolicy(const PhysicalRoundPolicy& policy
     const auto timeoutNs = timeoutToNs(policy.timeoutSec);
     std::lock_guard<std::mutex> lock(mutex_);
     pendingPolicy_ = PendingPolicy{policy, timeoutNs};
-    if (currentPhysicalDistinctCount_ != 0) return false;
+    if (span_) return false;
     adoptPendingPolicyLocked();
     return true;
 }
@@ -179,6 +190,74 @@ PhysicalRoundClassification PhysicalRoundNormalizer::bindKnownOldTail(PhysicalRo
     return old;
 }
 
+PhysicalRoundClassification PhysicalRoundNormalizer::commitCommonPosition(
+    std::uint64_t session, std::uint64_t generation, std::uint64_t position,
+    std::uint16_t seq, std::int64_t observed, std::uint64_t limit, bool first, bool vacant) {
+    std::vector<PhysicalRoundEvent> events;
+    PhysicalRoundClassification r;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (session != measurementSession_ || (first && generation != roundGeneration_))
+            throw std::logic_error("stale common position");
+        if (first) {
+            roundPolicies_.emplace(generation,policy_);
+            if (roundPolicies_.size()>16) roundPolicies_.erase(roundPolicies_.begin());
+        }
+        r.policy=roundPolicies_.at(generation);
+        r.measurementSession=session;
+        r.roundGeneration=generation;
+        r.triggerSeq=seq;
+        r.imagingTriggerLimit=limit;
+        r.newDistinct=first && !vacant;
+        r.startupControls=r.policy.startupControls;
+        if (position<r.startupControls) {
+            r.controlsRemaining=r.startupControls-position;
+            r.decision=PhysicalTriggerDecision::OperationalStartupControl;
+        } else {
+            r.logicalTriggerIndex=position-r.startupControls;
+            r.isFinalLogicalTrigger=!r.policy.disableCount &&
+                position-r.startupControls+1==r.policy.logicalTriggers;
+        }
+        if (!first) return r;
+        if (position!=span_) throw std::logic_error("nonconsecutive common position");
+        ++span_;
+        if (!vacant) {
+            ++physicalDistinctObserved_;
+            ++currentPhysicalDistinctCount_;
+        }
+        if (!position) events.push_back(eventLocked(PhysicalRoundEvent::Kind::RoundStarted,seq));
+        if (!vacant && observed>0 && observed>=lastDistinctTriggerTimeNs_) {
+            lastDistinctTriggerTimeNs_=observed;
+            lastDistinctTriggerSeq_=seq;
+            hasLastDistinctTrigger_=true;
+        }
+        if (position+1>=r.startupControls) state_=PhysicalRoundState::CollectingScan;
+        if (r.controlsRemaining) {
+            if (!vacant) {
+                ++currentStartupFilteredCount_;
+                ++operationalControlFiltered_;
+                events.push_back(eventLocked(PhysicalRoundEvent::Kind::ControlFiltered,seq));
+            }
+        } else {
+            if (!vacant) {
+                ++currentLogicalDistinctCount_;
+                ++logicalDistinctAccepted_;
+            }
+            if (r.isFinalLogicalTrigger) {
+                r.roundComplete=true;
+                latchCompletedRoundLocked();
+                ++countBoundaryResets_;
+                resetCurrentRoundLocked();
+                ++roundGeneration_;
+                events.push_back(eventLocked(PhysicalRoundEvent::Kind::CountBoundary,seq));
+                adoptPendingPolicyLocked();
+            }
+        }
+    }
+    for (const auto& event:events) notify(event);
+    return r;
+}
+
 PhysicalRoundClassification PhysicalRoundNormalizer::classify(
     std::uint64_t measurementSession, std::uint16_t triggerSeq,
     std::int64_t observedMonotonicNs, std::uint64_t imagingTriggerLimit) {
@@ -230,6 +309,7 @@ PhysicalRoundClassification PhysicalRoundNormalizer::classify(
             result.controlsRemaining = policy_.startupControls - currentStartupFilteredCount_;
         ++physicalDistinctObserved_;
         ++currentPhysicalDistinctCount_;
+        ++span_;
         if (currentPhysicalDistinctCount_ == 1)
             events.push_back(eventLocked(PhysicalRoundEvent::Kind::RoundStarted, triggerSeq));
 
@@ -356,7 +436,7 @@ void PhysicalRoundNormalizer::setConfiguredLogicalTriggersPerRound(std::uint64_t
 void PhysicalRoundNormalizer::setStartupFilterTriggerCount(std::uint64_t count) {
     std::lock_guard<std::mutex> lock(mutex_);
     policy_.startupControls = count;
-    if (currentPhysicalDistinctCount_ == 0) {
+    if (!span_) {
         state_ = policy_.startupControls == 0
             ? PhysicalRoundState::CollectingScan
             : PhysicalRoundState::AwaitingControl;
@@ -396,6 +476,7 @@ PhysicalRoundNormalizer::Snapshot PhysicalRoundNormalizer::snapshot() const {
     result.currentLogicalDistinctCount = currentLogicalDistinctCount_;
     result.startupFilterTriggerCount = policy_.startupControls;
     result.disableCountBoundary = policy_.disableCount;
+    result.span=span_; result.lastCompletedSpan=lastSpan_;
     result.currentPhysicalDistinctCount = currentPhysicalDistinctCount_;
     result.currentStartupFilteredCount = currentStartupFilteredCount_;
     result.lastCompletedPhysicalDistinctCount = lastCompletedPhysicalDistinctCount_;

@@ -47,6 +47,11 @@ struct FileRolloverInfo {
 //   FileRolloverInfo::reason == "sequence_collision" 留痕）。
 // ────────────────────────────────────────────────────────────────
 // ============================================================
+struct IsolationPaths {
+    QString directory, manifest, index;
+};
+IsolationPaths isolationPaths(const QString& root, quint64 session, quint64 request, bool segment);
+
 class FileSaver : public QThread {
     Q_OBJECT
 

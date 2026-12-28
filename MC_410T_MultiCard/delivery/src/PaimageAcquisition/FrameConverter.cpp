@@ -40,6 +40,12 @@ void FrameConverter::tagSaveOverride(Frame frame,std::uint64_t session,std::uint
     if(!entry||entry->source.lock()!=frame){entry=std::make_shared<Entry>();entry->source=frame;}
     entry->saveOverride=Entry::SaveOverride{session,round,generation,late};
 }
+void FrameConverter::tagSaveUnresolved(Frame f,uint64_t round,uint64_t request,std::string root,std::string reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& e=entries_[f.get()];
+    if(!e || e->source.lock()!=f) { e=std::make_shared<Entry>(); e->source=f; }
+    e->saveOverride=Entry::SaveOverride{f->measurementSession,round,0,false,request,std::move(root),std::move(reason)};
+}
 TriggerGroupPtr FrameConverter::convertForSave(Frame frame){
     std::optional<Entry::SaveOverride> override;
     auto source=convert(frame,&override);
@@ -50,7 +56,16 @@ TriggerGroupPtr FrameConverter::convertForSave(Frame frame){
     result->measurementSession=override->session;result->roundGeneration=override->round;
     result->sessionGen=override->generation;result->normalizationApplied=true;
     result->physicalDecision=PhysicalTriggerDecision::LogicalScan;result->saveForceLate=override->late;
-    result->saveTailCandidate=!override->late;
+    result->saveForceUnresolved=!override->reason.empty();
+    result->saveTailCandidate=!override->late && !result->saveForceUnresolved;
+    if (result->saveForceUnresolved) {
+        result->saveRequestId=override->request;
+        result->saveUnresolvedRoot=override->root;
+        result->saveUnresolvedReason=override->reason;
+        result->saveFirstNs=frame->first;
+        result->saveClosedNs=frame->closed;
+        result->saveIngressId=frame->firstIngressId;
+    }
     return result;
 }
 void FrameConverter::tagSaveSession(Frame frame, std::uint64_t generation, const std::shared_ptr<const std::string>& captureId){

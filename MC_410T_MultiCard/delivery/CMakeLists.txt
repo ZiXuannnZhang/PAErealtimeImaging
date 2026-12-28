@@ -137,6 +137,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/PaimageAcquisition/FrameConverter.cpp
     src/PaimageAcquisition/HostOutput.cpp
     src/PaimageAcquisition/ScanReport.cpp
+    src/PaimageAcquisition/CardSequenceSkew.cpp
+    src/PaimageAcquisition/SyncAdmission.cpp
     src/PaimageAcquisition/PhysicalRoundNormalizer.cpp
     src/PaimageAcquisition/Backend.cpp
     src/PaimageAcquisition/NetworkControllerPaimage.cpp)
