@@ -20,6 +20,7 @@
 //   W1-W6 写盘失败必须停保存 + 告警 + A/B 双侧按记录边界回退（FILESAVER_TEST_SEAM）
 
 #include "PaimageAcquisition/HostOutput.h"
+#include "PaimageAcquisition/ScanReport.h"
 #include "FileSaver.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
@@ -248,6 +249,8 @@ struct RoundFixture {
         const auto stopped = output.stopSaving();
         require(until([&] { return output.savingApplied(stopped); }), "saving stopped");
         output.stop();
+        // The asynchronous report still owns work targeting currentRoot.
+        require(scan::drain(), "fixture reports drained before directory cleanup");
     }
 
     std::vector<PhysicalRoundEvent> snapshotEvents()
@@ -1197,6 +1200,7 @@ int main(int argc, char** argv)
         if (bothFault)
             require(until([&] { return healthy == 0; }), "last healthy card fault is visible");
         output.stop(); // Listener exit uses the same settlement as explicit stop.
+        require(scan::drain(), "fault reports drained before directory cleanup");
         require(results.size() == 2, "listener settled request for both cards");
         check(results[0].admitted == 1 && results[0].rejected == 1 &&
               results[0].failed == 1 && results[0].ioFault, "callback exception is attributed");
@@ -1206,6 +1210,8 @@ int main(int argc, char** argv)
             check(result.admitted == result.confirmed + result.discarded + result.failed,
                   "per-card receipt balances at the request boundary");
     }
+    // Join the report service while Qt logging is still alive.
+    check(until([] { return scan::finishReports(); }), "report service exited");
     if (g_failures == 0) {
         std::cout << "filesaver_round_boundary_test: ALL PASS\n";
         return 0;

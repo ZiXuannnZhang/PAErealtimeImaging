@@ -506,7 +506,7 @@ if(WIN32)
     # FILESAVER_TEST_SEAM 只开给本目标（该目标自行编译一份 FileSaver.cpp），
     # 生产目标 MC410T_Receiver 的 FileSaver 不含任何故障注入口。
     target_compile_definitions(filesaver_round_boundary_test PRIVATE
-        FILESAVER_TEST_SEAM WIN32_LEAN_AND_MEAN NOMINMAX)
+        FILESAVER_TEST_SEAM WIN32_LEAN_AND_MEAN NOMINMAX PAIMAGE_TEMP_SCAN_JOURNAL)
     target_link_libraries(filesaver_round_boundary_test PRIVATE paimage_socket Qt6::Core)
     add_test(NAME filesaver_round_boundary_test COMMAND filesaver_round_boundary_test)
     add_executable(ring_round_ui_state_test ring_round_ui_state_test.cpp
