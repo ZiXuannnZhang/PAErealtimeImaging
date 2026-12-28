@@ -1,5 +1,22 @@
 # PAERealtimeImaging 当前项目状态
 
+## 2026-12-28 多卡同步准入加固、40 Hz 突发恢复与退出死锁修复（V4.1–V4.3.1）
+
+- **分支与提交**：开发分支 `codex/fpga-ui-layout-polish-20261221-212645`，在 `a6ea5df` 之上提交 `6793171a1e4c9ea2ec9dbc03915301df1de0a41f`（55 文件，`+6457 / -135`），已快进推送至 `origin/codex/fpga-ui-layout-polish-20261221-212645`（`135c2f4..6793171`）；版本号保持 `v1.1.0`，`release/v1.1.0` 与 `origin/main` 暂未推进。
+- **核心改动**：
+  1. **多卡失步检测与有界准入（V4.1–V4.2）**：新增 `CardSequenceSkew.{h,cpp}`、`SyncAdmission.{h,cpp}` 并联动 `HostOutput`、`PhysicalRoundNormalizer`、`FileSaver`、`AutoSaveRoundCoordinator`、`RawSaveAudit`、`MainWindow` 等模块，实时识别中途停止等引发的跨卡 `triggerSeq` 偏置，确认失步后进入状态 `3` 单向拦截错位合流并保留原始排查证据；引入 4.5 ms 边界保护与重频校验，确保 ≤ 40 Hz 稳态零误杀。
+  2. **PAF8 DAQ 停机脉冲防截断（V4.1，`PAEIICM/`）**：`paf8_channel.sv` / `paf8_core.sv` 仅对 DAQ 通道（`g==7`）启用 `FINISH_PULSE_ON_STOP=1'b1`，正常 `STOP` 时补完当前高电平（`FAULT` 仍立即 `hard_stop`），配套 `tb_paf8_core.sv` / `tb_paf8_nested.sv` 仿真；上位机 `FpgaController` / `SerialTransport` 新增 `exchangeWithTimeout` 与 `STOP` 排空忙等待（详见 `PAEIICM/PROJECT_STATUS.md`）。
+  3. **40 Hz 突发微抖动缺块修复（V4.3）**：`SyncAdmission` 增加频率自适应准入预算 `admissionBudgetNs(t) = max(4*t, min(8*t, 200 ms))`（40 Hz 预算 200 ms）与同轮严格 `Proof` 位置链桥接；现场 2400 触发突发回放由 V4.2 的 199/200 恢复至 200/200 完整块（`v4_3_r11` 1433/1433，失步样本 `9bbf0767` 7197/7197 仍零误放行）。
+  4. **生产异常退出死锁修复（V4.3.1）**：`ScanReport.{h,cpp}` 新增惰性保护的 `requestShutdownReports()` 与幂等有限等待 `shutdownReports(timeoutMs)`，通过独立 `joinMutex`（恒在 `mutex` 之外）与锁内原子 `snapshotRequested` 消除 `.unsettled` 重复落盘；`Service` 改为进程生命周期单例并注册 `qAddPostRoutine` 在 Qt 日志系统销毁前回收工作线程，彻底消除 Windows CRT `atexit` `~Service()` `thread.join()` 与 `QLoggingCategory::defaultCategory()` 互锁；`MainWindow::finishWindowClose()` 5 秒超时后立即调用 `requestShutdownReports()`，`main.cpp` 在 `DiagnosticRecorder::shutdown()` 前显式 `shutdownReports(3000)` 并在 `#ifdef _WIN32` 下调用 `qInstallMessageHandler(nullptr)`。
+- **离线验证与独立复核（隔离构建 `build/v4_3_1-tests` 与 `build/v4_3_1-app`）**：
+  - `scan_report_shutdown_test`（新增，4 组父子进程硬超时用例）：修复前基线复现 Case 1 连续 10/10 超时挂死及 Case 3 `holdWriter` 退出挂死；修复后 Case 1 10/10 在 `107–517 ms` 退出码 `0`，Case 2/3 各仅生成 1 份 `format=2` 有效 `.unsettled` 且有限时间退出码 `0`，Case 4a/4b 均通过；
+  - `filesaver_round_boundary_test` 单独 5 连跑 5/5 通过（`2364–3586 ms`）；
+  - 全量串行回归（`-j 1`）：`build/v4_3_1-tests` **104/104 PASS**（`503.32 s`，含 `v4_3_r11` 1433/1433、`v4_2_boundary` 559/559、`v4_1_r01..r09`、`v4_*`、`scan_report_shutdown_test`），`build/v4_3_1-app` **61/61 PASS**（`354.09 s`，含 `mainwindow_png_shutdown_test`、`scan_return`、`v4_ui_*`）；
+  - 独立复核复跑核心/UI 10 项关键用例 10/10 一次通过，并核验异机绿色包 `PAE_V4.3.1_Win64_1838c1c7.zip`（33 文件，SHA-256 `582eefee1e57bb44638b43d5e0c1adeb6424180a79d89acb316fc1b18ff451e8`，内嵌快照 `1838c1c7215c8d10bd411f4c042d006bff2532ae`）隔离 PATH Qt 探针与双增强 GPU 2 块自检全通过。
+- **实机验证与剩余边界**：
+  - 用户已使用 `PAE_V4.3.1_Win64_1838c1c7.zip` 完成联合采集卡与示波器实机测试，未发现阻塞点，本轮验收收尾。
+  - 剩余边界：物理电机带载转向/复位与物理 Laser 1 / Laser 2 带载联调仍待后续挂机实测；`PAEIICM/firmware_v6_8/rtl/` 的 `FINISH_PULSE_ON_STOP` 改动已完成仿真，若需固化到板端需按 `PAEIICM/firmware_v6_8/BUILD_AND_FLASH.md` 重新综合并烧录。
+
 ## 2026-12-26 自动复位与仅 CLK 预热
 
 基线 `70ef1ac`，初版源码和测试 `964eb6e`，收口修复源码和测试 `1ace08c`（`1ace08c6d54cced39ce9f8447391873ea7cfb8b4`）。仅本地分支 `codex/fpga-ui-layout-polish-20261221-212645` 验证，`v1.1.0` 与 `PAF8 v6.8` 保持不变，正式目录 `MC_410T_MultiCard/delivery/build/mingw_debug/bin` 未更新。隔离构建目录为 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug`（候选程序 `bin/PAimageReceiverDiagnostics_v_1_1_0.exe`）。原始日志保存在同级 `auto-return-evidence`，两档截图在隔离目录 `fpga-shots-100` 和 `fpga-shots-125`。

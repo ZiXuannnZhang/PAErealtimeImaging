@@ -1,6 +1,20 @@
 # HANDOFF — PAERealtimeImaging 当前接力入口
 
-## 当前交接（2026-12-26）自动复位与仅 CLK 预热
+## 当前交接（2026-12-28）V4.1–V4.3.1 多卡同步准入、40 Hz 突发恢复与退出死锁修复（已实机通过并推送）
+
+- **分支与最新源码提交**：`codex/fpga-ui-layout-polish-20261221-212645`（`6793171a1e4c9ea2ec9dbc03915301df1de0a41f`，已快进推送至 `origin/codex/fpga-ui-layout-polish-20261221-212645`，版本保持 `v1.1.0`）。
+- **已验证交付与证据**：
+  - 本轮软件回归：`MC_410T_MultiCard/delivery/build/v4_3_1-tests` 串行 **104/104 PASS**、`build/v4_3_1-app` 串行 **61/61 PASS**；完整验收日志位于 `build/v4_3_1-evidence/VERIFICATION_V4_3_1.md`（均在 `.gitignore` 内不入库）。
+  - 异机实测包：`PAE_V4.3.1_Win64_1838c1c7.zip`（SHA-256 `582eefee1e57bb44638b43d5e0c1adeb6424180a79d89acb316fc1b18ff451e8`，位于工作树外部归档目录 `../v43_1-accept/`）。用户已使用该包完成联合采集卡与示波器实机测试，未发现阻塞点。
+- **关键冻结契约（后续迭代不得破坏）**：
+  1. **多卡失步锁定与 40 Hz 准入（`CardSequenceSkew` / `SyncAdmission`）**：`state=3` 确认失步后单向拦截错位合流，需复位采集卡恢复；`admissionBudgetNs(t)` 保留 `t <= 0` 保护及 40 Hz 下 200 ms 预算；`Proof` 仅限同轮严格位置链桥接，不可跨轮或绕过失步锁。
+  2. **扫描报告退出链（`ScanReport` / `MainWindow` / `main.cpp`）**：禁止把 `Service` 改回在 CRT `atexit` 中执行 `thread.join()` 的局部静态析构对象；保持 `joinMutex` 恒在 `mutex` 之外、`g_service` 惰性保护、生产 `.unsettled` 落盘路径 `AppLocalDataLocation/diagnostics/scan` 与 `main.cpp` 退出顺序（`QThreadPool::waitForDone` → `shutdownReports(3000)` → `DiagnosticRecorder::shutdown` → `qInstallMessageHandler(nullptr)`）。
+  3. **串行回归纪律**：`v4_3_1-tests` / `v4_3_1-app` 共用本机端口与 IPC 命名，复跑 `ctest` 须严格串行（`-j 1`）。
+- **后续工作入口与边界**：
+  - 后续开发可基于 `origin/codex/fpga-ui-layout-polish-20261221-212645` 最新提交继续演进，或按需整合至发布/主分支；
+  - 物理电机带载与物理 Laser 1 / Laser 2 带载测试仍待后续挂机复核；若需在硬件板端启用 `PAEIICM/firmware_v6_8/rtl/` 新增的 DAQ 停机脉冲补完（`FINISH_PULSE_ON_STOP`），需另行综合并烧录固件。
+
+## 历史交接（2026-12-26）自动复位与仅 CLK 预热
 
 源码与回归提交：`964eb6e`（基于 `70ef1ac`）→ 收口修复 `1ace08c`（`Uncertain` 单击恢复 `STOP`、`queueAutoReturnEvent` 改用 `QPointer<NetworkController>`、`paimage_start_overflow` 溢出测试竞态修复）。洁净树串行回归：`paimage_start_overflow` 10/10、`build/tests` 74/74、`auto-return-warmup-mingw_debug` 59/59（含 `scan_return` 与 100%/125% DPI 集成测试）。运行候选使用 `MC_410T_MultiCard/delivery/build/auto-return-warmup-mingw_debug/bin/PAimageReceiverDiagnostics_v_1_1_0.exe` 和同目录配套运行库。正式 `build/mingw_debug/bin` 未更新。离线证据见 `MC_410T_MultiCard/delivery/build/auto-return-evidence`。
 

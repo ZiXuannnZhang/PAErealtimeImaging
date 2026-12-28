@@ -1,5 +1,15 @@
 # PAERealtimeImaging
 
+## 多卡同步准入加固、40 Hz 突发恢复与退出死锁修复（V4.1–V4.3.1，2026-12-28）
+
+开发分支 `codex/fpga-ui-layout-polish-20261221-212645` 已在 `a6ea5df` 之上提交并快进推送 `6793171`（`origin/codex/fpga-ui-layout-polish-20261221-212645`，版本保持 v1.1.0）。本轮闭环实机中途停止触发的跨卡序号偏置、40 Hz 实时成像突发微抖动缺块以及异常/超时退出死锁三类问题：
+
+- **跨卡序号失步拦截与有界同步准入（V4.1–V4.2）**：新增 `CardSequenceSkew` 与 `SyncAdmission`，在采集源侧实时判定多卡 `triggerSeq` 偏置并单向锁定（`state=3` 拦截错位合流并提示复位采集卡），配合 4.5 ms 边界保护与稳态重频跟踪保证 ≤ 40 Hz 稳态零误杀；`PAEIICM` 同步补齐 DAQ 通道停机脉冲补完 RTL（`FINISH_PULSE_ON_STOP`）与上位机 `STOP` 排空超时等待。
+- **40 Hz 突发微抖动缺块修复（V4.3）**：引入频率自适应准入预算 `admissionBudgetNs(t)`（40 Hz 下 200 ms）与同轮 `Proof` 位置链桥接，消除宿主机短时抖动引发的 199/200 缺块及终帧 PNG 无法落盘，同时保持失步样本零误放行。
+- **生产异常退出死锁修复（V4.3.1）**：`ScanReport` 改为进程生命周期单例并接入 `qAddPostRoutine` 自动停机，新增幂等有限等待 `requestShutdownReports()` / `shutdownReports()`；`MainWindow::finishWindowClose()` 5 秒超时后立即非阻塞通知停机，`main.cpp` 在销毁 `DiagnosticRecorder` 前显式 `shutdownReports(3000)` 并卸载 Windows Qt 消息处理器，消除 CRT `atexit` `thread.join()` 与 Qt6Core 日志锁互锁。
+
+全量串行离线回归通过（`build/v4_3_1-tests` 104/104、`build/v4_3_1-app` 61/61），异机绿色包 `PAE_V4.3.1_Win64_1838c1c7.zip` 已由用户完成联合采集卡与示波器实机测试且未发现阻塞点。详见 [PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [交接记录](HANDOFF.md)。
+
 ## 自动复位与仅 CLK 预热（2026-12-26）
 
 本地分支 `codex/fpga-ui-layout-polish-20261221-212645` 在 `70ef1ac` 上完成源码与测试提交 `964eb6e` 及收口修复 `1ace08c`（`Uncertain` 单击恢复 `STOP`、`QPointer` 来源校验、`paimage_start_overflow` 测试竞态修复），版本保持 v1.1.0。集成端在方向滑块下方提供默认关闭的「自动复位」。本机电机和 DAQ 同时运行时可随时切换。纯电机请用「复位本轮」。中途停止反向后可关闭自动开关，手动退完可信余额。

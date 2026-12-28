@@ -1,5 +1,12 @@
 # PAEIICM 当前项目状态
 
+## 2026-12-28 集成工作树的 DAQ 停机脉冲补完与 STOP 排空等待（`6793171`）
+
+`codex/fpga-ui-layout-polish-20261221-212645` 的源码与测试提交 `6793171`（已推送至远端，版本保持 v1.1.0 与 `PAF8 v6.8`）针对中途停止截断 DAQ 脉冲引发多卡序号偏置的问题，同步更新了控制端与固件 RTL：
+
+- **固件 RTL 与仿真（`firmware_v6_8/rtl/paf8_channel.sv`、`paf8_core.sv`、`sim/tb_paf8_core.sv`、`tb_paf8_nested.sv`）**：`paf8_channel` 新增参数 `FINISH_PULSE_ON_STOP` 与 `DRAIN_HIGH` 状态及 `hard_stop` 输入；在 `paf8_core` 中仅对 DAQ 通道（`g==7`）开启 `FINISH_PULSE_ON_STOP=1'b1`，正常 `STOP` 时若 DAQ 脉冲正处高电平则完整输出完当前高电平再回 `IDLE`（`FAULT` 仍经 `hard_stop` 立即拉低）。上述改动已完成 RTL 仿真验证，若需固化至板端需按 `firmware_v6_8/BUILD_AND_FLASH.md` 重新综合烧录。
+- **上位机核心库（`core/FpgaController.{h,cpp}`、`core/SerialTransport.{h,cpp}`、`tests/CoreTests.cpp`）**：新增 `SerialTransport::exchangeWithTimeout()` 与 `STOP` 脉冲排空忙等待（按 `stopDaqWidthTicks_` 兼容 `STOP` 期间的短时排空响应，并补齐 `SimulatedPaf8Firmware::setStopDrainBusyReplies` 回归）；`paf8_core_tests` 与主程序集成串行回归全部通过，且用户已在联合采集卡与示波器实机测试中确认无阻塞点。
+
 ## 2026-12-26 集成工作树的共享预热修订
 
 `codex/fpga-ui-layout-polish-20261221-212645` 的源码与测试提交 `964eb6e` 保持 v1.1.0 和 PAF8 v6.8。独立端未增加复位控件。双端仅接受 1–85 整数秒，5.0 合法，5.01 报错。旧版结构有效但无法编译的配置保留全部原字段，修正并通过离线检查前阻止启动和覆盖，包括蜂鸣器单项回写。
